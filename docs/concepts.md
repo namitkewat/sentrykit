@@ -268,35 +268,46 @@ rejection is different, and narrows.
 ## Fail modes
 
 `fail_mode` is the most commonly misread setting, so it is worth stating plainly. It
-arbitrates **engine failure only**:
+arbitrates **engine failure only**, and only when a policy permitted the call anyway:
 
 | Situation | `closed` | `open` |
 | --- | --- | --- |
 | A policy denies | deny | **deny** |
 | No policy matches | deny | **deny** |
 | No principal | deny | **deny** |
-| Cedar cannot evaluate (unparseable policy, evaluation error) | deny | allow, and record the failure |
+| A policy fails to evaluate, and **no** permit matched cleanly | deny | **deny** |
+| Cedar cannot decide the request at all | deny | **deny** |
+| A policy fails to evaluate **beside** a permit that matched cleanly | deny | allow, and record the failure |
 
-Conflating a policy denial with an engine failure would let a typo in a policy quietly open a
-door. `AuthzDenied.engine_errors` is populated only in the last row, so an operator can tell
-a correctly enforced boundary from a broken policy set.
+Cedar skips a policy that fails to evaluate and still answers. `closed` is stricter than
+that: any evaluation error refuses. `open` is exactly that and no looser — the errors are
+recorded on the envelope's trace and on the audit record, and the answer Cedar gave stands.
+So `open` tolerates an error *beside* a permit, never one *in place of* a permit. A `permit`
+whose condition could not be evaluated has not been satisfied, and a broken `forbid` does not
+hand a call to someone no policy permits.
 
-The last row has one exception. A failed evaluation reports no determining policies, so it
-also reports no [argument ceilings](policies.md#argument-ceilings) — the call would proceed
-*unbounded*. A governor whose policy set declares any ceiling therefore refuses an engine
-failure under either fail mode.
+That is what keeps the mode an operator's tool. A policy that reads an argument —
+`context.args.limit > 100` — fails to evaluate when `limit` arrives as a string or a float,
+and the caller chooses what arrives. Were a failed evaluation enough to allow a call, the
+caller could choose that too.
 
-`fail_mode="open"` exists to tolerate *operator* error — a policy set that will not evaluate
+What `open` does still give up is the failed policy itself. A `forbid` that fails to evaluate
+does not forbid, so under `open` a call another policy permits goes ahead without it — and if
+that `forbid` reads an argument, the caller can make it fail. An argument-aware `forbid` is a
+backstop for exactly that reason: the constraint on the argument is the enforcement. Guard
+such a condition with `has` and `is`, or leave `fail_mode` at `closed`.
+
+`AuthzDenied.engine_errors` is populated whenever an evaluation error was part of a refusal,
+so an operator can tell a correctly enforced boundary from a broken policy set.
+
+The last row has one exception. An [argument ceiling](policies.md#argument-ceilings) binds
+through the permit that declares it, so a ceiling whose permit failed to evaluate does not
+apply — the call would proceed on some other permit without the bound. A governor whose
+policy set declares any ceiling therefore refuses an engine failure under either fail mode.
+
+`fail_mode="open"` exists to tolerate *operator* error — a policy that will not evaluate
 should not take an application down with it. It is not a tolerance for caller input, which is
-why the boundaries below are enforced ahead of the gate rather than through it.
-
-Be exact about what that leaves. No supplied value can make the *request* unreadable, so a
-caller cannot produce an engine failure just by choosing an argument. A policy that reads an
-argument can still fail to evaluate on a value of a type it did not expect —
-`context.args.limit > 100` when `limit` arrived as a string or a float — and under
-`fail_mode="open"` that evaluation error allows the call. Guard such a condition with `has`
-and `is`, bound the argument with a constraint, or leave `fail_mode` at `closed`, where an
-evaluation error refuses.
+also why the boundaries below are enforced ahead of the gate rather than through it.
 
 ## Arguments as policy input
 
@@ -337,8 +348,8 @@ supplied value is rendered into something it can:
 What has no such form is refused with `UnrepresentableValue` before Cedar is asked: a value
 nested more than 32 containers deep or containing itself, text holding a lone surrogate, an
 entity reference whose type is not a Cedar name. Like `ReservedKey`, that refusal is not
-`fail_mode`'s to arbitrate — otherwise a caller holding no permit could turn their denial
-into an engine failure, and under `open` into an allow, by choosing what to send.
+`fail_mode`'s to arbitrate: an engine failure tells the operator their policy set is broken,
+and input a caller chose must never be able to say that on their behalf.
 
 ### An entity-valued argument lets the caller choose the entity — *type included*
 

@@ -66,12 +66,15 @@ that is the layer sentrykit adds to the engine underneath it.
   ceiling on a `permit`: what *anybody* may pass for that action. Ceilings and the grants held
   in the store **intersect**, so the file states the maximum and can only narrow — a mistake in
   a grant cannot raise a limit above it. Ceilings live in text that git reviews and that the
-  audited `policy_set_hash` already covers, and because a failed evaluation reports no
-  determining policies it reports no ceilings, so a governor whose policy set declares any
-  ceiling refuses an engine failure under either fail mode rather than proceeding unbounded.
+  audited `policy_set_hash` already covers. A ceiling binds through the permit that declares
+  it, so a governor whose policy set declares any ceiling refuses an engine failure under
+  either fail mode rather than proceeding on some other permit without the bound.
 - **The call itself.** No principal, no matching policy, or an unavailable audit sink under a
   strict configuration all produce a denial. Default-deny is Cedar's model and it is ours; a
-  gap in your policy set is a refusal, never an accidental permit.
+  gap in your policy set is a refusal, never an accidental permit. That holds under
+  `fail_mode="open"` as well: the mode tolerates a policy that fails to evaluate *beside* a
+  permit that matched cleanly, and never treats a failed evaluation as a permit. A `permit`
+  whose condition could not be evaluated has not been satisfied.
 - **The shape of the request itself.** Cedar reserves record keys beginning with `__` for the
   escape forms that promote a plain record into a typed entity reference. Supplied data
   carrying such a key is refused before the policy set is consulted, under either fail mode,
@@ -80,8 +83,7 @@ that is the layer sentrykit adds to the engine underneath it.
   entity reference is still a caller-chosen entity, type included — the boundary listed below.
   Supplied data Cedar cannot read at all — nested past a fixed depth, containing itself, or not
   well-formed Unicode — is refused on the same terms, and anything else is rendered into a
-  form it can read. So no caller can turn a denial into an engine failure, and under
-  `fail_mode="open"` into an allow, by choosing what to send.
+  form it can read. So no caller can make the engine fail by choosing what to send.
 - **What an agent is shown.** On the agent side the tool manifest is filtered per principal: a
   tool is hidden from a caller exactly when invoking it would be refused. Hiding is a usability
   affordance rather than a control — the dispatch path re-runs the identical decision, so a
@@ -186,10 +188,10 @@ not a missing feature — and each one names the layer that does cover it.
 
 If you are deploying sentrykit into something that matters:
 
-1. Run **fail-closed** (`fail_mode="closed"`, the default) and leave it there. Fail-open means
-   an engine or sink failure silently authorizes — and a policy that reads an argument can
-   fail to evaluate on a value of a type it did not expect, which is a failure a caller can
-   cause.
+1. Run **fail-closed** (`fail_mode="closed"`, the default) and leave it there. Fail-open never
+   invents a permit, but it does give up a `forbid` that fails to evaluate and it proceeds
+   when the audit sink is down — and a `forbid` that reads an argument can be made to fail by
+   a value of a type it did not expect.
 2. Point the audit sink at **durable, write-once storage**, and verify the chain on a schedule
    rather than only after an incident.
 3. Keep policy logic in **git**, reviewed. Keep grants in a store the admin surface mutates —

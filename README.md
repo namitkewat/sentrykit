@@ -181,9 +181,9 @@ refused. Every part of a declaration is checked at load — the JSON, the rule n
 types, the pattern, and that the annotation sits on a `permit` — because Cedar does not
 type-check annotation values, and a bound nobody enforces is worse than no bound. What load
 cannot check is a misspelled argument name: nothing here imports your application, so read a
-ceiling against the callable's signature. A failed evaluation reports no determining policies
-and therefore no ceilings, so a policy set that declares any ceiling refuses an engine failure
-under `fail_mode="open"` too, rather than proceeding unbounded. See
+ceiling against the callable's signature. A ceiling binds through the permit that declares it,
+so a policy set that declares any ceiling refuses an engine failure under `fail_mode="open"`
+too, rather than proceeding without the bound. See
 [docs/policies.md](https://namitkewat.github.io/sentrykit/policies.html).
 
 ### A constraint nothing can satisfy is refused when it is written

@@ -471,15 +471,15 @@ class Plan:
 
     @property
     def allowed(self) -> bool:
-        """Whether the call may proceed.
+        """Whether the call may proceed, which is whether Cedar answered ``Allow``.
 
-        True for a clean Cedar allow, and for an engine failure that ``fail_mode="open"``
-        waved through. A clean policy deny never reaches here — :meth:`Governor.plan` raises
-        instead of returning a refused plan.
+        ``fail_mode="open"`` never makes this true on its own. It lets a plan exist when
+        Cedar allowed the call *and* some policy failed to evaluate beside the permit — read
+        :attr:`~sentrykit.cedar.CedarDecision.failed` to tell that from a clean allow. A
+        denial never reaches here: :meth:`Governor.plan` raises instead of returning a
+        refused plan.
         """
-        if self.decision.allowed:
-            return True
-        return self.decision.failed and self.settings.fail_mode == "open"
+        return self.decision.allowed
 
     def narrowing(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Name the arguments whose proposed value did not survive, and which lost it entirely.
@@ -880,12 +880,28 @@ class Governor:
         ``fail_mode`` decides whether it also refuses. A plain *policy denial* is normal
         operation, logged at ``INFO``, and refuses under either fail mode.
 
-        ``fail_mode="open"`` has one exception, and it lives here rather than at wiring time
-        because ``fail_mode`` is overridable per action on every call. A failed decision
-        reports *no* determining policies, so every argument ceiling the policy set declares
-        silently stops applying — the call would proceed unbounded at exactly the moment the
-        engine is least trustworthy. A governor over a bundle that declares any ceiling
-        therefore refuses an engine failure under either fail mode.
+        What ``fail_mode="open"`` tolerates is an error **beside** a permit, never one in
+        place of a permit. Cedar skips a policy that fails to evaluate and still answers, so
+        there are three failed outcomes and only one of them proceeds:
+
+        * ``Allow`` with errors — a permit matched cleanly and something else, typically a
+          ``forbid``, failed. Fail-open proceeds; fail-closed refuses.
+        * ``Deny`` with errors — no permit matched cleanly. Refused under either mode. The
+          failed policy may have been the permit, but an authorization that exists only
+          because its condition could not be evaluated is not one, and a policy that reads
+          an argument fails on a type the *caller* chooses.
+        * ``NoDecision`` — the request itself could not be decided. Refused under either
+          mode, for the same reason: nothing permitted the call.
+
+        So fail-open can decline to treat a diagnostic as a refusal, and it cannot invent a
+        permit.
+
+        It has one further exception, and it lives here rather than at wiring time because
+        ``fail_mode`` is overridable per action on every call. A ceiling binds through the
+        permit that declares it, so a declared ceiling whose permit failed to evaluate does
+        not apply — the call would proceed on some other permit without the bound, at
+        exactly the moment the engine is least trustworthy. A governor over a bundle that
+        declares any ceiling therefore refuses an engine failure under either fail mode.
 
         Args:
             decision: What Cedar returned.
@@ -897,7 +913,8 @@ class Governor:
             environment: The merged Cedar request context, for the debug trace.
 
         Raises:
-            AuthzDenied: If the gate denied, or the engine failed under ``fail_mode="closed"``.
+            AuthzDenied: If the gate denied; if the engine failed under
+                ``fail_mode="closed"``; or if it failed and Cedar did not answer ``Allow``.
         """
         if decision.failed:
             _LOGGER.error(
@@ -910,25 +927,31 @@ class Governor:
                 },
             )
             declares_ceilings = self._bundle is not None and self._bundle.declares_ceilings
-            if settings.fail_mode == "closed" or declares_ceilings:
-                self._refuse(
-                    decision,
-                    settings,
-                    action,
-                    resource,
-                    principal,
-                    environment,
-                    invocation_id=context["invocation_id"],
-                    reason=(
-                        "Authorization engine failed and the policy set declares argument "
-                        "ceilings, which a failed decision cannot resolve"
-                        if declares_ceilings
-                        else "Authorization engine failed; refused under fail_mode=closed"
-                    ),
-                    engine_errors=list(decision.errors),
+            if not decision.allowed:
+                reason = "Authorization engine failed and no policy permitted the call"
+            elif declares_ceilings:
+                reason = (
+                    "Authorization engine failed and the policy set declares argument "
+                    "ceilings, which a failed decision cannot resolve"
                 )
-            # fail_mode="open": proceed, with the errors preserved in the debug trace.
-            return
+            elif settings.fail_mode == "closed":
+                reason = "Authorization engine failed; refused under fail_mode=closed"
+            else:
+                # fail_mode="open", and Cedar allowed the call: a permit matched cleanly and
+                # the failure sat beside it. Proceed, with the errors kept in the debug trace
+                # and on the audit record.
+                return
+            self._refuse(
+                decision,
+                settings,
+                action,
+                resource,
+                principal,
+                environment,
+                invocation_id=context["invocation_id"],
+                reason=reason,
+                engine_errors=list(decision.errors),
+            )
 
         if decision.allowed:
             return

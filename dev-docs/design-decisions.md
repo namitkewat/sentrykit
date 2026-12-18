@@ -1406,8 +1406,8 @@ Measured: no permit, a `forbid` comparing `context.args.payload > 3`, `payload=1
 has the same property, since a mismatched request is `NoDecision`. Totality removes the lever
 that needed no policy to cooperate; this one needs a policy that reads caller data unguarded.
 Whether fail-open should be narrowed so that it never *invents* a permit — tolerating errors
-beside a clean `Allow`, and nothing else — is a change to a documented mode and is the
-maintainer's decision. The docs now state the behaviour as it is.
+beside a clean `Allow`, and nothing else — was a change to a documented mode and so the
+maintainer's decision. They took it the same day: ADR-041.
 
 **Also fixed here.** `canonical_json` raised `UnicodeEncodeError` on a record whose proposal
 held a lone surrogate, so the refusal above could not be recorded. It encodes with
@@ -1471,3 +1471,58 @@ bad `_as`, arguments that will not bind — write no audit record; `str(AuthzDen
 policy ids regardless of verbosity, and a `summary` envelope keeps `rejected[].policy`. Each
 needs a design answer rather than a guard.
 
+## ADR-041 — Fail-open tolerates an error beside a permit, never in place of one
+**Decision.** Under `fail_mode="open"` the gate proceeds on an engine failure only when Cedar
+answered `Allow`. `Deny` with evaluation errors and `NoDecision` refuse under either mode, with
+`AuthzDenied.engine_errors` populated. `Plan.allowed` is `decision.allowed` and nothing else.
+The ceiling exception (ADR-028) stays: a bundle that declares any ceiling refuses every engine
+failure.
+
+**What the mode was.** "Cedar cannot evaluate → allow, and record the failure", for any
+failure. `_gate` returned on `decision.failed` without looking at the verdict, so three
+different situations proceeded:
+
+| Cedar answered | Meaning | Before | Now |
+| --- | --- | --- | --- |
+| `Allow` + errors | a permit matched cleanly; something beside it failed | allowed | allowed |
+| `Deny` + errors | no permit matched cleanly | **allowed** | refused |
+| `NoDecision` | the request could not be decided | **allowed** | refused |
+
+**Why the second row was the hole.** A policy that reads an argument with a typed operator
+fails to evaluate on a value of another type, and the caller chooses the type. Measured before
+the change, with a principal holding no permit: a `forbid` comparing `context.args.payload > 3`
+and `payload=1.5` — `decision=deny`, one evaluation error, **allowed**. The property test added
+with this change found the permit-side twin on its first run against the old gate: a permit
+conditional on `context.args.payload < 0` was satisfied by `payload="dev"`. ADR-039 had removed
+the lever that needed no policy to cooperate (an unparseable request); this one needed only a
+policy that reads caller data unguarded, which is the shape this project's own docs recommend
+as a backstop.
+
+**Why this line and not another.** Cedar already has an answer to an erroring policy: skip it
+and decide on the rest. So there is a natural definition for each mode — fail-closed is
+*stricter* than Cedar (any error refuses) and fail-open is *exactly* Cedar (the answer stands,
+the errors are recorded). The old mode was a third thing, looser than the engine it wraps: it
+overrode Cedar's own `Deny`. Nothing about tolerating operator error requires that. The
+alternative considered was to inspect which policies errored and proceed only when every one
+was a `forbid`; it needs policy ids parsed out of error strings, and it ends at the same place,
+because "only forbids errored and the verdict is still `Deny`" means no permit matched.
+
+**What it costs.** An operator whose only permit for an action fails to evaluate — a missing
+attribute on an entity, say — used to keep serving that action under fail-open and now refuses
+it. That is the case the mode was arguably *for*, and it is given up on purpose: a permit whose
+condition could not be evaluated has not been satisfied, and there is no way to tell that
+operator's missing attribute from a caller's chosen type by looking at the error. The shape
+fail-open still tolerates is the common one for a deployed policy set that worked yesterday: a
+newly added `forbid` that turns out to read something absent.
+
+**What it does not change.** Under fail-open a `forbid` that fails to evaluate still does not
+forbid, so a caller who holds a clean permit can make an argument-reading `forbid` fail and
+proceed without it. That is Cedar's own semantics, it is why the docs call such a `forbid` a
+backstop rather than the enforcement, and it is the reason to stay fail-closed. The audit-sink
+half of the mode — proceed when the sink is down — is untouched.
+
+**Two tests changed because they pinned the old row.** The engine suite's "an engine failure
+lets the call through under fail mode open" used a permit that reads a missing attribute and
+asserted the call ran; it now asserts the refusal. The two ceiling tests used an erroring permit to produce
+"an engine failure"; they now use a clean permit beside an erroring `forbid`, which is the only
+failure the ceiling exception still has anything to decide about.

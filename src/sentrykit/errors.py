@@ -137,13 +137,12 @@ class UnrepresentableValue(SentrykitError):
     Cedar's request is JSON with a 64-bit integer, a bounded nesting depth and well-formed
     Unicode. A value nested past what is rendered, a structure that contains itself, or text
     holding a lone surrogate would reach the evaluator as a request it cannot parse — and an
-    unparseable request is an *engine failure*, the thing ``fail_mode="open"`` exists to
-    tolerate. Left alone, a caller holding no permit at all could choose to be allowed by
-    choosing an argument.
+    unparseable request comes back as an *engine failure*, which tells the operator their
+    policy set is broken when it was the caller's input that could not be read.
 
     So the request is refused instead of decided, on the same terms as
-    :class:`ReservedKey` and for the same reason: ``fail_mode`` arbitrates operator error,
-    never caller input.
+    :class:`ReservedKey` and for the same reason: an engine failure is the operator's to
+    hear about, and caller input must never be able to produce one.
 
     The message names where the value was and never what it was. It travels into logs, the
     audit record's ``reason`` and a refusal body, and the value is caller data nobody has

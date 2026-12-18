@@ -232,10 +232,11 @@ name arguments; read them against the callable.
 
 ### Ceilings and the fail-open path
 
-A failed Cedar evaluation reports *no* determining policies, so it also reports no ceilings. A
-governor whose bundle declares any ceiling therefore refuses an engine failure under
-**either** fail mode, rather than proceeding unbounded at the moment the engine is least
-trustworthy. See [Fail modes](concepts.md#fail-modes).
+A ceiling binds through the permit that declares it, so a ceiling whose permit failed to
+evaluate does not apply. A governor whose bundle declares any ceiling therefore refuses an
+engine failure under **either** fail mode, rather than proceeding on some other permit
+without the bound at the moment the engine is least trustworthy. See
+[Fail modes](concepts.md#fail-modes).
 
 ## Composing several sources
 

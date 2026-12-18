@@ -6,7 +6,8 @@ cases are instances of, and let the generator look for the one nobody thought of
 1. Whatever a caller sends, a governed value that reaches the callable satisfies every rule
    that governs it.
 2. Whatever a caller sends, a principal holding no permit is not allowed — under either fail
-   mode, because no supplied value may turn a denial into an engine failure.
+   mode, because no supplied value may turn a denial into an engine failure — and a
+   conditional permit is satisfied only by meeting its condition, never by failing it.
 3. Layering a ceiling over a grant only ever narrows.
 4. A rule never raises, whatever it is asked about.
 """
@@ -217,6 +218,41 @@ def test_a_caller_chosen_entity_reference_never_makes_the_request_unreadable(
 
     if isinstance(caught.value, AuthzDenied):
         assert caught.value.engine_errors == [], proposed
+
+
+READS_ARGUMENTS = PolicyEngine(
+    """
+@id("negative-payloads-only")
+permit (principal, action, resource)
+when { context.args has payload && context.args.payload < 0 };
+
+@id("never-large-limits")
+forbid (principal, action, resource)
+when { context.args has limit && context.args.limit > 1000 };
+"""
+)
+"""Every policy here reads an argument with a typed operator, so each fails to evaluate on a
+value of another type — and the caller chooses the type."""
+
+
+@RELAXED
+@given(proposed=proposals(), fail_mode=st.sampled_from(["open", "closed"]))
+def test_a_conditional_permit_is_only_ever_satisfied_by_meeting_its_condition(
+    proposed: dict[str, object], fail_mode: str
+) -> None:
+    governor = Governor(READS_ARGUMENTS, Settings(fail_mode=fail_mode))  # type: ignore[arg-type]
+
+    try:
+        plan = governor.plan(SPEC, principal=Principal(id="u1"), action=ACTION, proposed=proposed)
+    except SentrykitError:
+        return
+
+    # Stated against the policy text rather than against the engine's own verdict: the call
+    # went ahead, so the permit's condition must actually hold and the forbid's must not.
+    payload = plan.invocation.proposed.get("payload")
+    limit = plan.invocation.proposed.get("limit")
+    assert isinstance(payload, int) and not isinstance(payload, bool) and payload < 0, proposed
+    assert not (isinstance(limit, int) and not isinstance(limit, bool) and limit > 1000), proposed
 
 
 # --- 3. intersection only narrows ------------------------------------------------------
