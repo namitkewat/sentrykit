@@ -48,11 +48,12 @@ because that write is the one that cannot be taken back.
 from __future__ import annotations
 
 import logging
+import os
 import re
+from collections.abc import Iterable, Mapping
 from typing import Final, Literal, TypedDict, cast
 
-from pydantic import SecretStr, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, model_validator
 from typing_extensions import Unpack
 
 from sentrykit.errors import ConfigurationError
@@ -123,14 +124,42 @@ class SettingsOverrides(TypedDict, total=False):
     mask_default: MaskDefault
 
 
-class Settings(BaseSettings):
+def _from_environment(names: Iterable[str]) -> dict[str, str]:
+    """Read the settings the environment spells, as the text it spells them in.
+
+    A variable is matched to a setting by its name with the prefix removed, whatever the case
+    of either. Its value is returned untouched — no trimming, no case folding — and is
+    validated like any other value, so ``SENTRYKIT_FAIL_MODE=Closed`` is an error and not a
+    setting that silently means something else.
+
+    Args:
+        names: The names of the settings that exist.
+
+    Returns:
+        The settings found in the environment, keyed by setting name.
+    """
+    prefix = ENV_PREFIX.lower()
+    wanted = {f"{prefix}{name}": name for name in names}
+    found: dict[str, str] = {}
+    for variable, value in os.environ.items():
+        name = wanted.get(variable.lower())
+        if name is not None:
+            found[name] = value
+    return found
+
+
+class Settings(BaseModel):
     """Process-wide sentrykit configuration.
+
+    Building one reads the environment: each setting takes the value passed for it, else the
+    value of ``SENTRYKIT_<NAME>``, else its default. A prefixed variable that names no setting
+    is ignored.
 
     Frozen: an effective per-action configuration is produced by copying, never by mutating
     the global, so a per-action override cannot leak into unrelated calls.
     """
 
-    model_config = SettingsConfigDict(env_prefix=ENV_PREFIX, frozen=True, extra="ignore")
+    model_config = ConfigDict(frozen=True, extra="ignore")
 
     verbosity: Verbosity = "summary"
     arg_handling: ArgHandling = "lenient"
@@ -140,6 +169,21 @@ class Settings(BaseSettings):
     audit_sink: str | None = None
     hmac_key: SecretStr | None = None
     mask_default: MaskDefault = "hmac"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _environment_fills_what_was_not_passed(cls, data: object) -> object:
+        """Lay the values passed over the ones the environment supplies.
+
+        Args:
+            data: What the model is being built from.
+
+        Returns:
+            The same mapping with every setting the environment names and the caller did not.
+        """
+        if not isinstance(data, Mapping):
+            return data
+        return {**_from_environment(cls.model_fields), **data}
 
 
 _settings: Settings | None = None

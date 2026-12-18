@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-from pydantic_settings import BaseSettings
+from pydantic import BaseModel
 from pygments.lexer import RegexLexer, words
 from pygments.token import (
     Comment,
@@ -41,6 +41,7 @@ from pygments.token import (
 from sphinx_markdown_builder.translator import MarkdownTranslator
 
 from sentrykit import __version__
+from sentrykit.config import Settings
 
 if TYPE_CHECKING:
     from docutils.nodes import Element
@@ -488,11 +489,11 @@ def _markdown_to_rst(lines: list[str]) -> list[str]:
     return out
 
 
-def _settings_signature(model: type[BaseSettings]) -> str:
+def _settings_signature(model: type[BaseModel]) -> str:
     """Build a signature for a settings model out of the fields it declares itself.
 
     Args:
-        model: The `BaseSettings` subclass being documented.
+        model: The settings model being documented.
 
     Returns:
         A parenthesised, keyword-only parameter list, in declaration order.
@@ -524,12 +525,10 @@ def _process_signature(
 ) -> tuple[str, str | None] | None:
     """Replace a settings model's inherited constructor with its own fields.
 
-    A `BaseSettings` subclass inherits its `__init__` from pydantic-settings, and autodoc
-    documents what it finds: twenty-nine `_env_*` and `_cli_*` machinery parameters ahead of
-    the eight this project actually offers, one of them defaulting to a `WindowsPath` — so the
-    reference would bury its own content and leak the platform it was built on. None of those
-    parameters is how the class is used, either: settings arrive from the environment or from
-    `configure()`.
+    Autodoc documents the constructor pydantic generates, in which every field's type is
+    expanded — `Verbosity` becomes the `Literal` behind it, four times over — so the reference
+    would bury the eight knobs under their own spelling. The constructor is not how the class
+    is used, either: settings arrive from the environment or from `configure()`.
 
     Rewriting the signature rather than hiding it keeps the field names, their types and their
     defaults in the one place a reader looks for them, since the fields carry no docstrings of
@@ -548,7 +547,7 @@ def _process_signature(
     Returns:
         The replacement pair for a settings model, or `None` to leave everything else alone.
     """
-    if what != "class" or not isinstance(obj, type) or not issubclass(obj, BaseSettings):
+    if what != "class" or obj is not Settings:
         return None
     return _settings_signature(obj), return_annotation
 
