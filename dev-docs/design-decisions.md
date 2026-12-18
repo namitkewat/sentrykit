@@ -1719,6 +1719,9 @@ The forbid makes the header true; the test now asserts the refusal. A host whose
 establishes delegated principals without `on_behalf_of` will see them refused, which the
 changelog says.
 
+Put to the maintainer as a reversible choice, since it changes what an existing test accepted;
+they kept it (2026-12-19).
+
 **What was left alone.** The delegation permit checks the delegate's own role, never the
 delegator's. Checking the delegator would need their edges in the entity graph at evaluation,
 and a principal other than the caller is not materialized per request. Whether a delegate can
