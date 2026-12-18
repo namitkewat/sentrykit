@@ -66,6 +66,7 @@ from sentrykit.context import (
 from sentrykit.decorator import ProtectedMeta, is_protected, protect, protected_meta
 from sentrykit.engine import (
     ArgumentSpec,
+    Explanation,
     Governor,
     Injected,
     Plan,
@@ -138,6 +139,7 @@ __all__ = [
     "DefaultUnavailable",
     "Entity",
     "EntityRef",
+    "Explanation",
     "FilterResult",
     "Governor",
     "GrantRecord",

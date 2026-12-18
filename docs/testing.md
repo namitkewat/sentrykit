@@ -1,0 +1,270 @@
+# Testing your policies
+
+A policy set is code, and it changes: a ceiling is tightened, a grant gains a default, a
+`forbid` lands above a permit. `sentrykit.testing` lets your own test suite say what each of
+those is supposed to mean — who may make a call, and what becomes of the arguments they pass —
+in a line per claim.
+
+Nothing on this page runs a protected callable or writes an audit record unless it says so.
+A test about a refund policy must not issue a refund to find out.
+
+## What is under test
+
+The examples use the [quickstart](quickstart.md)'s wiring: one permit, one protected callable,
+and a principal whose grant narrows two arguments.
+
+```python
+from sentrykit import (
+    ArgumentConstraint,
+    ConstraintSet,
+    Entity,
+    EntityRef,
+    Principal,
+    install,
+    protect,
+)
+
+install(
+    """
+    @id("support-may-search-orders")
+    permit (
+      principal in Role::"support",
+      action == Action::"tool.search_orders",
+      resource == Tool::"orders"
+    );
+    """,
+    entities=[Entity(EntityRef("Role", "support")), Entity(EntityRef("Tool", "orders"))],
+    audit_sink="memory://",
+)
+
+
+@protect(action='Action::"tool.search_orders"', resource='Tool::"orders"')
+def search_orders(customer_id: str, region: str = "eu", limit: int = 100) -> dict[str, object]:
+    return {"customer_id": customer_id, "region": region, "limit": limit}
+
+
+alice = Principal(
+    id="alice",
+    roles=("support",),
+    constraints={
+        'Action::"tool.search_orders"': ConstraintSet(
+            arguments={
+                "region": ArgumentConstraint(allow=("eu",), default="eu", policy="grant-eu-only"),
+                "limit": ArgumentConstraint(minimum=1, maximum=50, default=10, policy="grant-page-size"),
+            }
+        )
+    },
+)
+mallory = Principal(id="mallory", roles=("guest",))
+```
+
+In your suite the `install(...)` call is the one your application makes at startup, pointed at
+the same policy directory, and the principals come out of a grant store seeded for the test.
+What is asserted below is then the policy you ship, not a copy of it.
+
+## Three lines
+
+```python
+from sentrykit.testing import as_principal, assert_narrowed, assert_refused
+
+with as_principal(alice):
+    assert_narrowed(search_orders, customer_id="c-1", limit=500, to={"limit": 10})
+assert_refused(search_orders, customer_id="c-1", _as=mallory)
+```
+
+Each helper is written the way the call is written: the callable, then the arguments it would
+be passed. It decides the call exactly as `@protect` would — same governor, same principal,
+same binding of arguments to parameters — and stops there. `search_orders` is never invoked.
+
+`as_principal` establishes the ambient principal for a block, as a framework boundary would;
+`_as=` names one for a single question. Either takes a `Principal` or a bare id, which is a
+principal with that id and nothing granted.
+
+| Helper | Passes when |
+| --- | --- |
+| `assert_allowed(fn, ...)` | the call would run, narrowed or not |
+| `assert_refused(fn, ..., error=...)` | the call would be refused — in that way, if `error=` is given |
+| `assert_narrowed(fn, ..., to=..., rejected=...)` | it would run, and at least one proposed argument would not survive as proposed |
+| `assert_not_narrowed(fn, ...)` | it would run with every proposed argument exactly as proposed |
+
+All four return the [explanation](#why-was-this-refused) they decided on, for anything further
+a test wants to assert.
+
+### Refused, and how
+
+`error=` takes an exception class, which also matches its subclasses, or the outcome the
+[audit record](audit.md#what-a-record-contains) would carry:
+
+```python
+from sentrykit import AuthzDenied, NoContext
+
+assert_refused(search_orders, customer_id="c-1", _as=mallory, error=AuthzDenied)
+assert_refused(search_orders, region="us", _as=alice, error="no-valid-arguments")
+assert_refused(search_orders, customer_id="c-1", error=NoContext)
+```
+
+The second is refused *after* the gate let it through: the one argument alice proposed was
+rejected, and sentrykit does not complete a call from defaults when nothing of the caller's is
+left. The third has no principal at all. Forgetting to establish context fails closed, and that
+is worth a test of its own.
+
+### Narrowed, and to what
+
+```python
+from sentrykit.testing import assert_not_narrowed
+
+assert_narrowed(
+    search_orders,
+    customer_id="c-1",
+    region="us",
+    limit=500,
+    _as=alice,
+    to={"region": "eu", "limit": 10},
+    rejected=("region", "limit"),
+)
+assert_not_narrowed(search_orders, customer_id="c-1", limit=25, _as=alice)
+```
+
+`to=` checks the values the callable would receive, for the names given. `rejected=` is exact:
+those arguments and no others. Narrowing is defined against the proposal, so the last line
+passes even though `region` is filled in from alice's grant — she left it out, and nothing was
+taken away.
+
+## When an assertion fails
+
+The failure is the explanation, so it says which policy decided, which rule rejected what, and
+what the principal may pass:
+
+```python
+assert_not_narrowed(search_orders, customer_id="c-1", limit=500, _as=alice)
+```
+
+```text
+AssertionError: expected every proposed argument to be passed as proposed, and limit would be narrowed
+
+allowed, narrowed: Action::"tool.search_orders" on Tool::"orders"
+  principal:            User::"alice"
+  outcome:              allowed
+  determining policies: support-may-search-orders
+  proposed:             customer_id='c-1', limit=500
+  arguments:            customer_id='c-1', region='eu', limit=10
+  narrowed:             limit
+  rejected:
+    limit: Value is above the maximum of 50 [maximum, grant-page-size], proposed 500
+  defaults applied:     region='eu', limit=10
+  may pass:
+    region: allow=['eu'], policy='grant-eu-only', required=False, has_default=True
+    limit: minimum=1, maximum=50, policy='grant-page-size', required=False, has_default=True
+```
+
+## Why was this refused?
+
+The same account is available without an assertion around it:
+
+```python
+from sentrykit.testing import explain
+
+explanation = explain(search_orders, region="us", _as=alice)
+print(explanation.render())
+```
+
+```text
+refused: Action::"tool.search_orders" on Tool::"orders"
+  principal:            User::"alice"
+  outcome:              no-valid-arguments
+  refused by:           NoValidArguments: no valid arguments remain after policy filtering
+  determining policies: support-may-search-orders
+  proposed:             region='us'
+  rejected:
+    region: Value is not one of the permitted values [allow-set, grant-eu-only], proposed 'us'
+  may pass:
+    region: allow=['eu'], policy='grant-eu-only', required=False, has_default=True
+    limit: minimum=1, maximum=50, policy='grant-page-size', required=False, has_default=True
+```
+
+`explain` returns an `Explanation` whether the call would run or not — a refusal is part of the
+answer, not an exception — and every line above is a field on it:
+
+```python
+assert not explanation.allowed
+assert explanation.outcome == "no-valid-arguments"
+assert explanation.error == "NoValidArguments"
+assert [item.name for item in explanation.rejected] == ["region"]
+assert explanation.constraints["limit"]["maximum"] == 50
+```
+
+`constraints` is the answer to "what may this principal pass": the grant intersected with every
+[argument ceiling](policies.md#argument-ceilings) the permitting policies declare, which is the
+set the decision actually used. It is `None` when the call was refused at the gate, before any
+constraint was read.
+
+Underneath is `Governor.explain`, which takes what `Governor.plan` takes and is there for a
+call that is not written as a decorated function:
+
+```python
+from sentrykit import get_governor, protected_meta
+
+meta = protected_meta(search_orders)
+at_the_gate = get_governor().explain(
+    meta.spec,
+    principal=mallory,
+    action=meta.action,
+    resource=meta.resource,
+    proposed={"customer_id": "c-1"},
+)
+print(at_the_gate.render())
+```
+
+```text
+refused: Action::"tool.search_orders" on Tool::"orders"
+  principal:            User::"mallory"
+  outcome:              denied
+  refused by:           AuthzDenied: denied: action='Action::"tool.search_orders"' resource='Tool::"orders"'
+  determining policies: (none)
+  proposed:             customer_id='c-1'
+  may pass:             (not resolved: refused before the constraints were read)
+```
+
+### An explanation is for you, not for the caller
+
+It names the determining policies, the rule behind each rejection and the whole constraint set
+whatever [`verbosity`](concepts.md#verbosity) is configured. That is what makes it useful in a
+terminal and in a failing test, and it is exactly what `verbosity` exists to keep from the other
+side of the boundary — so do not return one from a route or a tool. What a caller is told is the
+envelope.
+
+Because it ends up in terminals and CI logs, the value of a sensitive argument is never in it.
+An argument marked `Sensitive`, a marked field inside a structured argument, and an argument
+named by a masking obligation are replaced with `[redacted]` wherever a value would have been
+shown, and `redacted` lists what was hidden — whatever the `redaction` setting says. The
+narrowing of such an argument is still reported and still assertable; its value is not, so
+`to=` refuses to compare one.
+
+## Asserting on the audit trail
+
+`recorded()` collects the records written while a block runs, read back from the sink the
+governor already writes to — masked and chained exactly as they were written:
+
+```python
+from sentrykit.testing import recorded
+
+with recorded() as records:
+    explain(search_orders, customer_id="c-1", _as=alice)
+    search_orders(customer_id="c-1", limit=500, _as=alice)
+
+assert [record.outcome for record in records] == ["allowed"]
+assert [item.name for item in records[0].rejected] == ["limit"]
+```
+
+One record, from the one real call. The helpers ask and record nothing, which is why a suite
+full of them leaves the trail empty.
+
+## What the helpers ask of your test runner
+
+Nothing. They raise `AssertionError` and import no test framework, so pytest and unittest both
+report a failed one as a failure, with the explanation as its message.
+
+One keyword rule: `_as` is always the helper's, and so are `error`, `to` and `rejected` on the
+helpers that take them. If your callable has a parameter with one of those names, the helper
+refuses to guess which was meant — use `explain` for that callable and assert on what it
+returns.
