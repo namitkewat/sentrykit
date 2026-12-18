@@ -120,6 +120,13 @@ def canonical_json(payload: Mapping[str, object]) -> bytes:
     to its ``repr`` rather than raising — an audit record must not be able to fail the
     decision it describes.
 
+    That includes text that is not well-formed Unicode. A ``str`` can hold a lone surrogate
+    — a request body produces one from an escape — and a refusal record carries the proposal
+    it refused, so the encoder writes a surrogate as a backslash escape instead of
+    raising. Well-formed text never reaches that path, so the bytes of every other record are
+    exactly what they were, and a string that literally spells those six characters stays
+    distinct because the JSON writer has already doubled its backslash.
+
     Args:
         payload: The record payload, already JSON-normalized.
 
@@ -132,7 +139,7 @@ def canonical_json(payload: Mapping[str, object]) -> bytes:
         separators=(",", ":"),
         ensure_ascii=False,
         default=repr,
-    ).encode("utf-8")
+    ).encode("utf-8", "backslashreplace")
 
 
 class PrincipalSnapshot(BaseModel):

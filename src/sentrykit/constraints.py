@@ -23,16 +23,19 @@ proposed must not be a way around the rule that governs it.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import numbers
+import os
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping
 from decimal import Decimal
 from itertools import chain
 from typing import Final, Literal, NamedTuple, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretBytes, SecretStr, ValidationError
+from pydantic_core import to_jsonable_python
 
 from sentrykit.errors import ConfigurationError
 
@@ -87,10 +90,78 @@ def _same_value(candidate: object, member: object) -> bool:
     Python's ``bool`` is an ``int``, so a plain ``==`` would let a caller slip ``True`` past
     an allow-set of ``(1,)``. Membership decides authorization here, so the types must match
     as well as the values.
+
+    A comparison that raises is a non-match. ``__eq__`` is third-party code running over
+    caller data — an array type raises when asked for a single truth value — and
+    :meth:`ArgumentConstraint.check` promises not to raise. Reading it as "not equal" is safe
+    in both directions that matter: an allow-set then rejects the value, and a deny-set goes
+    on to read it as a container or refuse it as unreadable.
     """
     if isinstance(candidate, bool) is not isinstance(member, bool):
         return False
-    return bool(candidate == member)
+    try:
+        return bool(candidate == member)
+    except Exception:
+        return False
+
+
+_JSON_NATIVE: Final = (str, int, float, Decimal, numbers.Real, type(None))
+"""Types a grant member is compared against as they are.
+
+A grant is data, so its members are what JSON can spell. A value of one of these types is
+already in that vocabulary and is only ever itself: ``1`` is not ``"1"``. ``bool`` is covered
+by ``int``, and ``Decimal`` and the other reals stay numbers rather than becoming the strings
+JSON would write them as, because a bound and an allow-set of numbers compare them exactly.
+"""
+
+
+def _structured(value: object) -> bool:
+    """Whether ``value`` has members of its own, rather than being one value."""
+    if isinstance(value, str | bytes | bytearray):
+        return False
+    if isinstance(value, Mapping | Collection | BaseModel):
+        return True
+    return dataclasses.is_dataclass(value) and not isinstance(value, type)
+
+
+def _spelled(value: object) -> object:
+    """Return a typed value as a grant could have spelled it, or the value itself.
+
+    By the time a value reaches a rule it has been validated against the callable's
+    annotations, so it is as likely to be an ``Enum`` member, a ``UUID`` or a ``Path`` as a
+    string — and a grant, being JSON, can spell none of those. The two meet in the form the
+    value serializes to: an enum member is its value, a ``UUID`` and a ``Path`` are their
+    text, ``bytes`` are the text they encode, a date is its ISO form. A secret is read as the
+    value it wraps, since that is what the callable will use.
+
+    The reading runs one way. A value already in JSON's vocabulary is returned untouched, so
+    a number is never read as its decimal string, and a value with members of its own is left
+    for the caller to walk or refuse. Anything that has no JSON form comes back as it was.
+    """
+    if isinstance(value, _JSON_NATIVE) or _structured(value):
+        return value
+    if isinstance(value, SecretStr | SecretBytes):
+        return _spelled(value.get_secret_value())
+    if isinstance(value, Iterator):
+        # Rendering an iterator would consume what the callable is about to receive.
+        return value
+    try:
+        if isinstance(value, os.PathLike):
+            # Any path, not only the concrete ones a serializer happens to know about.
+            return _spelled(os.fspath(value))
+        return to_jsonable_python(value)
+    except Exception:
+        return value
+
+
+def _opaque(value: object) -> bool:
+    """Whether nothing can be read out of ``value`` at all.
+
+    True for an object with no JSON form whose equality is identity: it cannot equal a grant
+    member, it has no spelling that could, and it has no members to look inside. A value
+    object that defines its own ``__eq__`` is not opaque — comparing it *is* reading it.
+    """
+    return type(value).__eq__ is object.__eq__
 
 
 _Number: TypeAlias = int | float | Decimal | numbers.Real
@@ -161,7 +232,7 @@ rejected *unsearched*, which is the fail-closed direction and the reason this is
 rather than a recursion error: :meth:`ConstraintSet.filter` promises not to raise.
 """
 
-_DenyHit = Literal["value", "element", "depth"]
+_DenyHit = Literal["value", "element", "depth", "unreadable"]
 """Where a deny-set matched, or why the walk could not finish looking."""
 
 
@@ -169,18 +240,30 @@ def _elements(value: object) -> Iterator[object] | None:
     """Return the sub-values a deny-set should be read against, or ``None`` for a leaf.
 
     A mapping contributes its keys as well as its values, because a denied name used as a key
-    is as much a reference to it as one used as a value. ``str`` and ``bytes`` are leaves:
-    reading a string element-wise would turn a deny-set of whole values into a substring rule.
-    So is anything that is not a sized, iterable container -- a generator among them, which
-    also keeps the walk from consuming an iterator the callable is about to receive.
+    is as much a reference to it as one used as a value. A pydantic model and a dataclass
+    contribute their field *values* only: a field name was written by the host, not by the
+    caller, so a deny-set of ``("env",)`` must not refuse every model that has an ``env``
+    field. The exception is a model that keeps undeclared keys (``extra="allow"``), whose
+    extra keys are caller data like any mapping's.
 
-    Lazily, because the container is the caller's: copying it to walk it would double the cost
-    of a large proposal before deciding anything about it.
+    ``str`` and ``bytes`` are leaves: reading a string element-wise would turn a deny-set of
+    whole values into a substring rule. So is anything that is not a sized, iterable
+    container -- a generator among them, which keeps the walk from consuming an iterator the
+    callable is about to receive.
+
+    Lazily, and one level at a time, because the container is the caller's: copying it to
+    walk it -- which is what ``model_dump`` and ``asdict`` do -- would double the cost of a
+    large proposal before deciding anything about it, and would recurse past the depth limit
+    the walk exists to enforce.
     """
-    if isinstance(value, str | bytes):
+    if isinstance(value, str | bytes | bytearray):
         return None
     if isinstance(value, Mapping):
         return chain(value.values(), value.keys())
+    if isinstance(value, BaseModel):
+        return chain((item for _, item in value), (value.model_extra or {}).keys())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return (getattr(value, item.name) for item in dataclasses.fields(value))
     if isinstance(value, Collection):
         return iter(value)
     return None
@@ -195,26 +278,41 @@ def _deny_hit(value: object, deny: Collection[object], *, depth: int = 0) -> _De
     language model proposing ``targets=["dev", "prod"]`` sends. Permission is deliberately not
     read this way; :meth:`ArgumentConstraint.check` says why.
 
+    A value with no members is matched twice: as it is, and as a grant could have spelled it
+    (:func:`_spelled`). One that can be read neither way is reported as ``"unreadable"``
+    rather than admitted. That is the same rule the depth limit applies, for the same reason:
+    a deny-set that cannot see a value cannot show it is not denied.
+
     Args:
         value: The proposed value, or a sub-value of one.
         deny: The members no value may be.
         depth: How far inside the original proposal ``value`` sits.
 
     Returns:
-        Where the match was, ``"depth"`` if a container was left unsearched at
-        :data:`_DENY_DEPTH_LIMIT`, or ``None`` if nothing in ``value`` is denied.
+        Where the match was; ``"depth"`` if a container was left unsearched at
+        :data:`_DENY_DEPTH_LIMIT`; ``"unreadable"`` if a value could not be read at all; or
+        ``None`` if nothing in ``value`` is denied.
     """
+    hit: _DenyHit = "value" if depth == 0 else "element"
     if any(_same_value(value, member) for member in deny):
-        return "value" if depth == 0 else "element"
+        return hit
     elements = _elements(value)
     if elements is None:
-        return None
+        spelled = _spelled(value)
+        if spelled is value:
+            return "unreadable" if not isinstance(value, _JSON_NATIVE) and _opaque(value) else None
+        if any(_same_value(spelled, member) for member in deny):
+            return hit
+        # A type whose JSON form is itself a container: read that form like any other.
+        elements = _elements(spelled)
+        if elements is None:
+            return None
     if depth >= _DENY_DEPTH_LIMIT:
         return "depth"
     for element in elements:
-        hit = _deny_hit(element, deny, depth=depth + 1)
-        if hit is not None:
-            return hit
+        found = _deny_hit(element, deny, depth=depth + 1)
+        if found is not None:
+            return found
     return None
 
 
@@ -394,14 +492,21 @@ class ArgumentConstraint(BaseModel):
         and the order runs from the coarsest rule to the finest.
 
         The vocabulary is scalar-only but for one asymmetry: ``deny`` is read element-wise and
-        nothing else is. It walks a proposed container — a mapping's values and its keys, any
-        other collection that is not a ``str`` or ``bytes``, and on through nesting as far as
-        :data:`_DENY_DEPTH_LIMIT` — and rejects the value if anything inside it is denied, or
-        if the container was too deep to finish reading. Every other rule compares the value
-        as a whole and so rejects a container outright, ``allow`` as ``allow-set`` and the
-        pattern and the bounds as ``not-comparable``. That is deliberate and not an oversight
-        to tidy up: reading denial element-wise only ever *narrows* what a principal may pass,
-        while reading permission the same way would widen it.
+        nothing else is. It walks a proposed container — a mapping's values and its keys, the
+        fields of a pydantic model or a dataclass, any other collection that is not a ``str``
+        or ``bytes``, and on through nesting as far as :data:`_DENY_DEPTH_LIMIT` — and rejects
+        the value if anything inside it is denied, if the container was too deep to finish
+        reading, or if it holds an object nothing can be read out of. Every other rule
+        compares the value as a whole and so rejects a container outright, ``allow`` as
+        ``allow-set`` and the pattern and the bounds as ``not-comparable``. That is deliberate
+        and not an oversight to tidy up: reading denial element-wise only ever *narrows* what
+        a principal may pass, while reading permission the same way would widen it.
+
+        Every rule reads a typed value as a grant could have spelled it. A grant is JSON and
+        a validated argument is a Python object, so an ``Enum`` member is compared as its
+        value, a ``UUID`` and a ``Path`` as their text, ``bytes`` as the text they encode —
+        without which an allow-set over such a parameter refuses everything and a deny-set
+        over it refuses nothing.
 
         Args:
             name: The parameter name, used to label a rejection.
@@ -411,13 +516,25 @@ class ArgumentConstraint(BaseModel):
             ``None`` if the value is acceptable, otherwise the rejection describing the first
             rule it violated. Never raises, whatever the proposal holds.
         """
-        if self.allow is not None and not any(_same_value(value, m) for m in self.allow):
+        # The scalar rules read a typed value as a grant could have spelled it. For a value
+        # already in JSON's vocabulary, and for a container, ``spelled`` is the value itself.
+        spelled = _spelled(value)
+
+        if self.allow is not None and not any(
+            _same_value(value, m) or _same_value(spelled, m) for m in self.allow
+        ):
             return self._reject(
                 name, "allow-set", "Value is not one of the permitted values", value
             )
 
         if self.deny is not None:
-            match _deny_hit(value, self.deny):
+            try:
+                hit = _deny_hit(value, self.deny)
+            except Exception:
+                # A container whose iteration raises is one that could not be read, and this
+                # method promises not to raise. Fail closed, like every other unread value.
+                hit = "unreadable"
+            match hit:
                 case "value":
                     return self._reject(name, "deny-set", "Value is explicitly denied", value)
                 case "element":
@@ -433,9 +550,18 @@ class ArgumentConstraint(BaseModel):
                         "Value is nested too deeply to be read against the denied values",
                         value,
                     )
+                case "unreadable":
+                    # The same rule, for an object rather than a depth: nothing can be read
+                    # out of it, so nothing shows it is not one of the denied values.
+                    return self._reject(
+                        name,
+                        "deny-set",
+                        "Value cannot be read against the denied values",
+                        value,
+                    )
 
         if self.pattern is not None:
-            if not isinstance(value, str):
+            if not isinstance(spelled, str):
                 return self._reject(
                     name,
                     "not-comparable",
@@ -451,7 +577,7 @@ class ArgumentConstraint(BaseModel):
                     "Value cannot be checked because the configured pattern is invalid",
                     value,
                 )
-            if compiled.fullmatch(value) is None:
+            if compiled.fullmatch(spelled) is None:
                 return self._reject(
                     name,
                     "pattern",
@@ -460,7 +586,7 @@ class ArgumentConstraint(BaseModel):
                 )
 
         if self.minimum is not None:
-            number = _as_number(value)
+            number = _as_number(spelled)
             if number is None:
                 return self._reject(
                     name,
@@ -474,7 +600,7 @@ class ArgumentConstraint(BaseModel):
                 )
 
         if self.maximum is not None:
-            number = _as_number(value)
+            number = _as_number(spelled)
             if number is None:
                 return self._reject(
                     name,

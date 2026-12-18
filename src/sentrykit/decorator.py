@@ -24,6 +24,7 @@ from typing import Any, Final, ParamSpec, TypeVar, cast, overload
 from sentrykit.cedar import EntityRef
 from sentrykit.context import Principal, current_principal
 from sentrykit.engine import ArgumentSpec, Governor, derive_action, get_governor
+from sentrykit.envelope import set_last_envelope
 from sentrykit.errors import ConfigurationError, NoContext
 
 __all__ = [
@@ -215,6 +216,9 @@ def _wrap_sync(
 
     @functools.wraps(fn)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+        # Before anything can refuse: a call that is turned away for having no principal
+        # must not leave the previous caller's envelope readable as if it were its own.
+        set_last_envelope(None)
         # Stripped before binding: ``_as`` is sentrykit's keyword, not the callable's.
         principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
         active = meta.governor or get_governor()
@@ -238,6 +242,7 @@ def _wrap_async(
 
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+        set_last_envelope(None)
         principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
         active = meta.governor or get_governor()
         plan = active.plan(

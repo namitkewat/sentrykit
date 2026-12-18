@@ -57,6 +57,19 @@ The order carries meaning:
 5. **Invoke.**
 6. **Envelope.** The caller is told what was processed, rejected and defaulted.
 
+One thing happens before step 1: the proposal is **brought to the callable's declared types**.
+`"5"` for an `int` parameter becomes `5`, and `"prod"` for an `Enum` parameter becomes the
+member — the same coercion validation applies at step 4. The gate and the filter both decide
+about that value, because it is the one the callable would receive. A rule that judged the
+spelling the caller chose would be deciding about a different value, and a deny-set of `(5,)`
+would keep `"5"`. A value that will not coerce is judged exactly as it was sent.
+
+And one thing happens after step 4: the validated arguments are held to the same constraints
+once more, immediately before they are passed. For an ordinary signature nothing changes
+between the two checks. If something did — a validator that alters a value each time it runs,
+or a policy default that validates into something its own rule refuses — the call is refused
+with `ArgumentRejected` rather than run, under either `arg_handling`.
+
 `Governor.plan()` performs steps 1–4 and `Governor.invoke()` performs 5–6. They are separate
 so a decision can be reached *without* performing the side effect — which is what tool-manifest
 filtering needs in order to decide whether a model should even be shown a tool.
@@ -134,9 +147,18 @@ A few deliberate sharp edges:
   surprise.
 - An unparseable `pattern` **rejects the value** and logs once, rather than raising. Filtering
   promises not to raise, so a malformed grant fails closed.
+- **A rule reads a typed value as a grant could have spelled it.** A grant is data, so its
+  members are strings, numbers and booleans; a validated argument is as likely to be an `Enum`
+  member, a `UUID`, a `Path` or a date. Every rule compares such a value in the form it
+  serializes to — an enum member as its value, a `UUID` and a `Path` as their text, `bytes` as
+  the text they encode, a date as its ISO form — so `allow=("eu",)` admits `Region.EU` and
+  `deny=("prod",)` refuses `Env.PROD`. The reading runs one way: a value JSON can already
+  spell is only ever itself, so `1` is not `"1"`.
 - **`deny` reads inside containers; every other rule judges the whole value.** A deny-set is
   matched against the value and then against what the value *contains* — list and tuple
-  elements, set members, and both the keys and the values of a mapping, recursively. So
+  elements, set members, both the keys and the values of a mapping, and the fields of a
+  pydantic model or a dataclass, recursively. That last part matters at a web boundary, where
+  a JSON body reaches your route as a model rather than as a `dict`. So
   `deny=("prod",)` refuses `"prod"` and `["dev", "prod"]` alike, and wrapping a forbidden value
   in a list is not a way past the rule. `allow`, `pattern` and the bounds do the opposite: they
   compare the value as a whole, so a container is refused outright rather than checked
@@ -145,7 +167,9 @@ A few deliberate sharp edges:
   means for `["eu"]` or for `[]`, and a wrong answer there grants something nobody granted.
   There is no way to say "every element must be in this set" today.
 - A structure nested beyond a fixed depth, or one that refers to itself, is **refused** by a
-  deny-set rather than searched. A value that cannot be read cannot be shown to satisfy a rule.
+  deny-set rather than searched. So is an object nothing can be read out of — one with no JSON
+  form, no members and no equality of its own, such as an open file or an iterator. A value
+  that cannot be read cannot be shown to satisfy a rule.
 - **A numeric bound compares anything real.** `int`, `float`, `Decimal` and `Fraction` all work,
   each at its own precision — which is what makes `maximum=1000` usable on
   `def issue_refund(amount: Decimal)`. The bound itself is written as an `int` or a `float`;
@@ -228,11 +252,12 @@ the call may happen, and the argument layer decides what it may carry.
 | --- | --- |
 | `NoContext` | No ambient principal and no `_as=`. Fail-closed, always. |
 | `AuthzDenied` | The gate refused. Carries `determining_policies` and, for engine failures, `engine_errors`. |
-| `ArgumentRejected` | An argument violated its constraint under `arg_handling="strict"`. |
+| `ArgumentRejected` | An argument violated its constraint under `arg_handling="strict"` — or, under either setting, a value satisfied its constraint as proposed and no longer did once validated. |
 | `NoValidArguments` | The caller supplied arguments and **every one** was rejected. |
 | `DefaultUnavailable` | A required argument has neither a supplied value nor a default. |
 | `ValidationFailed` | The final argument set failed the callable's model. Carries pydantic's structured errors. |
 | `ReservedKey` | Supplied data spelled one of Cedar's reserved `__` keys. Refused under either fail mode. |
+| `UnrepresentableValue` | Supplied data has no form Cedar can read: nested too deeply, containing itself, or not well-formed Unicode. Refused under either fail mode. |
 | `ConfigurationError` | Bad settings, an unparseable policy, or no installed governor. |
 
 `NoValidArguments` fires *even when defaults could complete the call*. That is deliberate:
@@ -263,7 +288,15 @@ failure under either fail mode.
 
 `fail_mode="open"` exists to tolerate *operator* error — a policy set that will not evaluate
 should not take an application down with it. It is not a tolerance for caller input, which is
-why the boundary below is enforced ahead of the gate rather than through it.
+why the boundaries below are enforced ahead of the gate rather than through it.
+
+Be exact about what that leaves. No supplied value can make the *request* unreadable, so a
+caller cannot produce an engine failure just by choosing an argument. A policy that reads an
+argument can still fail to evaluate on a value of a type it did not expect —
+`context.args.limit > 100` when `limit` arrived as a string or a float — and under
+`fail_mode="open"` that evaluation error allows the call. Guard such a condition with `has`
+and `is`, bound the argument with a constraint, or leave `fail_mode` at `closed`, where an
+evaluation error refuses.
 
 ## Arguments as policy input
 
@@ -283,6 +316,29 @@ sentrykit refuses any supplied mapping that spells one, anywhere in the request,
 
 The refusal is deliberately not routed through `fail_mode`: it happens before Cedar is
 consulted, so there is no engine failure for `open` to tolerate.
+
+### Supplied data always has a form Cedar can read
+
+Cedar's request is JSON with a 64-bit integer, a bounded nesting depth and well-formed
+Unicode, and a request outside any of those is one the evaluator cannot parse. So every
+supplied value is rendered into something it can:
+
+| Value | Reaches policy as |
+| --- | --- |
+| `bool`, `str`, an `int` that fits 64 bits | itself |
+| `float`, `Decimal`, a larger `int` | its exact text — truncating would change what a policy decides |
+| `datetime`, `date` | epoch seconds |
+| `Enum` member | its value |
+| `bytes` | the text they spell |
+| `dict`, a pydantic model, a dataclass | a record, so `context.args.body.region` works whichever one arrived |
+| `list`, `tuple`, `set` | a set |
+| `None` | absent, which is what `has` tests for |
+
+What has no such form is refused with `UnrepresentableValue` before Cedar is asked: a value
+nested more than 32 containers deep or containing itself, text holding a lone surrogate, an
+entity reference whose type is not a Cedar name. Like `ReservedKey`, that refusal is not
+`fail_mode`'s to arbitrate — otherwise a caller holding no permit could turn their denial
+into an engine failure, and under `open` into an allow, by choosing what to send.
 
 ### An entity-valued argument lets the caller choose the entity — *type included*
 
@@ -344,6 +400,11 @@ carried on the object at all.
 At `summary`, `defaults_applied` keeps the argument names as keys with `null` values, so the
 field has one shape at every verbosity and `defaults_applied.keys()` always works.
 
+Where the envelope does carry values, an argument marked `Sensitive` — or named by a masking
+obligation — appears as `[redacted]`, in `processed`, in `defaults_applied` and on a
+rejection. That is the `redaction` setting, on by default; turning it off puts the values
+back. It is separate from the audit trail, whose masking cannot be turned off.
+
 The three outcome fields have nothing for verbosity to trim: `narrowed` is a boolean,
 `narrowed_arguments` repeats names that `rejected` already carries at `summary`, and `guidance`
 is a sentence built from those names alone — no values, no policy ids. That is deliberate. A
@@ -370,13 +431,21 @@ same as `rejected` being non-empty, and the difference runs both ways:
 
 There are two channels, and the one most people meet first is the narrower of the two.
 
-**`last_envelope()` is the mechanism.** Every decision — allow and refusal alike — leaves its
-envelope on the context, whatever the protected callable returned. That is the channel the
-framework providers read, and the only one that always works.
+**`last_envelope()` is the mechanism.** Every call that runs leaves its envelope on the
+context, whatever the protected callable returned, and so does a refusal at the gate. That is
+the channel the framework providers read, and the only one that always works. It is cleared
+when the next decision begins, so it is never left over from an earlier call; a refusal after
+the gate — a rejected argument, a missing default — carries its detail on the raised error
+instead.
 
 **The `_authz` key is a convenience layered on top.** When a protected callable returns a
-*mapping*, sentrykit writes the envelope into it under `_authz`, so the report travels with the
-answer and an agent's model reads it without anyone wiring anything. That is genuinely useful
+*mapping*, sentrykit hands back a shallow copy of it carrying the envelope under `_authz`, so
+the report travels with the answer and an agent's model reads it without anyone wiring
+anything. A copy, because the mapping is yours: a function that returns a cached or
+module-level `dict` gives every caller the same object, and one caller's report must not be
+written where the next will read it. The key is sentrykit's at the top level — a result that
+carries its own `_authz` has it replaced, or removed when no envelope is attached. That is
+genuinely useful
 and it is why the README leads with it. But it is conditional on your return type, and the
 condition is not a small one:
 

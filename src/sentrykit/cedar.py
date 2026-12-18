@@ -28,6 +28,7 @@ Three things this module owns that callers should not re-implement:
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -40,8 +41,9 @@ from enum import Enum
 from typing import Final, Literal, NamedTuple
 
 import cedarpy
+from pydantic import BaseModel
 
-from sentrykit.errors import ConfigurationError, ReservedKey
+from sentrykit.errors import ConfigurationError, ReservedKey, UnrepresentableValue
 
 __all__ = [
     "RESERVED_KEY_PREFIX",
@@ -71,6 +73,32 @@ RESERVED_KEY_PREFIX: Final = "__"
 ``__entity`` and ``__extn`` are the two Cedar defines today, and the prefix as a whole is
 reserved — so the check is on the prefix, not on the two spellings, and stays correct if
 Cedar adds a third.
+"""
+
+_TYPE_NAME_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+"""The shape of a Cedar entity type name: identifiers joined by ``::``."""
+
+_RESERVED_NAMES: Final = frozenset(
+    {"true", "false", "if", "then", "else", "in", "like", "has", "is", "__cedar"}
+)
+"""Identifiers Cedar reserves, none of which may be a segment of an entity type name.
+
+Established against the evaluator rather than read off its grammar: each of these, as a type
+or as one segment of a namespaced type, makes Cedar reject the whole request.
+"""
+
+_LONG_MIN: Final = -(2**63)
+_LONG_MAX: Final = 2**63 - 1
+"""The range of Cedar's only integer type, a signed 64-bit ``Long``."""
+
+RENDER_DEPTH_LIMIT: Final = 32
+"""How many containers deep a supplied value is rendered for Cedar.
+
+A request is caller input, so it can be nested past any plausible depth or contain itself.
+Cedar's own JSON reader stops at a fixed depth and answers a request beyond it with
+``NoDecision`` — an engine failure, which ``fail_mode="open"`` would wave through — so the
+walk stops well short of that and the value is refused with
+:class:`~sentrykit.errors.UnrepresentableValue` instead. No policy reads thirty records down.
 """
 
 DecisionLiteral = Literal["allow", "deny", "no-decision"]
@@ -341,6 +369,10 @@ class PolicyEngine:
             ConfigurationError: If the request's per-request entities cannot be merged onto
                 the base graph — for example a delta uid that duplicates a different base
                 entity. That is a wiring fault, not a decision.
+            ReservedKey: If supplied data spells one of Cedar's reserved ``__`` keys.
+            UnrepresentableValue: If supplied data has no form Cedar can read. Both are
+                raised before the evaluator is asked, so neither is an engine failure and
+                neither is ``fail_mode``'s to arbitrate.
         """
         entity_handle = self._entity_handle
         if request.entities:
@@ -352,9 +384,9 @@ class PolicyEngine:
                 ) from exc
 
         payload: dict[str, object] = {
-            "principal": request.principal.as_json(),
-            "action": request.action.as_json(),
-            "resource": request.resource.as_json(),
+            "principal": _reference(request.principal, "principal"),
+            "action": _reference(request.action, "action"),
+            "resource": _reference(request.resource, "resource"),
             "context": _coerce_mapping(request.context),
         }
         if request.correlation_id is not None:
@@ -411,13 +443,24 @@ def coerce_value(value: object) -> object | None:
     makes the whole entity set fail to parse. Coercing at this boundary is what keeps a
     caller-supplied ``None`` from quietly denying every request.
 
-    The mapping: ``None`` becomes ``None`` and is dropped by the caller; ``bool``, ``int``
-    and ``str`` pass through; ``datetime`` and ``date`` become epoch seconds so policies can
-    compare them against ``context.now``; ``float`` and ``Decimal`` are rendered as strings,
-    since silently truncating them to integers would change what a policy decides;
-    :class:`EntityRef` becomes Cedar's ``{"__entity": ...}`` form; mappings and sequences
-    recurse, dropping any element or entry that coerces to ``None``. Anything else is
-    stringified.
+    The mapping: ``None`` becomes ``None`` and is dropped by the caller; ``bool`` and ``str``
+    pass through, and so does an ``int`` that fits Cedar's 64-bit ``Long``; ``datetime`` and
+    ``date`` become epoch seconds so policies can compare them against ``context.now``;
+    ``float``, ``Decimal`` and an ``int`` outside the ``Long`` range are rendered as strings,
+    since silently truncating them would change what a policy decides; ``bytes`` become the
+    text they spell; :class:`EntityRef` becomes Cedar's ``{"__entity": ...}`` form; mappings
+    and sequences recurse, dropping any element or entry that coerces to ``None``; a pydantic
+    model and a dataclass are rendered as a record of their fields, so a policy can read
+    ``context.args.body.region`` whether the body arrived as a ``dict`` or as the model a web
+    framework validated it into. Anything else is stringified.
+
+    **Rendering is total.** Every supplied value either has a Cedar representation or is
+    refused here with :class:`~sentrykit.errors.UnrepresentableValue` — one nested past
+    :data:`RENDER_DEPTH_LIMIT` or containing itself, text that is not well-formed Unicode, an
+    entity reference whose type is not a Cedar name. None of those may reach the evaluator,
+    because an unreadable *request* comes back as ``NoDecision``, which the governor
+    classifies as an engine failure and ``fail_mode="open"`` tolerates: a caller holding no
+    permit could otherwise choose to be allowed by choosing an argument.
 
     **A supplied mapping is never an escape form.** A record key beginning with ``__`` is
     reserved by Cedar — ``__entity`` promotes a record into a typed entity reference,
@@ -453,25 +496,34 @@ def coerce_value(value: object) -> object | None:
     Raises:
         ReservedKey: If a mapping anywhere inside ``value`` carries a key beginning with
             ``__``.
+        UnrepresentableValue: If ``value``, or anything inside it, has no form Cedar can
+            read.
     """
-    return _coerce(value, "")
+    return _coerce(value, "", 0)
 
 
-def _coerce(value: object, path: str) -> object | None:
-    """Coerce one value, carrying ``path`` so a rejection can say where it came from.
+def _coerce(value: object, path: str, depth: int) -> object | None:
+    """Coerce one value, carrying where it sits so a refusal can say so.
 
-    Split from :func:`coerce_value` only to keep the path out of the public signature: a
-    caller coercing a single value has no path to give, and the recursion needs one.
+    Split from :func:`coerce_value` only to keep ``path`` and ``depth`` out of the public
+    signature: a caller coercing a single value has neither to give, and the recursion needs
+    both.
     """
     if value is None:
         return None
     # bool before int: bool is a subclass of int, and Cedar distinguishes the two.
-    if isinstance(value, bool | int | str):
+    if isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        # Cedar's Long is 64-bit, and a request carrying a larger integer does not parse.
+        # Rendered exactly, like a float: truncating would change what a policy decides.
+        return value if _LONG_MIN <= value <= _LONG_MAX else str(value)
+    if isinstance(value, str):
+        return _text(value, path)
     if isinstance(value, EntityRef):
-        return {"__entity": value.as_json()}
+        return {"__entity": _reference(value, path)}
     if isinstance(value, Enum):
-        return _coerce(value.value, path)
+        return _coerce(value.value, path, depth)
     # datetime before date: datetime is a subclass of date.
     if isinstance(value, dt.datetime):
         moment = value if value.tzinfo is not None else value.replace(tzinfo=dt.UTC)
@@ -482,16 +534,82 @@ def _coerce(value: object, path: str) -> object | None:
     # policy decides (a 1.5 threshold becoming 1), so render the exact value as a string.
     if isinstance(value, float | Decimal):
         return str(value)
+    if isinstance(value, bytes | bytearray):
+        # The text they spell where they spell any, which is how the argument filter reads
+        # them too; a policy and a constraint must not disagree about what a value is.
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return str(bytes(value))
     if isinstance(value, Mapping):
-        return _coerce_mapping({str(key): item for key, item in value.items()}, path)
+        return _coerce_mapping({str(key): item for key, item in value.items()}, path, depth + 1)
+    # A model and a dataclass are records. Rendered field by field rather than through
+    # ``model_dump`` or ``asdict``: both copy the whole tree before anything has decided how
+    # deep it may be read, and the walk below already knows how to stop.
+    if isinstance(value, BaseModel):
+        return _coerce_mapping(dict(value), path, depth + 1)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = {item.name: getattr(value, item.name) for item in dataclasses.fields(value)}
+        return _coerce_mapping(fields, path, depth + 1)
     if isinstance(value, set | frozenset):
-        return _coerce_sequence(sorted(value, key=repr), path)
-    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
-        return _coerce_sequence(value, path)
-    return str(value)
+        return _coerce_sequence(sorted(value, key=repr), path, depth + 1)
+    if isinstance(value, Sequence):
+        return _coerce_sequence(value, path, depth + 1)
+    return _text(str(value), path)
 
 
-def _coerce_mapping(mapping: Mapping[str, object], path: str = "") -> dict[str, object]:
+def _text(value: str, path: str) -> str:
+    """Return ``value`` if it is text a JSON request can carry, and refuse it otherwise.
+
+    A Python ``str`` may hold a lone surrogate — ``json.loads`` produces one from an escape
+    such as ``"\\ud800"`` — and Cedar's reader rejects the whole request over it.
+
+    Raises:
+        UnrepresentableValue: If ``value`` cannot be encoded as UTF-8.
+    """
+    if value.isascii():
+        return value
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise UnrepresentableValue(path, "it is not well-formed Unicode text") from None
+    return value
+
+
+def _reference(reference: EntityRef, path: str) -> dict[str, str]:
+    """Render an entity reference, refusing one Cedar's reader would reject.
+
+    An id is free text; a type has to be a Cedar name. Both can be the caller's — a parameter
+    annotated :class:`EntityRef` is a caller-chosen reference, type included.
+
+    Raises:
+        UnrepresentableValue: If the type is not a Cedar name or either part is not
+            well-formed text.
+    """
+    name = reference.type
+    if (
+        not isinstance(name, str)
+        or not _TYPE_NAME_RE.fullmatch(name)
+        or not _RESERVED_NAMES.isdisjoint(name.split("::"))
+    ):
+        raise UnrepresentableValue(path, "it names an entity type that is not a Cedar name")
+    return {"type": reference.type, "id": _text(str(reference.id), path)}
+
+
+def _too_deep(path: str, depth: int) -> None:
+    """Refuse a container that sits deeper than :data:`RENDER_DEPTH_LIMIT`.
+
+    Raises:
+        UnrepresentableValue: If ``depth`` is past the limit, which is also how a structure
+            that contains itself ends.
+    """
+    if depth > RENDER_DEPTH_LIMIT:
+        raise UnrepresentableValue(path, "it is nested too deeply to be read, or contains itself")
+
+
+def _coerce_mapping(
+    mapping: Mapping[str, object], path: str = "", depth: int = 0
+) -> dict[str, object]:
     """Coerce every value of ``mapping``, dropping the keys with no Cedar representation.
 
     Dropping rather than substituting is deliberate: Cedar has no null, so a record with a
@@ -503,21 +621,27 @@ def _coerce_mapping(mapping: Mapping[str, object], path: str = "") -> dict[str, 
 
     Raises:
         ReservedKey: If any key begins with ``__``.
+        UnrepresentableValue: If the record sits too deep, or a key or a value inside it has
+            no form Cedar can read.
     """
+    _too_deep(path, depth)
     coerced: dict[str, object] = {}
     for key, value in mapping.items():
-        name = str(key)
+        # The key is checked against the *parent's* path: a key that is not text must not be
+        # spelled into the message that reports it.
+        name = _text(str(key), path)
         if name.startswith(RESERVED_KEY_PREFIX):
             raise ReservedKey(name, path)
-        item = _coerce(value, _within(path, name))
+        item = _coerce(value, _within(path, name), depth)
         if item is not None:
             coerced[name] = item
     return coerced
 
 
-def _coerce_sequence(values: Iterable[object], path: str = "") -> list[object]:
+def _coerce_sequence(values: Iterable[object], path: str = "", depth: int = 0) -> list[object]:
     """Coerce every element of ``values``, dropping the ones with no Cedar representation."""
-    coerced = (_coerce(value, f"{path}[{index}]") for index, value in enumerate(values))
+    _too_deep(path, depth)
+    coerced = (_coerce(value, f"{path}[{index}]", depth) for index, value in enumerate(values))
     return [item for item in coerced if item is not None]
 
 

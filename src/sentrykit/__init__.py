@@ -86,6 +86,7 @@ from sentrykit.errors import (
     ReservedKey,
     SentrykitError,
     SignatureDefaultRejected,
+    UnrepresentableValue,
     ValidationFailed,
 )
 from sentrykit.masking import Masker, Sensitive
@@ -160,6 +161,7 @@ __all__ = [
     "Settings",
     "SignatureDefaultRejected",
     "TemplateLink",
+    "UnrepresentableValue",
     "ValidationFailed",
     "__version__",
     "available",

@@ -131,8 +131,47 @@ class ReservedKey(SentrykitError):
         )
 
 
+class UnrepresentableValue(SentrykitError):
+    """Raised when supplied data has no form the Cedar evaluator can read.
+
+    Cedar's request is JSON with a 64-bit integer, a bounded nesting depth and well-formed
+    Unicode. A value nested past what is rendered, a structure that contains itself, or text
+    holding a lone surrogate would reach the evaluator as a request it cannot parse — and an
+    unparseable request is an *engine failure*, the thing ``fail_mode="open"`` exists to
+    tolerate. Left alone, a caller holding no permit at all could choose to be allowed by
+    choosing an argument.
+
+    So the request is refused instead of decided, on the same terms as
+    :class:`ReservedKey` and for the same reason: ``fail_mode`` arbitrates operator error,
+    never caller input.
+
+    The message names where the value was and never what it was. It travels into logs, the
+    audit record's ``reason`` and a refusal body, and the value is caller data nobody has
+    masked yet.
+
+    Attributes:
+        path: Where the value appeared inside the request context, e.g. ``args.payload[2]``.
+            Empty when the value was coerced on its own.
+        reason: Why it cannot be represented, as the tail of a sentence.
+    """
+
+    def __init__(self, path: str, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        located = f" at {path!r}" if path else ""
+        super().__init__(f"supplied value{located} cannot be evaluated: {reason}")
+
+
 class ArgumentRejected(SentrykitError):
-    """Raised (in strict mode) when a supplied argument violates its policy constraint."""
+    """Raised when an argument violates its policy constraint and is not narrowed instead.
+
+    Under ``arg_handling="strict"`` that is the first argument the caller proposed that policy
+    refuses. Under either setting it is also a value that satisfied its constraint as proposed
+    and no longer does once validated — a validator changed it, or a policy default coerced
+    into something its own rule refuses. Narrowing refines what a caller *proposed*; a value
+    that only became unacceptable on the way to the callable is nobody's proposal, so there is
+    nothing to refine and the call is refused.
+    """
 
     def __init__(self, name: str, reason: str, policy: str | None = None) -> None:
         self.name = name

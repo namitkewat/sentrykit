@@ -7,6 +7,61 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+### Security
+
+- **A rule now decides about the value the callable receives.** The argument filter ran on the
+  proposal as it was sent, and validation coerced it afterwards, so a deny-set could be passed
+  by spelling: `deny=(5,)` on an `int` parameter kept `"5"` and the callable received `5`;
+  `True` arrived as `1`, `b"prod"` as `"prod"`. The proposal is now brought to the callable's
+  declared types before the gate and the filter see it, and the validated arguments are held
+  to the same rules once more before they are passed. An argument-aware `forbid` reads the
+  coerced value too.
+- **A deny-set reads inside a pydantic model and a dataclass.** It already read inside a `dict`
+  and a `list`; a JSON body reaches a web route as a model, and was not searched.
+- **Every rule reads a typed value as a grant could have spelled it.** An `Enum` member is
+  compared as its value, a `UUID` and a `Path` as their text, `bytes` as the text they encode.
+  Before, a deny-set over such a parameter refused nothing and an allow-set refused everything.
+- **An object a deny-set cannot read is refused.** One with no JSON form, no members and no
+  equality of its own — an iterator, an open handle — used to pass a deny-set unexamined.
+- **No supplied value is an engine failure.** Under `fail_mode="open"`, an integer outside 64
+  bits, a value nested past Cedar's reader, a lone surrogate or a reserved word as an entity
+  type made the request unparseable, which was classified as an engine failure and allowed — for
+  a principal holding no permit at all. Rendering for Cedar is now total: such a value is
+  rendered exactly or refused with the new `UnrepresentableValue`, under either fail mode.
+- **A misspelled per-action override no longer fails open.** `override_action(...,
+  fail_mode="Closed")` was stored unchecked and compared unequal to `"closed"`, so the action
+  ran fail-open. Overrides are validated when registered, and `configure` and `override_action`
+  both refuse a setting name that does not exist.
+- **One caller's `_authz` report is no longer written into an object another caller receives.**
+  The envelope was attached to the callable's own return value; it is attached to a shallow
+  copy.
+- **A closed context scope stays closed.** Resetting an inner scope after its outer one
+  restored the outer principal with both scopes closed.
+
+### Changed
+
+- **`redaction` is implemented.** It was documented as governing the caller-facing envelope and
+  did nothing. Arguments marked `Sensitive`, or named by a masking obligation, now appear as
+  `[redacted]` in a `verbose` or `debug` envelope unless `redaction` is turned off.
+- **A model or a dataclass argument reaches policy as a record**, so `context.args.body.region`
+  works whether the body arrived as a `dict` or as the model a framework validated it into. It
+  used to arrive as the object's `repr`.
+- **The proposal on record is the typed one.** `Invocation.proposed`, the audit record's
+  `proposed` and `context.args` carry the coerced values, so `"5"` for an `int` parameter is
+  recorded as `5`, and a coerced-but-unchanged argument is no longer reported as narrowed.
+- **A mapping result comes back as a copy carrying `_authz`**, not as the same object mutated.
+  With no envelope to attach, a top-level `_authz` key in the result is removed.
+- **`last_envelope()` is cleared when a decision begins**, so it never returns an earlier call's
+  envelope. A boundary's `EnvelopeRecorder` counts one call as one decision; it counted two.
+
+### Fixed
+
+- A value nested thousands of levels deep raised `RecursionError` out of the decision instead
+  of being refused and recorded.
+- `ArgumentConstraint.check` could raise on an object whose `__eq__` or iteration raises.
+- `ValidationFailed.errors` could not be serialized to JSON when a validator had raised.
+- The audit hash raised on a record whose proposal held text that is not well-formed Unicode.
+
 ### Added
 
 - **A social-preview card, and one place the palette is written down.** `brand/` holds the

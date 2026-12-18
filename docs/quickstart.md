@@ -272,7 +272,7 @@ override_action("tool.search_orders", arg_handling="strict")
 | `verbosity` | `off` / `summary` / `verbose` / `debug` | How much the `_authz` envelope discloses |
 | `arg_handling` | `lenient` / `strict` | Drop a rejected argument, or refuse the call |
 | `fail_mode` | `closed` / `open` | What an *engine failure* does — see [fail modes](concepts.md#fail-modes) |
-| `redaction` | bool | Mask sensitive values before they leave the engine |
+| `redaction` | bool | Redact `Sensitive` arguments out of the `_authz` envelope |
 | `envelope_on_success` | bool | Attach an envelope to successful calls |
 
 ## Skip step 1 entirely

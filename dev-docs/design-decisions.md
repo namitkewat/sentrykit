@@ -1262,3 +1262,212 @@ GitHub answers a missing blob path with its own "not found" page served under st
 raw host does not — `raw.githubusercontent.com` returned a plain 404 — so a link check over
 `blob/` URLs is a check that cannot fail, and the only honest way to verify one is to fetch it
 from the raw host or read the body.
+
+## ADR-038 — A rule decides about the value the callable receives, read as a grant could spell it
+**Decision.** Three changes, one invariant. (1) `Governor.plan` brings the proposal to the
+callable's declared types *before* the gate and the filter — `ArgumentSpec.coerce`, over a
+second generated model whose every field is optional — and that coerced proposal is what
+`context.args`, the filter and `Invocation.proposed` all carry. (2) `ArgumentConstraint.check`
+reads a typed value in the form it serializes to, and a deny-set walks the fields of a pydantic
+model and a dataclass as it already walked a mapping. (3) After validation,
+`Governor._hold_validated` re-checks every governed value in `processed` and refuses with
+`ArgumentRejected` if one fails, under either `arg_handling`.
+
+The invariant is the one the product is sold on: **a governed value that reaches the callable
+satisfies every rule that governs it.** It is now a Hypothesis property
+(`tests/unit/test_decision_properties.py`), and it was false in four ways.
+
+**What was wrong, measured at `Governor.plan` on 0.1.1.**
+
+| Rule | Proposed | Callable received |
+| --- | --- | --- |
+| `deny=(5,)` on `limit: int` | `"5"` | `5` |
+| `deny=(1,)` on `limit: int` | `True` | `1` |
+| `deny=("prod",)` on `env: str` | `b"prod"` | `"prod"` |
+| `deny=("prod",)` on `body: Body` | `Body(targets=["prod"])` | the same object |
+| `deny=("prod",)` on `env: Env` | `Env.PROD` (what FastAPI hands a route) | `Env.PROD` |
+| `allow=("dev",)` on `env: Env` | `Env.DEV` | refused — the rule was unusable |
+
+The first three are one fault: the filter ran on the raw proposal and pydantic coerced
+afterwards. `allow`, `pattern` and the bounds were safe by accident — each refuses a value of
+the wrong type as a non-member or `not-comparable` — so `deny`, the one rule whose "no match"
+outcome is *keep*, was the one that failed open. ADR-033 found exactly this shape for
+containers and closed it there; this is the same finding one layer out. The same spelling
+defeated an argument-aware `forbid`: Cedar's `==` across types is `false` without an error, so
+`forbid ... when { context.args.limit == 5 }` did not fire on `"5"`.
+
+The last three are the second fault, and it is reachable over HTTP, where the first is not: a
+web framework validates before the decorator runs, so the value *arrives* typed, and a grant —
+JSON in every shipped store — cannot spell an `Enum` member, a `UUID`, a `Path` or a model.
+
+**Why coerce first rather than only re-check after.** Re-checking after validation closes the
+hole in twenty lines, and it is kept as the backstop. On its own it would make the two
+boundaries disagree: `5` narrowed and refilled from the principal's default, `"5"` refused
+outright. Coercing first means the filter narrows `"5"` exactly as it narrows `5`, and a direct
+call behaves as the same call does through FastAPI. It also fixes a quirk nobody had filed:
+`Plan.narrowing()` compared `processed` against the raw proposal, so a coerced-but-unchanged
+argument was reported as narrowed.
+
+**Why a second model rather than a `TypeAdapter` per parameter.** The partial model shares the
+real one's annotations and config, so "coerced exactly as the final validation will coerce it"
+is true by construction rather than by keeping two code paths in step. A field that fails is
+set aside and judged as sent — a governing rule rejects it as before, an ungoverned one is left
+for the final validation to refuse as before — and the rest are retried without it.
+
+**The costs, stated.** Validation now runs twice on the happy path, which pydantic users
+already live with behind every web framework; a validator that is not idempotent is caught by
+the backstop rather than tolerated. Validators now run on input from a caller who may turn out
+to hold no permit, which is also what a web framework does. And the audit record's `proposed`
+is the typed proposal, not the bytes on the wire: `"5"` is recorded as `5`.
+
+**The spelling rule.** `_spelled` returns a JSON-native value untouched and renders anything
+else through `pydantic_core.to_jsonable_python` — an enum member as its value, `UUID`/`Path`/URL
+as text, `bytes` as the text they encode, dates as ISO strings — with `os.PathLike` handled
+first because the serializer knows `Path` but not `PurePath`, and secrets unwrapped because the
+callable will use the wrapped value. It runs **one way**: `1` is never read as `"1"` and a
+`Decimal` stays a number, so widening the reading for typed values does not blur the types JSON
+already distinguishes. For `allow` this is a widening from "never matches" to "matches its
+spelling", and that is the intent: a grant has no other way to name `Region.EU`.
+
+**Field names are schema; undeclared keys are data.** A mapping's keys are read by a deny-set
+because the caller chose them. A model's field names were written by the host, so `deny=("env",)`
+must not refuse every `Target` for having an `env` field — but a model with `extra="allow"`
+keeps keys the caller chose, and those are read.
+
+**An unreadable value is refused, and "unreadable" is narrow.** An object with no JSON form, no
+members and identity equality cannot equal a grant member by construction, so a deny-set over it
+was silently vacuous; it is now rejected with "Value cannot be read against the denied values".
+A value object with its own `__eq__` is *not* unreadable — comparing it is reading it — which
+keeps `deny=("prod",)` working against a hand-written `Region("dev")`. An iterator is refused
+unread and unconsumed. This amends ADR-033, which listed a generator as a leaf that was kept.
+Only an argument explicitly under a deny rule is affected.
+
+**`check` no longer raises on hostile objects.** `_same_value` treats an `__eq__` that raises as
+a non-match, and a container whose iteration raises is refused as unreadable. Both were found by
+the property test, not by review.
+
+## ADR-039 — Rendering for Cedar is total, so no supplied value is an engine failure
+**Decision.** `coerce_value` either renders a supplied value into something Cedar's request
+reader accepts or raises `UnrepresentableValue` before the evaluator is asked. The governor
+handles that error exactly as it handles `ReservedKey`: refused under either fail mode, audited
+as a denial with no determining policy. An `int` outside 64 bits is rendered as its exact text;
+`bytes` as the text they spell; a pydantic model and a dataclass as a record; a value nested
+more than `RENDER_DEPTH_LIMIT` (32) containers deep, a self-referential structure, text holding
+a lone surrogate, and an `EntityRef` whose type is not a Cedar name are refused.
+
+**What was wrong.** Measured on 0.1.1 with `fail_mode="open"` and a principal holding **no
+permit at all**:
+
+| Proposed | Cedar | Outcome |
+| --- | --- | --- |
+| an ordinary call | `Deny` | refused |
+| `limit=2**70` | `NoDecision`, "failed to parse schema from request" | **allowed** |
+| a value nested 200 deep | `NoDecision` | **allowed** |
+| `q="\ud800"` | `NoDecision` | **allowed** |
+| `EntityRef("if", ...)` | `NoDecision` | **allowed** |
+
+An unreadable *request* is indistinguishable, in Cedar's answer, from an unreadable policy set,
+and the governor classified both as the engine failure `fail_mode="open"` tolerates. So under
+fail-open the gate was the caller's to switch off, with no cooperation from any policy. The
+docstring on `ReservedKey` already said fail-open "exists to tolerate operator error, never
+caller input"; this makes it true for the request as a whole rather than for one spelling.
+Under fail-closed the same inputs were always refused, but as `AuthzDenied` with engine errors
+and an `ERROR` log line blaming the policy set.
+
+The same depth produced `RecursionError` at 5000 levels — an unhandled crash with no refusal
+record, where the constraint layer had a depth limit and a typed rejection (ADR-033).
+
+**Why refuse some and render others.** A value is rendered where an exact representation
+exists and refused where none does. A large integer has one — its text, which is the choice
+already made for `float` and `Decimal` and for the same reason. Depth and malformed text have
+none: replacing a lone surrogate would change what a policy compares, and truncating a
+structure would hide part of what a deny-set or a `forbid` was asked about.
+
+**Why 32.** `serde_json`, which reads the request, stops at 128. An `EntityRef` costs two
+levels, so 32 containers stays inside that with room to spare, and no policy reads thirty
+records down.
+
+**The reserved names were found, not looked up.** The entity-type check began as the
+identifier grammar; the property test then produced `EntityRef("if", "")`. The ten reserved
+words in `_RESERVED_NAMES` are the ones the evaluator rejected when each was tried as a type and
+as a segment of a namespaced type.
+
+**Models are records.** `_coerce` used to fall through to `str(value)` for a `BaseModel`, so a
+FastAPI body reached policy as its `repr` and `context.args.body.region` did not exist. It is
+rendered field by field — not through `model_dump`, which copies the tree before anything has
+bounded its depth — and the reserved-key check therefore applies to a model's extra fields.
+
+**What this does not close, and it is the larger half.** `fail_mode="open"` still allows a call
+whenever *any* policy errors during evaluation, including when Cedar's own answer was `Deny`
+because no permit matched. A policy that reads an argument with a typed operator —
+`context.args.limit > 100` — errors on a string or a float, and the caller chooses the type.
+Measured: no permit, a `forbid` comparing `context.args.payload > 3`, `payload=1.5` →
+`decision=deny`, one evaluation error, **allowed**. A Cedar schema that types `context.args`
+has the same property, since a mismatched request is `NoDecision`. Totality removes the lever
+that needed no policy to cooperate; this one needs a policy that reads caller data unguarded.
+Whether fail-open should be narrowed so that it never *invents* a permit — tolerating errors
+beside a clean `Allow`, and nothing else — is a change to a documented mode and is the
+maintainer's decision. The docs now state the behaviour as it is.
+
+**Also fixed here.** `canonical_json` raised `UnicodeEncodeError` on a record whose proposal
+held a lone surrogate, so the refusal above could not be recorded. It encodes with
+`backslashreplace`: well-formed text never reaches that path, so every existing record hashes
+to the bytes it always did. The JSONL sink still cannot *write* such a record and reports it as
+dropped; that is the sink's to fix.
+
+## ADR-040 — Six edges of the core, closed together
+Found by an independent read of `context`, `decorator`, `config`, `errors` and `envelope`, each
+reproduced before it was fixed. None is a wrong decision by the engine; each is something
+around a right one.
+
+**A per-action override is validated at registration.** `override_action` stored its keyword
+arguments as given and `apply_overrides` applied them with `model_copy(update=...)`, which does
+not validate. The engine compares `fail_mode` by equality, so `override_action(a,
+fail_mode="Closed")` made the action fail **open** on a capital letter, `verbosity="OFF"` turned
+the envelope on, and an `hmac_key` passed as a plain string rendered raw in a debug trace.
+`configure(fail_mod="closed")` reported success and changed nothing, because the settings model
+ignores unknown names. Both now raise `ConfigurationError`, and an override is stored as its
+validated value.
+
+**`redaction` does what the docs said it did.** The setting was documented as governing the
+caller-facing envelope and was read by nothing. Under it — the default — an argument marked
+`Sensitive` or named by a masking obligation is `[redacted]` wherever a `verbose` or `debug`
+envelope would carry its value. Redacted rather than digested: the audit trail keeps an HMAC so
+records correlate, but an envelope goes to the caller and into a model's context, where nothing
+needs to correlate and a digest of a low-entropy value is something to enumerate. Refusal
+bodies built from the exception by an integration are not covered yet.
+
+**The envelope is attached to a copy.** `attach_envelope` wrote `_authz` into the callable's own
+return object. A function returning a cached or module-level `dict` hands every caller the same
+one, so one caller's principal and processed arguments were readable by the next — and by any
+unprotected path returning that object. A mutable mapping now comes back as a shallow copy; one
+that cannot be copied or will not take the key is returned as it was, rather than failing a
+call whose side effect has already happened.
+
+**`_authz` is sentrykit's key at the top level.** With no envelope to attach, a result's own
+`_authz` passed straight through, so data a tool merely relayed could speak with the envelope's
+authority to a model reading the result. It is removed. Nested occurrences are the callable's
+data and are left alone.
+
+**The last envelope is this decision's or nothing.** Only a gate refusal recorded a deny
+envelope; every other refusal left the previous call's *allow* readable from `last_envelope()`,
+as did a call refused for having no principal. It is cleared when a decision begins. Separately,
+`_success_envelope` and `attach_envelope` both recorded the envelope, so a boundary's
+`EnvelopeRecorder` counted one call as two decisions.
+
+**A closed scope stays closed.** `ContextScope.reset` restored by token, and a token restores
+what was ambient when it was taken. Resetting an inner scope after its outer one therefore put
+the outer principal back with both scopes closed. A scope now restores only while what is
+ambient is still what it established, and clears otherwise. A reset that found something else
+ambient is not counted as done: if it ran in the wrong context, the right one still holds the
+principal and must be able to remove it.
+
+**Smaller.** `ValidationFailed.errors` held the live exception object for a failure raised by a
+validator, so the refusal could not be serialized to JSON.
+
+**Left open, on purpose.** A bound method's `self` is bound as a proposed argument, so it counts
+as a surviving one and appears in the record; refusals raised before `plan()` — no principal, a
+bad `_as`, arguments that will not bind — write no audit record; `str(AuthzDenied)` carries
+policy ids regardless of verbosity, and a `summary` envelope keeps `rejected[].policy`. Each
+needs a design answer rather than a guard.
+

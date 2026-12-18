@@ -47,6 +47,7 @@ from sentrykit.errors import (
     ReservedKey,
     SentrykitError,
     SignatureDefaultRejected,
+    UnrepresentableValue,
     ValidationFailed,
 )
 from sentrykit.masking import Masker, MaskStrategyName, sensitive_fields
@@ -83,6 +84,13 @@ _LOGGER: Final = logging.getLogger("sentrykit.engine")
 
 DEFAULT_RESOURCE_TYPE: str = "Resource"
 """Entity type used for the synthetic resource when a protected callable declares none."""
+
+_UNSET: Final = object()
+"""Default of every field of :attr:`ArgumentSpec.partial`, so that no field is required."""
+
+_ENVELOPE_MASKER: Final = Masker(default="redact")
+"""Redacts sensitive values out of a caller-facing envelope. Keyless on purpose: see
+:meth:`Plan.envelope`."""
 
 _GOVERNOR: Governor | None = None
 """The process-default governor. A plain global, not a ``ContextVar``: wiring is a
@@ -151,6 +159,9 @@ class ArgumentSpec:
         positional_only: The subset that must be passed positionally.
         required: Parameters with no Python-level default, which the call cannot omit.
         model: A pydantic model over the parameters, for validating the final argument set.
+        partial: The same model with every parameter optional, for bringing a *proposal* to
+            the declared types before anything decides about it. A proposal omits whatever
+            policy will default, so it cannot be validated against :attr:`model`.
         is_async: Whether the callable is a coroutine function.
         accepts_var_keyword: Whether the callable declares ``**kwargs``, in which case a
             policy default for an unlisted name is still deliverable.
@@ -162,6 +173,7 @@ class ArgumentSpec:
     positional_only: tuple[str, ...]
     required: frozenset[str]
     model: type[BaseModel]
+    partial: type[BaseModel]
     is_async: bool
     accepts_var_keyword: bool
 
@@ -219,14 +231,26 @@ class ArgumentSpec:
             else:
                 fields[parameter_name] = (annotation, parameter.default)
 
+        stem = getattr(fn, "__name__", "Protected")
+        # The same annotations with every parameter optional, so a proposed value is coerced
+        # exactly as the final validation will coerce it. A default is not validated, so the
+        # sentinel is never mistaken for a value of the parameter's type.
+        optional: dict[str, Any] = {
+            field_name: (annotation, _UNSET) for field_name, (annotation, _) in fields.items()
+        }
         try:
             model = create_model(
-                f"{getattr(fn, '__name__', 'Protected')}Arguments",
+                f"{stem}Arguments",
                 # ``extra="allow"`` rather than ``"forbid"``: the engine has already narrowed
                 # the mapping to this callable's own parameters, and forbidding extras would
                 # turn a policy default for a ``**kwargs`` callable into a hard failure.
                 __config__=ConfigDict(arbitrary_types_allowed=True, extra="allow"),
                 **fields,
+            )
+            partial = create_model(
+                f"{stem}Proposal",
+                __config__=ConfigDict(arbitrary_types_allowed=True, extra="allow"),
+                **optional,
             )
         except Exception as exc:  # re-raised with context below, never swallowed
             raise ConfigurationError(f"Cannot build an argument model for {name}: {exc}") from exc
@@ -238,6 +262,7 @@ class ArgumentSpec:
             positional_only=tuple(positional_only),
             required=frozenset(required),
             model=model,
+            partial=partial,
             is_async=inspect.iscoroutinefunction(fn),
             accepts_var_keyword=accepts_var_keyword,
         )
@@ -274,6 +299,52 @@ class ArgumentSpec:
                 continue
             proposed[parameter_name] = value
         return proposed
+
+    def coerce(self, proposed: Mapping[str, object]) -> dict[str, object]:
+        """Bring a proposal to the callable's declared types, before anything decides about it.
+
+        Validation coerces — ``"5"`` becomes ``5`` for an ``int`` parameter, ``b"prod"``
+        becomes ``"prod"`` for a ``str`` one, ``"prod"`` becomes ``Env.PROD`` — and it runs
+        last, on the final argument set. A rule that judged the spelling the caller chose
+        would be deciding about a different value from the one the callable receives, and a
+        deny-set, whose "no match" outcome is *keep*, would be the rule that paid for it. So
+        the gate and the filter are both handed what this returns.
+
+        A value that does not validate is left exactly as it was sent. It is then judged as
+        sent: a rule that governs it rejects it, and one that does not leaves it for the
+        final validation to refuse, which is what happened to it before this step existed.
+
+        Args:
+            proposed: The arguments as supplied, by parameter name.
+
+        Returns:
+            The same names in the same order, each value coerced where it could be.
+        """
+        pending = dict(proposed)
+        validated: BaseModel | None = None
+        # Each failed pass sets aside at least one name, so this ends within ``len`` passes;
+        # in practice pydantic reports every failing field at once and it ends in two.
+        while pending:
+            try:
+                validated = self.partial(**pending)
+                break
+            except ValidationError as exc:
+                failing = {
+                    str(error["loc"][0]) for error in exc.errors(include_url=False) if error["loc"]
+                } & pending.keys()
+                if not failing:
+                    # A failure that names no argument cannot be set aside, so nothing here
+                    # can be trusted as coerced. Leave the whole proposal as it was sent.
+                    return dict(proposed)
+                for failed in failing:
+                    del pending[failed]
+        if validated is None:
+            return dict(proposed)
+        fields = type(validated).model_fields
+        return {
+            key: (getattr(validated, key) if key in pending and key in fields else value)
+            for key, value in proposed.items()
+        }
 
     def split(self, arguments: Mapping[str, object]) -> tuple[list[object], dict[str, object]]:
         """Split a final argument mapping back into positional and keyword form.
@@ -345,8 +416,11 @@ class ArgumentSpec:
         try:
             validated = self.model(**arguments)
         except ValidationError as exc:
+            # Without ``ctx``: for a failure raised by a validator it holds the live
+            # exception object, which no JSON refusal body can carry. ``msg`` already says
+            # what ``ctx`` would.
             raise ValidationFailed(
-                [dict(error) for error in exc.errors(include_url=False)]
+                [dict(error) for error in exc.errors(include_url=False, include_context=False)]
             ) from exc
 
         # Only the keys that were actually passed come back. Letting the model's own
@@ -432,16 +506,38 @@ class Plan:
         return tuple(narrowed), tuple(unsupplied)
 
     def envelope(self) -> AuthzEnvelope | None:
-        """Build the caller-facing envelope for this plan, honoring its verbosity."""
+        """Build the caller-facing envelope for this plan, honoring its verbosity.
+
+        Under ``redaction`` — the default — an argument marked
+        :class:`~sentrykit.masking.Sensitive`, or named by a masking obligation, is replaced
+        outright wherever the envelope would have carried its value. Replaced rather than
+        digested: the audit trail keeps a keyed digest so records correlate, but an envelope
+        travels to the caller and into a model's context, where nothing needs to correlate
+        and a digest of a low-entropy value is one more thing to guess at.
+        """
         narrowed, unsupplied = self.narrowing()
+        processed: Mapping[str, object] = self.processed
+        rejected = self.rejected
+        defaults_applied: Mapping[str, object] = self.defaults_applied
+        if self.settings.redaction and self.settings.verbosity in ("verbose", "debug"):
+            # Only the two verbosities that carry values at all, so the default ``summary``
+            # never pays for introspecting the argument model.
+            named = _ENVELOPE_MASKER.plan(
+                declared=sensitive_fields(self.spec.model), obligations=self.obligations
+            )
+            if named:
+                redact: dict[str, MaskStrategyName] = dict.fromkeys(named, "redact")
+                processed = _ENVELOPE_MASKER.mask_mapping(processed, redact)
+                rejected = _ENVELOPE_MASKER.mask_rejections(rejected, redact)
+                defaults_applied = _ENVELOPE_MASKER.mask_mapping(defaults_applied, redact)
         return build_envelope(
             decision="allow" if self.allowed else "deny",
             action=str(self.invocation.action),
             resource=str(self.invocation.resource),
             principal=str(self.invocation.principal.uid),
-            processed=self.processed,
-            rejected=self.rejected,
-            defaults_applied=self.defaults_applied,
+            processed=processed,
+            rejected=rejected,
+            defaults_applied=defaults_applied,
             signature_defaults=self.signature_defaults,
             narrowed_arguments=narrowed,
             narrowed_without_replacement=unsupplied,
@@ -569,10 +665,16 @@ class Governor:
             ValidationFailed: If the final argument set does not satisfy the callable's
                 model.
         """
+        # A new decision begins, so nothing an earlier one left behind may be read as this
+        # one's. Most refusals raise without recording an envelope of their own.
+        set_last_envelope(None)
         settings = apply_overrides(self._settings or get_settings(), action.id)
         resource = resource or EntityRef(DEFAULT_RESOURCE_TYPE, action.id)
         invocation_id = invocation_id or uuid4().hex
-        proposed_arguments = dict(proposed or {})
+        # Coerced before the gate as well as before the filter. An argument-aware ``forbid``
+        # is a rule about a value too, and one that compared the caller's spelling would be
+        # defeated by the same ``"5"`` that defeats a deny-set.
+        proposed_arguments = spec.coerce(proposed or {})
         env = merge_environment(current_environment(), environment, proposed=proposed_arguments)
 
         context = {
@@ -610,17 +712,23 @@ class Governor:
                     correlation_id=invocation_id,
                 )
             )
-        except ReservedKey as exc:
+        except (ReservedKey, UnrepresentableValue) as exc:
             # Refused before Cedar is consulted, so there is no Cedar verdict to report and
-            # nothing for ``fail_mode`` to arbitrate: the request is forged, not the policy
-            # set broken, and fail-open exists to tolerate operator error rather than caller
-            # input. The synthesized decision exists only so the refusal is as auditable as
-            # any other -- a clean deny with no determining policy, which is what a default
-            # deny already looks like.
-            _LOGGER.error(
-                "Supplied data spelled a reserved Cedar key; refusing the request",
-                extra={**context, "reserved_key": exc.key, "path": exc.path},
-            )
+            # nothing for ``fail_mode`` to arbitrate: the request is forged or unreadable,
+            # not the policy set broken, and fail-open exists to tolerate operator error
+            # rather than caller input. The synthesized decision exists only so the refusal
+            # is as auditable as any other -- a clean deny with no determining policy, which
+            # is what a default deny already looks like.
+            if isinstance(exc, ReservedKey):
+                _LOGGER.error(
+                    "Supplied data spelled a reserved Cedar key; refusing the request",
+                    extra={**context, "reserved_key": exc.key, "path": exc.path},
+                )
+            else:
+                _LOGGER.warning(
+                    "Supplied data has no form Cedar can read; refusing the request",
+                    extra={**context, "path": exc.path, "reason": exc.reason},
+                )
             refused = CedarDecision(
                 allowed=False,
                 decision="deny",
@@ -715,6 +823,7 @@ class Governor:
             )
 
             processed = spec.validate(arguments)
+            self._hold_validated(processed, (granted, *ceilings), context)
         except SentrykitError as exc:
             self._audit_refusal(invocation, decision, spec, exc, rejected=rejected)
             raise
@@ -949,6 +1058,51 @@ class Governor:
                     "policy": item.policy,
                 },
             )
+
+    @staticmethod
+    def _hold_validated(
+        processed: Mapping[str, object],
+        layers: Sequence[ConstraintSet],
+        context: Mapping[str, object],
+    ) -> None:
+        """Hold the validated arguments to the rules, immediately before they are handed over.
+
+        The property the whole pipeline exists for is that the callable never receives a
+        governed value its constraint refuses. Everything upstream establishes that about
+        the values it was looking at; this states it about the ones that are about to be
+        passed, which is the only place it can be stated outright. The proposal was coerced
+        before it was filtered, so for an ordinary signature the two are the same values and
+        nothing here fires. It fires when they are not: a validator that is not idempotent
+        changed a value on its second pass, or a policy default — checked as the grant wrote
+        it — validated into something its own rule refuses.
+
+        A refusal rather than a second round of narrowing, under either ``arg_handling``.
+        Narrowing refines what a caller proposed; a value that became unacceptable only on
+        the way to the callable is nobody's proposal, and re-filtering it would mean
+        validating again, which is the step that just moved it.
+
+        Layer by layer, like the filter, so the refusal names the grant or the reviewed
+        policy whose rule it is.
+
+        Args:
+            processed: The validated arguments, as they will be passed.
+            layers: The principal's grant and each contributing ceiling.
+            context: Log context for the operational channel.
+
+        Raises:
+            ArgumentRejected: If a validated value does not satisfy a rule that governs it.
+        """
+        for layer in layers:
+            for name, constraint in layer.arguments.items():
+                if name not in processed:
+                    continue
+                rejection = constraint.check(name, processed[name])
+                if rejection is not None:
+                    _LOGGER.error(
+                        "A validated argument does not satisfy its constraint; refusing",
+                        extra={**context, "argument": name, "rule": rejection.rule},
+                    )
+                    raise ArgumentRejected(name, rejection.reason, rejection.policy)
 
     @staticmethod
     def _check_signature_defaults(
@@ -1234,12 +1388,12 @@ class Governor:
 
     @staticmethod
     def _success_envelope(plan: Plan) -> AuthzEnvelope | None:
-        """Build and record the envelope for a call that ran.
+        """Build the envelope for a call that ran.
 
-        Recorded here rather than only inside
-        :func:`~sentrykit.envelope.attach_envelope` so that a non-mapping return value —
-        which cannot carry the envelope itself — still leaves it on the context for a
-        framework provider to render.
+        Not recorded here: :func:`~sentrykit.envelope.attach_envelope` records every
+        envelope it is handed, whether or not the result can carry it, and recording it
+        twice made a boundary's :class:`~sentrykit.envelope.EnvelopeRecorder` count one call
+        as two decisions.
 
         Args:
             plan: The :class:`Plan` that was invoked.
@@ -1248,9 +1402,7 @@ class Governor:
             The envelope, or ``None`` when ``envelope_on_success`` is off or verbosity is
             ``off``.
         """
-        envelope = plan.envelope() if plan.settings.envelope_on_success else None
-        set_last_envelope(envelope)
-        return envelope
+        return plan.envelope() if plan.settings.envelope_on_success else None
 
 
 def install(

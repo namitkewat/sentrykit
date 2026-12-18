@@ -229,14 +229,15 @@ class ContextScope:
         ```
     """
 
-    __slots__ = ("_environment_token", "_principal_token", "_reset")
+    __slots__ = ("_environment", "_environment_token", "_principal_token", "_reset")
 
     def __init__(
         self,
         principal_token: Token[Principal | None],
         environment_token: Token[Mapping[str, object]],
+        environment: Mapping[str, object],
     ) -> None:
-        """Capture the tokens needed to undo one establishment.
+        """Capture what is needed to undo one establishment.
 
         Constructed by :func:`establish`; there is no reason for application code to build
         one directly.
@@ -244,20 +245,43 @@ class ContextScope:
         Args:
             principal_token: Token returned when the principal was set.
             environment_token: Token returned when the environment was set.
+            environment: The environment object this scope made ambient. Unique to the
+                establishment, so its identity says whether the ambient state is still this
+                scope's own.
         """
         self._principal_token = principal_token
         self._environment_token = environment_token
+        self._environment = environment
         self._reset = False
 
     def reset(self) -> None:
-        """Restore the principal and environment that were ambient before establishment.
+        """Undo this establishment, and never restore one that has itself been closed.
 
-        Idempotent: resetting an already-reset scope does nothing.
+        When what is ambient is still what this scope established, the previous principal
+        and environment come back — the ordinary nested case. When it is not, something else
+        has run since: an outer scope was reset first, or this is a different context from
+        the one that established it. A token restores whatever was ambient *when it was
+        taken*, and by then that may be a scope somebody has already closed; resetting an
+        inner scope after its outer one used to put the outer principal back with both
+        scopes closed. So in that case the context is cleared instead, which is the
+        fail-closed answer: the next protected call finds no principal rather than a stale
+        one.
+
+        Idempotent once it has undone its own establishment. A reset that found something
+        else ambient does not count as that: if it ran in the wrong context, the right one
+        still holds this scope's principal, and a later reset from there has to be able to
+        remove it.
         """
         if self._reset:
             return
-        # Mark first: a failed restore must not leave the scope re-resettable, since the
-        # fallback below has already put the context somewhere safe.
+        if _environment_var.get() is not self._environment:
+            _principal_var.set(None)
+            _environment_var.set(_EMPTY_ENVIRONMENT)
+            _logger.warning(
+                "Context scope was reset out of order or outside its originating context; "
+                "cleared the ambient principal instead of restoring an earlier one"
+            )
+            return
         self._reset = True
         _restore(_principal_var, self._principal_token, None)
         _restore(_environment_var, self._environment_token, _EMPTY_ENVIRONMENT)
@@ -295,8 +319,9 @@ def establish(principal: Principal, **environment: object) -> ContextScope:
     principal_token = _principal_var.set(principal)
     # Snapshot behind a read-only proxy: the environment a decision was made against should
     # not be able to change under the decision.
-    environment_token = _environment_var.set(MappingProxyType(dict(environment)))
-    return ContextScope(principal_token, environment_token)
+    snapshot = MappingProxyType(dict(environment))
+    environment_token = _environment_var.set(snapshot)
+    return ContextScope(principal_token, environment_token, snapshot)
 
 
 @contextmanager
