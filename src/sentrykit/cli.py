@@ -43,6 +43,7 @@ a failure for an audit-first library.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -57,11 +58,11 @@ from sentrykit import __version__
 from sentrykit.audit import AuthzAuditRecord, ChainVerdict, verify_chain
 from sentrykit.cedar import EntityRef, format_policies, validate_policies
 from sentrykit.config import ENV_PREFIX, get_settings
-from sentrykit.context import establish
+from sentrykit.context import action_key, establish
 from sentrykit.decorator import protect
 from sentrykit.engine import install
 from sentrykit.envelope import ENVELOPE_KEY, last_envelope
-from sentrykit.errors import ConfigurationError, SentrykitError
+from sentrykit.errors import AuditUnavailable, ConfigurationError, SentrykitError
 from sentrykit.policy.loader import pack_root
 from sentrykit.registry import build_audit_sink, build_grant_store
 from sentrykit.stores.base import (
@@ -71,6 +72,7 @@ from sentrykit.stores.base import (
     PolicyBundle,
     SupportsClose,
 )
+from sentrykit.stores.memory import check_grant
 
 if TYPE_CHECKING:  # pragma: no cover - imported for annotations only
     from collections.abc import Iterable, Mapping, Sequence
@@ -761,6 +763,11 @@ def _validate_policies(args: argparse.Namespace) -> int:
         for policy_id, messages in sorted(policy_errors.items())
         for message in messages
     ]
+    lines += [
+        f"  warning: more than one policy declares @id({name!r}); each is enforced as written, "
+        "but a decision naming it is ambiguous"
+        for name in _shared_ids(combined)
+    ]
     if format_check:
         lines += [
             f"  warning: {name} is not formatted as cedar would write it (not rewritten)"
@@ -768,9 +775,16 @@ def _validate_policies(args: argparse.Namespace) -> int:
         ]
 
     if ceiling_error is not None:
-        # An argument ceiling that will not load is a refusal at wiring time, so it fails the
+        # A declaration that will not load is a refusal at wiring time, so it fails the
         # command whether or not a schema was there to type-check the rest.
-        lines.append("  validation: failed - an argument ceiling does not load")
+        what = "an argument ceiling" if "ceiling" in ceiling_error else "a policy annotation"
+        lines.append(f"  validation: failed - {what} does not load")
+        exit_code = EXIT_FAILED
+    elif unparseable or file_errors:
+        # A file that does not parse fails the command with or without a schema. Without
+        # one there is nothing to type-check against, but "does not parse" needs no schema
+        # to be true, and a policy set that will not load is not one to ship.
+        lines.append("  validation: failed - a policy file does not parse")
         exit_code = EXIT_FAILED
     elif not validated:
         lines.append(
@@ -830,8 +844,25 @@ def _ceiling_error(policies: str) -> str | None:
         PolicyBundle.from_text(policies)
     except ConfigurationError as exc:
         message = str(exc)
-        return message if "ceiling" in message else None
+        # Everything a bundle refuses at load is reported — a malformed ceiling, an
+        # annotation one slip from one sentrykit reads — except a text that does not parse.
+        return None if "failed to parse" in message else message
     return None
+
+
+def _shared_ids(policies: str) -> tuple[str, ...]:
+    """Name every ``@id`` more than one policy in ``policies`` declares.
+
+    Enforcement does not depend on ids being unique, but everything a person reads does: a
+    refusal that names ``orders``, a report that counts by policy. A shared id is also what
+    a stale copy of a policy file left in the directory looks like.
+    """
+    try:
+        provenance = PolicyBundle.from_text(policies).provenance
+    except ConfigurationError:
+        return ()
+    declared = Counter(entry.policy_id for entry in provenance if entry.policy_id != entry.cedar_id)
+    return tuple(sorted(name for name, count in declared.items() if count > 1))
 
 
 def _schema_for(directory: Path, requested: str | None) -> Path | None:
@@ -934,10 +965,29 @@ def _run_grant(args: argparse.Namespace) -> int:
 
     kind, subject, value = _grant_target(args)
     expires_at = _parse_instant(expires, "--expires")[0] if expires else None
+    # One spelling of everything, *before* policy is asked. A rule about who may be granted
+    # what is a rule about values, and it must not be answerable by respelling one:
+    # ``root`` and ``User::"root"`` are one principal, and ``--parent 'Role::"admin"'`` is
+    # the same grant as ``--role admin``.
+    principal = str(EntityRef.parse(principal, default_type="User"))
+    action = action_key(action)
+    # Checked before the gate too, so a grant the store would refuse is refused before the
+    # decision to allow it has been written down.
+    check_grant(
+        GrantSpec(
+            principal=EntityRef.parse(principal),
+            kind=cast("GrantKind", kind),
+            subject=subject,
+            value=value,
+            action=action,
+            expires_at=expires_at,
+            reason=reason,
+        )
+    )
     governor, store = _install_from(args)
     actor = _resolve_actor(store, actor_uid)
 
-    with establish(actor, channel=CHANNEL):
+    with establish(actor, channel=CHANNEL, os_user=_os_user()):
         try:
             proposal = _propose_grant(
                 principal=principal,
@@ -965,7 +1015,30 @@ def _run_grant(args: argparse.Namespace) -> int:
         reason=cast("str | None", processed["reason"]),
     )
     record = store.grant(spec)
-    _record_mutation(governor, record, actor=actor, outcome="granted", reason=spec.reason)
+    try:
+        _record_mutation(governor, record, actor=actor, outcome="granted", reason=spec.reason)
+    except AuditUnavailable as exc:
+        # The grant is in the store and nothing says so. Take it back rather than leave an
+        # entitlement no record accounts for; if even that fails, say plainly that it stands.
+        try:
+            store.revoke(
+                record.id,
+                revoked_by=str(actor.uid),
+                reason="withdrawn: the grant could not be recorded in the audit trail",
+            )
+        except SentrykitError as undo:
+            print(
+                f"sentrykit: error: {exc}\nsentrykit: error: grant {record.id} WAS made and "
+                f"could not be withdrawn ({undo}); it stands, unrecorded.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"sentrykit: error: {exc}\nsentrykit: error: the grant could not be recorded, "
+                "so it was withdrawn; nothing was conferred.",
+                file=sys.stderr,
+            )
+        return EXIT_FAILED
 
     rendered = record.as_record()
     _emit(
@@ -997,13 +1070,42 @@ def _grant_target(args: argparse.Namespace) -> tuple[str, str, str | None]:
     parent: str | None = args.parent
     attribute: str | None = args.attribute
     if role:
-        return "role", role, None
+        # ``--role 'Role::"admin"'`` names the role ``admin``; a uid of any other type is
+        # not a role name and is left for the store to refuse.
+        named = _as_uid(role)
+        return "role", named.id if named is not None and named.type == "Role" else role, None
     if parent:
-        return "parent", parent, None
+        edge = EntityRef.parse(parent)
+        # A parent edge to a role *is* a role grant, and has to reach policy as one.
+        if edge.type == "Role":
+            return "role", edge.id, None
+        return "parent", str(edge), None
     name, separator, value = (attribute or "").partition("=")
     if not separator or not name.strip():
         raise ConfigurationError(f"--attribute {attribute!r} is not spelled key=value")
     return "attribute", name.strip(), value
+
+
+def _as_uid(text: str) -> EntityRef | None:
+    """Read ``text`` as a Cedar uid, or return ``None`` when it is a bare name."""
+    try:
+        return EntityRef.parse(text)
+    except ConfigurationError:
+        return None
+
+
+def _os_user() -> str:
+    """The operating-system account running this command.
+
+    ``--as`` names who the command acts *as*, and nothing checks that claim: whoever can run
+    the command and write the grant store can name anyone. The account that actually ran it
+    is the one fact here that was not typed in, so it goes into the request context — where
+    a policy can require it and the audit record keeps it.
+    """
+    try:
+        return getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        return "unknown"
 
 
 def _run_revoke(args: argparse.Namespace) -> int:
@@ -1020,7 +1122,7 @@ def _run_revoke(args: argparse.Namespace) -> int:
     governor, store = _install_from(args)
     actor = _resolve_actor(store, actor_uid)
 
-    with establish(actor, channel=CHANNEL):
+    with establish(actor, channel=CHANNEL, os_user=_os_user()):
         try:
             proposal = _propose_revoke(grant_id=requested_id, reason=requested_reason)
         except SentrykitError as exc:
@@ -1030,7 +1132,17 @@ def _run_revoke(args: argparse.Namespace) -> int:
     grant_id = str(processed["grant_id"])
     reason = cast("str | None", processed["reason"])
     record = store.revoke(grant_id, revoked_by=str(actor.uid), reason=reason)
-    _record_mutation(governor, record, actor=actor, outcome="revoked", reason=reason)
+    try:
+        _record_mutation(governor, record, actor=actor, outcome="revoked", reason=reason)
+    except AuditUnavailable as exc:
+        # Not undone: a revocation is the safe direction, and re-granting to tidy the books
+        # would restore an entitlement somebody just asked to remove. But it is said plainly.
+        print(
+            f"sentrykit: error: {exc}\nsentrykit: error: grant {record.id} WAS revoked, and "
+            "the revocation could not be recorded.",
+            file=sys.stderr,
+        )
+        return EXIT_FAILED
 
     rendered = record.as_record()
     _emit(

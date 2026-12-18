@@ -594,7 +594,10 @@ class ArgumentConstraint(BaseModel):
                     "Value is not a number and cannot be compared against a minimum",
                     value,
                 )
-            if number < self.minimum:
+            # A bound that is itself NaN answers False to every comparison, so ``<`` alone
+            # would refuse nothing. It is tested for first and refuses everything, which is
+            # what a NaN ``maximum`` already does through :func:`_exceeds`.
+            if self.minimum != self.minimum or number < self.minimum:
                 return self._reject(
                     name, "minimum", f"Value is below the minimum of {self.minimum}", value
                 )
@@ -694,6 +697,9 @@ class ArgumentConstraint(BaseModel):
             default would restate the same fault once per value.
         """
         structural: list[str] = []
+        for bound, value in (("minimum", self.minimum), ("maximum", self.maximum)):
+            if value is not None and value != value:
+                structural.append(f"{bound} is not a number, so no value can satisfy it")
         if self.pattern is not None and _compiled(self.pattern) is None:
             structural.append(f"pattern {self.pattern!r} is not a valid regular expression")
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
@@ -992,8 +998,21 @@ def parse_ceiling(declaration: str | None, *, policy: str) -> ConstraintSet:
         # is arranged to prevent, so it is an error rather than an empty set.
         raise ConfigurationError(f"policy {policy!r} declares an empty argument ceiling")
 
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        # JSON allows a key twice and a parser keeps the last. In a ceiling that reads
+        # ``{"maximum": 100, "maximum": 999999999}`` as the larger number, with the smaller
+        # one sitting first in the file for a reviewer to find.
+        keys = [key for key, _ in pairs]
+        repeated = sorted({key for key in keys if keys.count(key) > 1})
+        if repeated:
+            raise ConfigurationError(
+                f"policy {policy!r} declares an argument ceiling that names "
+                f"{', '.join(map(repr, repeated))} more than once"
+            )
+        return dict(pairs)
+
     try:
-        parsed = json.loads(declaration)
+        parsed = json.loads(declaration, object_pairs_hook=unique)
     except json.JSONDecodeError as exc:
         raise ConfigurationError(
             f"policy {policy!r} declares an argument ceiling that is not valid JSON: {exc}"

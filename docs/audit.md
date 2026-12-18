@@ -92,10 +92,48 @@ record.proposed["account"] in record.principal.constraints[action]["account"]["a
 `minimum` and `maximum` are **not** masked. A bound is a rule rather than a value — it
 identifies nobody, and it is usually the thing you came to read.
 
+A marker **inside** a structured argument is honoured where it sits. A JSON body reaches a
+route as a model, and the secret is usually a field of it rather than the whole thing:
+
+```python
+class Card(BaseModel):
+    number: Annotated[str, Sensitive("redact")]
+    holder: str
+
+@protect(action="payments.charge")
+def charge(card: Card, amount: int) -> dict: ...
+```
+
+The record holds `{"number": "[redacted]", "holder": "A. Lovelace"}` and names the field in
+`masked` as `card.number`. The marker is read off the value's own class, so it is found at any
+depth — inside a list of models it is reported as `cards[].number` — and it works for a
+dataclass too. A body that failed validation never became a model, so there the parameter's
+declared type says which keys to mask.
+
+A sensitive argument's `pattern` is masked where the record describes the constraint, and it
+is also withheld from the sentence that explains a rejection, which would otherwise quote it.
+
 One gap worth knowing about: a **mutation** record is not masked. A grant write has no
 determining policies and no protected callable, so nothing declares which of its fields are
 sensitive, and an `attribute` grant's value and the constraint it carries reach the sink as
-written. Keep that in mind when choosing who can read the audit store.
+written. Keep that in mind when choosing who can read the audit store, and do not carry a
+secret in a principal's attributes.
+
+### What a record holds when an argument is not JSON
+
+A record is built from one rendering of every value, made once, before the record exists. The
+record, its hash and the line the sink writes all come from that rendering, so they cannot
+disagree with each other — and none of them can fail on what the caller passed.
+
+| Argument | In the record |
+| --- | --- |
+| a string, a number that JSON can hold, a boolean | itself |
+| a model, a dataclass, a `dict` | a record of its fields |
+| a `UUID`, a `Path`, a date, an `Enum` member, a `Decimal` | the form it serializes to |
+| `NaN`, infinity | `"nan"`, `"inf"` — JSON has neither, and `null` would lose the fact |
+| an object with no JSON form | its type's name, such as `<sqlalchemy.orm.session.Session>` — never its `repr` |
+| an iterator or a generator | its type's name; it is not read, so your function still receives all of it |
+| anything nested more than 32 containers deep | `<nested too deeply>` from that point down |
 
 `rejected` is where a narrowed call becomes reconstructable. It carries one entry per argument
 that did not survive, whatever refused it: a value the caller proposed that violated a rule, a
@@ -200,6 +238,35 @@ with JsonlAuditSink("./var/audit.jsonl") as sink:
         raise SystemExit(f"audit log broken at record {verdict.broken_at}: {verdict.reason}")
 ```
 
+### What the chain detects, and the one thing it cannot
+
+Links catch a deletion *between* two records. They cannot catch one at either end of what
+they are given, because every record that remains still links to its neighbour.
+
+`verify()` closes the front end: it treats the file as a whole log, so the first record must
+be sequence zero, linked to the genesis hash. Delete the first hundred records and it fails
+at the first one left. `verify_chain(records)` on its own does not assume that, because a
+window is often a slice of a longer log; pass `whole=True` when it is not, and
+`sink.verify(whole=False)` for one segment of a log you rotated.
+
+| Tampering | Detected |
+| --- | --- |
+| A record edited | yes, at that record |
+| A record deleted from the middle, two swapped, one duplicated | yes |
+| A suffix replaced with records from another log | yes, where they join |
+| Records deleted from the **start** | yes |
+| Records deleted from the **end** | **no** |
+| The whole log rewritten by someone who can write the file | **no** |
+
+Nothing inside a log can close the back end. A record removed from the tail leaves nothing
+behind that says it was there, and someone who can rewrite the file can recompute every hash
+in it. Both take something held *outside* the log: a copy of the last record's hash kept
+somewhere the writer cannot reach, or storage that cannot be truncated.
+
+A running process narrows that a little. It remembers the last record it wrote, so if the
+file loses records underneath it, its next record links to a predecessor the file no longer
+has — and verification breaks there rather than a clean chain starting on top of the gap.
+
 ### An intact chain is not a complete log
 
 These are different claims, and the chain can only make the first one. The chain advances only
@@ -252,22 +319,34 @@ Object Lock, WORM media — and no such backend ships today. Write one against t
 Protocol and the core will not be able to tell it from the built-ins; see
 [plugins](plugins.md). The chain is what tells you the prevention failed.
 
-### The JSONL sink is single-writer, by design
+### The JSONL sink: several writers, one chain
 
-One file has exactly one writing process. That is not a limitation being papered over:
-`record_hash` depends on `prev_hash`, so a writer must know the file's tail, and that state
-cannot be shared across processes without a distributed lock.
+`record_hash` depends on `prev_hash`, so a writer must know the file's tail before it builds
+the next record. A server usually runs several worker processes, and if each remembered its
+own tail the chain would fork: every record genuine, and verification reporting tampering.
 
-**Threads inside that one process are fine.** The chain's own state lives on the trail, not on
-the sink, so that is where it is protected: a decision takes a lock, links its record, writes
-it, and advances the chain before releasing. Concurrent requests — Flask with `threaded=True`,
-gunicorn's threaded workers, waitress, or FastAPI's threadpool for a sync endpoint — produce a
-chain that links and sequence numbers that neither repeat nor skip.
+So the tail is shared through the file. Before each record the sink takes an operating-system
+lock on a sidecar file, `audit.jsonl.lock`, re-reads the tail if another process has appended
+since it last looked, and holds the lock until the record is written. Point every worker at
+the same `jsonl://` path and they produce one chain, with sequence numbers that neither repeat
+nor skip.
 
-The cost is that audit writes are serialized per trail. That is free for the in-memory sink and
-for a plain `jsonl://`, which serialized its own writes anyway; with
-`jsonl://path?fsync=true` it means every decision in the process queues behind that durability
-call. If you need both per-record `fsync` and concurrency, give each writer its own sink.
+The lock coordinates sentrykit writers on one machine. It is advisory, and it is not a
+substitute for a database-backed sink on a network filesystem.
+
+**Threads inside one process** are covered by the same critical section: a decision links its
+record, writes it, and advances the chain before the next begins.
+
+The cost is that audit writes are serialized. With `jsonl://path?fsync=true` every decision
+queues behind that durability call. If you need both per-record `fsync` and concurrency, give
+each writer its own sink.
+
+**A crash mid-write does not stop the next start.** A final line with no newline that will not
+parse is an append that was interrupted, not a record. The next time a record is written, that
+fragment is moved byte for byte to `audit.jsonl.torn` and the chain carries on from the last
+record that landed. Opening a sink only to read or verify a log changes nothing in it. A
+*complete* final line that will not parse is a different thing — nothing sentrykit writes
+looks like that — and the sink still refuses to open over it.
 
 The sink holds one handle open, serializes writes behind a lock, and opens with
 `newline="\n"`. All three are forced by measurement rather than taste — on Windows,

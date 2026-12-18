@@ -24,15 +24,16 @@ The three compose differently, because the three stores guarantee different thin
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from sentrykit.cedar import Entity, EntityRef
 from sentrykit.constraints import ConstraintSet
-from sentrykit.context import Principal
+from sentrykit.context import Principal, action_key
 from sentrykit.errors import AuditUnavailable, ConfigurationError
 from sentrykit.stores.base import (
     AuditSink,
@@ -490,8 +491,16 @@ def _merged_principal(found: Sequence[Principal]) -> Principal:
     for principal in reversed(found):
         attributes.update(principal.attributes)
         for action, layer in principal.constraints.items():
-            beneath = constraints.get(action)
-            constraints[action] = layer if beneath is None else beneath.merged_with(layer)
+            # Merged under the action's one spelling, so an earlier store's ``tool.search``
+            # and a later store's ``Action::"tool.search"`` are the same entry and the
+            # earlier one wins — rather than two entries the lookup then layers the other
+            # way round.
+            try:
+                key = action_key(action)
+            except ConfigurationError:
+                key = action
+            beneath = constraints.get(key)
+            constraints[key] = layer if beneath is None else beneath.merged_with(layer)
 
     return Principal(
         id=found[0].id,
@@ -602,6 +611,39 @@ class CompositeAuditSink:
             f"{len(failures)} of {len(self._sinks)} sinks did not accept the record",
             failures,
         )
+
+    def tail_hash(self) -> str | None:
+        """The primary sink's tail hash, or ``None`` when it cannot say.
+
+        The chain lives in the primary: :meth:`query` reads it and nothing else, so it is
+        the log a verifier is handed. Without this a trail over a fan-out could not resume —
+        every process, and every run of the admin CLI, started a fresh chain at sequence
+        zero in the middle of the primary's file.
+        """
+        value = getattr(self._sinks[0], "tail_hash", None)
+        answer = value() if callable(value) else value
+        return answer if isinstance(answer, str) else None
+
+    def tail_sequence(self) -> int | None:
+        """The primary sink's tail sequence, or ``None`` when it cannot say."""
+        value = getattr(self._sinks[0], "tail_sequence", None)
+        answer = value() if callable(value) else value
+        return answer if isinstance(answer, int) and not isinstance(answer, bool) else None
+
+    @contextlib.contextmanager
+    def exclusive(self) -> Generator[None, None, None]:
+        """Hold every member that can be held, in order, for one chained write.
+
+        Members are entered first to last, which every process does alike, so two writers
+        cannot each hold what the other is waiting for. A member with nothing to exclude is
+        skipped.
+        """
+        with contextlib.ExitStack() as stack:
+            for sink in self._sinks:
+                held = getattr(sink, "exclusive", None)
+                if callable(held):
+                    stack.enter_context(held())
+            yield
 
     def query(self, window: AuditWindow) -> Iterator[AuthzAuditRecord]:
         """Read back matching records **from the first sink only**.

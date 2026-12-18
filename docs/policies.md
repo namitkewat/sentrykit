@@ -31,16 +31,35 @@ install(policy_source="file://./policies")
 Files matching `*.cedar` are read in **sorted order** and concatenated. The order matters:
 Cedar numbers policies positionally in the text it parses, and the annotation index that
 carries obligations and provenance is keyed by those numbers. Prefixing filenames
-(`00-`, `10-`) keeps that order explicit rather than incidental.
+(`00-`, `10-`) keeps that order explicit rather than incidental. The sort is by the path's
+text, the same on every operating system, so a directory hashes identically on a Windows
+laptop and a Linux server.
+
+An `@id` is for people. A decision is joined to its policies by Cedar's own positional id, so
+two policies that declare the same `@id` are each still enforced exactly as written — a
+ceiling on one is not lost to the other. What a shared id costs is clarity: a refusal that
+names `orders` cannot say which one. `sentrykit policy validate` warns about it, and it is
+usually a stale copy of a file left in the directory.
+
+sentrykit reads two annotations, `@constraints` and `@obligations`. Cedar accepts any
+annotation name and gives none a meaning, so `@constraint` or `@Obligations` would parse,
+validate and enforce nothing; a name one slip from either is refused at load.
 
 `entities.json` holds the **stable** graph — roles, teams, tools — in Cedar entity JSON:
 
 ```json
 [
   {"uid": {"type": "Role", "id": "support"}, "attrs": {}, "parents": []},
-  {"uid": {"type": "Tool", "id": "accounts"}, "attrs": {}, "parents": []}
+  {"uid": {"type": "Tool", "id": "accounts"},
+   "attrs": {"required_role": {"__entity": {"type": "Role", "id": "support"}}},
+   "parents": []}
 ]
 ```
+
+An attribute that refers to another entity is written with Cedar's `__entity` form, as
+`required_role` is above — that is what lets a policy test `principal in
+resource.required_role`. An entity object may carry `uid`, `attrs` and `parents` and nothing
+else: a misspelled key is refused at load rather than read as an entity with no parents.
 
 Principals never belong here. They arrive per request, materialized from a grant store, so
 one principal's snapshot can never leak into another's decision.
@@ -302,10 +321,10 @@ data. The pack's own logic stays reviewed in version control, exactly like your 
 | `rbac` | A principal holding the role the resource requires may act on it. | `resource.required_role` |
 | `groups` | A member of the group the resource belongs to may act on it, at any depth. | `resource.group` |
 | `ownership` | The owner of a resource may act on it; ownership is not inherited. | `resource.owner` |
-| `delegation` | A principal may act on behalf of its delegator, but only within the delegated scope and only until the delegation lapses. | `principal.delegated_by`, `principal.delegated_actions`, `principal.delegation_expires`, `resource.required_role`, `context.on_behalf_of`, `context.now` |
+| `delegation` | A principal may act on behalf of its delegator, but only within the delegated scope, only while naming that delegator, and only until the delegation lapses. | `principal.delegated_by`, `principal.delegated_actions`, `principal.delegation_expires`, `resource.required_role`, `context.on_behalf_of`, `context.now` |
 | `expiry` | An entitlement window that refuses the call outside its bounds. | `principal.entitlement_starts`, `principal.entitlement_expires`, `context.now` |
-| `break-glass` | An emergency-only resource is refused outright unless the caller raises the flag, and is then reachable only by a principal entitled to the emergency, carrying a justification. | `resource.emergency_only`, `resource.emergency_role`, `context.break_glass`, `context.justification` |
-| `separation-of-duties` | A conflicting role is refused the resource outright, and nobody approves what they prepared themselves. | `resource.conflicting_role`, `resource.prepared_by` |
+| `break-glass` | An emergency-only resource is refused outright — to every other permit as well — unless the principal is entitled to the emergency, raises the flag and carries a justification. | `resource.emergency_only`, `resource.emergency_role`, `context.break_glass`, `context.justification` |
+| `separation-of-duties` | A conflicting role is refused the resource outright, and nobody approves what they prepared themselves — nor does an agent acting for whoever prepared it. | `resource.conflicting_role`, `resource.prepared_by` |
 | `jit-elevation` | A principal holds an elevated role for a window, and is refused once the window closes. | `principal.elevation_role`, `principal.elevation_until`, `resource.required_role`, `context.now` |
 
 Every timestamp is **epoch seconds**. `coerce_value` renders each `datetime` that way and the
@@ -313,11 +332,16 @@ engine injects `now` into the environment on every decision, so a TTL condition 
 integer comparison. Cedar has no ordering on strings, so an ISO timestamp could not be
 compared at all.
 
+Every expiry in the pack is written as "refused unless the clock shows the window is open".
+The engine always supplies `now`, so in practice that reads the same as "refused once the
+window has closed" — but a request that somehow carries no clock cannot show a window is
+open, and a principal with an expiry is then refused rather than waved through.
+
 ```python
 from sentrykit.policy import PATTERNS
 
 PATTERNS["break-glass"].policy_ids
-# ('emergency-resource-forbidden-without-flag', 'break-the-glass')
+# ('emergency-resource-forbidden-outside-break-glass', 'break-the-glass')
 PATTERNS["break-glass"].requires
 # ('resource.emergency_only', 'resource.emergency_role', 'context.break_glass',
 #  'context.justification')
@@ -330,10 +354,20 @@ Five of the patterns contribute a `forbid`, and that is the half that does the c
 - `delegation-outside-scope-forbidden` — without it, a delegated principal could reach the
   plain RBAC permit and ignore the scope it was delegated. The forbid is what makes a
   delegation *bound* an agent rather than merely add to it.
-- `emergency-resource-forbidden-without-flag` — this is what makes an emergency-only resource
-  emergency-only. It fires whenever the flag is absent, and forbid beats every permit.
-- `entitlement-expired-forbidden`, `jit-elevation-expired-forbidden`,
-  `sod-conflicting-role` — the same shape.
+- `delegation-undeclared-forbidden` — a principal that *is* a delegate must name its
+  delegator in `on_behalf_of` on every call. Without it the agent could leave the
+  declaration out and be let through by any other permit it qualifies for, with nothing on
+  the record to say it was acting for someone.
+- `emergency-resource-forbidden-outside-break-glass` — this is what makes an emergency-only
+  resource emergency-only. It fires unless the principal holds the emergency role, raised the
+  flag *and* gave a justification, and forbid beats every permit — so raising the flag does
+  not hand the resource to an ordinary role, an owner or a group member.
+- `entitlement-expired-forbidden`, `sod-conflicting-role` — the same shape.
+- `jit-elevation-expired-forbidden` — refuses the resources that require the role the
+  elevation was *to*, once it lapses. A resource that requires some other role the principal
+  genuinely holds is unaffected.
+- `sod-delegate-of-preparer-approval` — four eyes means two people, so an agent acting for
+  whoever prepared a thing cannot approve it either.
 
 ### Break-the-glass takes three things, not one
 
@@ -347,6 +381,13 @@ The principal must be in the resource's `emergency_role`, the caller must raise
 alone would authorize **anyone**: the flag is caller-supplied and a Cedar `permit` needs no
 base entitlement to fire. The permit carries `notify:secops` and `record:justification` as
 mandatory obligations, so a call that proceeds this way cannot proceed quietly.
+
+The same three things are what stand the `forbid` down, and nothing less. If raising the flag
+alone were enough to lift it, a resource marked both `emergency_only` and, say,
+`required_role` would be open to anyone holding that ordinary role who set the flag — no
+emergency entitlement, no justification, no obligation. "Non-empty" is the whole of what the
+policy can check about a justification; whether it is a good one is for whoever reads the
+alert.
 
 ### The schema is opt-in
 
@@ -364,8 +405,25 @@ moment earlier. The pack's decisions are identical either way.
 
 When you do opt in, your schema must declare only what the pack does not. Redeclaring `User`,
 `Role`, `Group` or `Resource` is a Cedar schema parse error (`` `User` is declared twice ``).
-Adding actions is safe — an action whose context is `{}` still type-checks against the pack's
-`context has now` conditions.
+
+It must also declare, for every action you protect, the context a decision is actually made
+with. Cedar checks the whole request against the schema, and the engine always sends `now`,
+`channel` and the proposed arguments under `args` — so an action declared with a context of
+`{}` is refused on every call, as an engine failure:
+
+```
+action "orders.search" appliesTo {
+  principal: [User],
+  resource: [Resource],
+  context: { now: Long, channel: String, args: { limit?: Long, region?: String } }
+};
+```
+
+Each parameter is optional, because a caller may omit it, and anything else your context
+provider puts in the environment has to be declared beside them. What this buys is a type on
+every argument a policy reads: a call whose `limit` is not a number never reaches the
+policies at all. What it costs is that the schema and your signatures have to be kept in
+step by hand.
 
 ### Time-boxed grants from a template
 
@@ -523,9 +581,26 @@ sentrykit revoke <grant-id> --reason "shift ended" \
 ```
 
 `--as` names the operator (or set `SENTRYKIT_ACTOR`). They are resolved through the grant
-store like anyone else, so **an operator the store has never heard of is refused** — there is
-no back door, and forgetting to configure the store surfaces immediately rather than as a
-silent hole.
+store like anyone else, so **an operator the store has never heard of is refused**, and
+forgetting to configure the store surfaces immediately rather than as a silent hole.
+
+Be clear about what that does and does not establish. `--as`, `--policy`, `--store` and
+`--sink` are all chosen by whoever runs the command, and nothing verifies that the person
+typing is the operator they name. The CLI makes an administrative change *governed and
+recorded*; what stops someone making one is **write access to the grant store** — file
+permissions, or the credentials of whatever backend holds it. Treat the store as the
+boundary. The one fact not typed in is the operating-system account that ran the command,
+so it is put in the request context as `os_user`: a policy can require it, and the audit
+record keeps it.
+
+Everything is put in one spelling before policy is asked, so a rule cannot be passed by
+spelling its subject differently: `root` and `User::"root"` are the same principal, and
+`--parent 'Role::"admin"'` is the same grant as `--role admin`.
+
+If a grant is made and the audit record of it cannot be written, the grant is withdrawn and
+the command fails. A revocation in the same position is not undone — restoring an
+entitlement to tidy the books would be the wrong direction — but the command says so and
+fails.
 
 `--policy` is **required** on `grant` and `revoke`, and deliberately has no default. The
 obvious default would be the shipped `pack://`, which contains no permit for the admin

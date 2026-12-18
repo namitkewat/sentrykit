@@ -138,8 +138,10 @@ def test_the_packs_forbids_still_reach_the_hosts_own_action(
     with establish(Principal(id="anyone")), pytest.raises(AuthzDenied) as refusal:
         read_weather()
 
-    assert refusal.value.determining_policies == ["emergency-resource-forbidden-without-flag"]
+    assert refusal.value.determining_policies == [
+        "emergency-resource-forbidden-outside-break-glass"
+    ]
     assert log.provenance() == [
-        ("pack", "pack/emergency-resource-forbidden-without-flag"),
+        ("pack", "pack/emergency-resource-forbidden-outside-break-glass"),
     ]
     assert log.outcomes == [("decision", "denied")]

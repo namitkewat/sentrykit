@@ -94,8 +94,10 @@ def test_an_emergency_only_resource_is_forbidden_without_the_flag(
     ):
         open_vault()
 
-    assert refusal.value.determining_policies == ["emergency-resource-forbidden-without-flag"]
-    assert log.determining() == ("emergency-resource-forbidden-without-flag",)
+    assert refusal.value.determining_policies == [
+        "emergency-resource-forbidden-outside-break-glass"
+    ]
+    assert log.determining() == ("emergency-resource-forbidden-outside-break-glass",)
     assert log.outcomes == [("decision", "denied")]
 
 
@@ -116,8 +118,10 @@ def test_the_flag_alone_authorizes_nobody(govern: Install, log: AuditLog) -> Non
     ):
         open_vault()
 
-    assert refusal.value.determining_policies == []
-    assert log.determining() == ()
+    assert refusal.value.determining_policies == [
+        "emergency-resource-forbidden-outside-break-glass"
+    ]
+    assert log.determining() == ("emergency-resource-forbidden-outside-break-glass",)
     assert log.outcomes == [("decision", "denied")]
 
 
@@ -135,5 +139,5 @@ def test_an_empty_justification_does_not_open_the_glass(govern: Install, log: Au
     ):
         open_vault()
 
-    assert log.determining() == ()
+    assert log.determining() == ("emergency-resource-forbidden-outside-break-glass",)
     assert log.outcomes == [("decision", "denied")]

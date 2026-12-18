@@ -20,3 +20,18 @@ forbid (
   resource
 )
 when { resource has prepared_by && resource.prepared_by == principal };
+
+// Four eyes means two people. An agent acting for whoever prepared the thing is that person's
+// second pair of hands, not a second pair of eyes.
+@id("sod-delegate-of-preparer-approval")
+forbid (
+  principal,
+  action in Action::"approve",
+  resource
+)
+when
+{
+  resource has prepared_by &&
+  principal has delegated_by &&
+  resource.prepared_by == principal.delegated_by
+};

@@ -25,6 +25,7 @@ This module holds only contracts and value objects. It deliberately imports no b
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -39,6 +40,8 @@ from sentrykit.errors import ConfigurationError
 
 if TYPE_CHECKING:  # pragma: no cover - imported for annotations only, and audit imports us
     from sentrykit.audit import AuthzAuditRecord
+
+_LOGGER: Final = logging.getLogger("sentrykit.stores.base")
 
 __all__ = [
     "CONSTRAINTS_ANNOTATION",
@@ -184,50 +187,72 @@ class PolicyBundle:
         """
         return PolicyEngine(self.policies, self.entities, schema=self.schema)
 
-    def _index(self) -> dict[str, PolicyProvenance]:
-        """Key every provenance entry by each name a decision could report it under.
+    def _named(self) -> dict[str, tuple[PolicyProvenance, ...]]:
+        """Key the provenance entries by every name a decision could report them under.
 
-        Three keys per entry, in precedence order: the (possibly namespaced)
+        Three names per entry: the (possibly namespaced)
         :attr:`~PolicyProvenance.policy_id`, Cedar's generated id, and — the awkward one —
         the *raw* ``@id`` annotation. The third is needed because namespacing happens on our
         side of Cedar: a bundle loaded with ``namespace="hr"`` records ``hr/btg-read`` while
-        Cedar keeps reporting ``btg-read``, and without the raw key the join would silently
-        find nothing exactly when a composite is in play.
+        Cedar keeps reporting ``btg-read``.
 
-        Earlier entries win, so a duplicate ``@id`` across two sources resolves to the first
-        one rather than raising — the namespaced key already distinguishes them for anyone
-        who asks precisely.
+        A name maps to **every** entry that carries it. Cedar does not require ``@id`` to be
+        unique, so one name can belong to several policies, and answering for only the first
+        of them is how a declared ceiling used to go missing.
         """
-        index: dict[str, PolicyProvenance] = {}
-        for entry in self.provenance:
-            index.setdefault(entry.policy_id, entry)
-        for entry in self.provenance:
-            index.setdefault(entry.cedar_id, entry)
+        index: dict[str, dict[str, PolicyProvenance]] = {}
         for entry in self.provenance:
             declared = entry.annotations.get("id")
+            names = [entry.policy_id, entry.cedar_id]
             if isinstance(declared, str) and declared:
-                index.setdefault(declared, entry)
-        return index
+                names.append(declared)
+            for name in names:
+                index.setdefault(name, {}).setdefault(entry.cedar_id, entry)
+        return {name: tuple(entries.values()) for name, entries in index.items()}
 
-    def provenance_for(self, determining: Sequence[str]) -> tuple[PolicyProvenance, ...]:
+    def provenance_for(
+        self, determining: Sequence[str], *, cedar_ids: Sequence[str] | None = None
+    ) -> tuple[PolicyProvenance, ...]:
         """Resolve the provenance of the policies that decided a request.
 
         Args:
             determining: :attr:`~sentrykit.cedar.CedarDecision.determining_policies`, which
                 names policies by their ``@id`` where they declare one and by Cedar's
-                generated id otherwise — so both spellings are looked up.
+                generated id otherwise.
+            cedar_ids: :attr:`~sentrykit.cedar.CedarDecision.determining_ids` — the same
+                policies by Cedar's own positional id. When given, the join is on these and
+                is exact, because a generated id names one policy by construction. Pass it
+                whenever a decision is in hand.
 
         Returns:
-            The matching entries, in the order given. Names with no match are skipped rather
-            than raising: an audit record must never fail the decision it describes.
+            The matching entries, in the order given. Without ``cedar_ids`` a name shared by
+            several policies resolves to all of them: a caller that knows only a name gets
+            every policy that might be meant, and every use of the result — intersecting
+            ceilings, collecting obligations — is the stricter for it. Names with no match
+            are skipped rather than raising: an audit record must never fail the decision it
+            describes.
         """
-        if not determining or not self.provenance:
+        if not self.provenance:
             return ()
-        index = self._index()
-        resolved = [index[name] for name in determining if name in index]
-        return tuple(resolved)
+        if cedar_ids is not None:
+            exact = {entry.cedar_id: entry for entry in self.provenance}
+            return tuple(exact[cedar_id] for cedar_id in cedar_ids if cedar_id in exact)
+        if not determining:
+            return ()
+        named = self._named()
+        resolved: dict[str, PolicyProvenance] = {}
+        for name in determining:
+            for entry in named.get(name, ()):
+                resolved.setdefault(entry.cedar_id, entry)
+        return tuple(resolved.values())
 
-    def obligations_for(self, determining: Sequence[str], *, allowed: bool) -> tuple[str, ...]:
+    def obligations_for(
+        self,
+        determining: Sequence[str],
+        *,
+        allowed: bool,
+        cedar_ids: Sequence[str] | None = None,
+    ) -> tuple[str, ...]:
         """Collect the obligations attached to the policies that decided a request.
 
         Only the determining **permit** policies contribute obligations to a call that
@@ -238,6 +263,8 @@ class PolicyBundle:
             determining: The determining policy names from the decision.
             allowed: Whether the decision permitted the call. Selects ``permit`` policies
                 when true and ``forbid`` policies when false.
+            cedar_ids: The same policies by Cedar's positional id, as for
+                :meth:`provenance_for`.
 
         Returns:
             The obligations, de-duplicated, first-seen order preserved.
@@ -246,14 +273,16 @@ class PolicyBundle:
         # A dict deduplicates while preserving first-seen order, which matters because
         # obligations are discharged in the order they are reported.
         collected: dict[str, None] = {}
-        for entry in self.provenance_for(determining):
+        for entry in self.provenance_for(determining, cedar_ids=cedar_ids):
             if entry.effect != wanted:
                 continue
             for obligation in entry.obligations:
                 collected.setdefault(obligation, None)
         return tuple(collected)
 
-    def ceilings_for(self, determining: Sequence[str]) -> tuple[ConstraintSet, ...]:
+    def ceilings_for(
+        self, determining: Sequence[str], *, cedar_ids: Sequence[str] | None = None
+    ) -> tuple[ConstraintSet, ...]:
         """Collect the argument ceilings declared by the policies that permitted a call.
 
         Cedar's gate can only *deny*. A ceiling reaches sentrykit's narrow-and-continue path
@@ -268,6 +297,8 @@ class PolicyBundle:
 
         Args:
             determining: The determining policy names from the decision.
+            cedar_ids: The same policies by Cedar's positional id, as for
+                :meth:`provenance_for`.
 
         Returns:
             One entry per contributing policy, in the order reported. Returned separately
@@ -276,7 +307,7 @@ class PolicyBundle:
         """
         return tuple(
             entry.ceiling
-            for entry in self.provenance_for(determining)
+            for entry in self.provenance_for(determining, cedar_ids=cedar_ids)
             if entry.effect == "permit" and entry.ceiling is not None
         )
 
@@ -330,6 +361,7 @@ class PolicyBundle:
             _provenance_of(annotation, source=source, origin=origin, namespace=namespace)
             for annotation in policy_annotations(policies)
         )
+        _report_shared_ids(provenance, source=source)
         return cls(
             policies=policies,
             schema=schema,
@@ -816,6 +848,36 @@ def _bundle_hash(policies: str, schema: str | None) -> str:
     return digest.hexdigest()
 
 
+_NEAR_MISSES: Final = {
+    "constraints": CONSTRAINTS_ANNOTATION,
+    "constraint": CONSTRAINTS_ANNOTATION,
+    "obligations": OBLIGATIONS_ANNOTATION,
+    "obligation": OBLIGATIONS_ANNOTATION,
+}
+"""Annotation names, lower-cased, that are one slip away from one sentrykit reads."""
+
+
+def _report_shared_ids(provenance: Sequence[PolicyProvenance], *, source: str) -> None:
+    """Warn when two policies in one load declare the same ``@id``.
+
+    Not an error. Decisions are joined to policies by position, so a shared name no longer
+    costs anything in enforcement. It costs in reading: a refusal that names ``orders`` and
+    an audit report that counts by policy id cannot say which ``orders`` was meant. It is
+    also what a stale copy of a policy file left in the directory looks like.
+    """
+    seen: dict[str, int] = {}
+    for entry in provenance:
+        if entry.policy_id != entry.cedar_id:
+            seen[entry.policy_id] = seen.get(entry.policy_id, 0) + 1
+    shared = sorted(name for name, count in seen.items() if count > 1)
+    if shared:
+        _LOGGER.warning(
+            "More than one policy declares the same @id; each is still enforced as written, "
+            "but a decision naming it is ambiguous to a reader",
+            extra={"policy_ids": shared, "source": source},
+        )
+
+
 def _provenance_of(
     annotation: PolicyAnnotation,
     *,
@@ -842,6 +904,16 @@ def _provenance_of(
     """
     declared = annotation.declared_id
     policy_id = f"{namespace}/{declared}" if namespace else declared
+    for key in annotation.annotations:
+        intended = _NEAR_MISSES.get(key.lower())
+        if intended is not None and key != intended:
+            # Cedar accepts any annotation name and attaches no meaning to one, so
+            # ``@constraint`` or ``@Obligations`` parses, validates, and enforces nothing —
+            # while a reviewer reading the file believes the bound is there.
+            raise ConfigurationError(
+                f"policy {policy_id!r} carries @{key}, which sentrykit does not read; "
+                f"did you mean @{intended}?"
+            )
     declared_obligations = annotation.annotation(OBLIGATIONS_ANNOTATION)
     obligations = (
         tuple(part.strip() for part in declared_obligations.split(",") if part.strip())

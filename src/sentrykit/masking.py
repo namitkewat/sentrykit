@@ -35,13 +35,27 @@ A field selects its strategy three ways, most specific first:
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import hashlib
 import hmac
-from collections.abc import Iterable, Mapping, Sequence
+import math
+import re
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal, Protocol, runtime_checkable
+from typing import (
+    Annotated,
+    Final,
+    Literal,
+    Protocol,
+    get_args,
+    get_origin,
+    get_type_hints,
+    runtime_checkable,
+)
 
 from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 
 from sentrykit.config import Settings
 from sentrykit.constraints import RejectedArgument
@@ -49,6 +63,8 @@ from sentrykit.errors import ConfigurationError
 
 __all__ = [
     "MASK_VERBS",
+    "RECORD_DEPTH_LIMIT",
+    "TOO_DEEP",
     "HmacStrategy",
     "MaskStrategy",
     "MaskStrategyName",
@@ -87,6 +103,20 @@ _STRATEGY_BY_VERB: Final[dict[str, MaskStrategyName]] = {
 against :attr:`Masker._default` rather than against a fixed name.
 """
 
+RECORD_DEPTH_LIMIT: Final = 32
+"""How many containers deep a value is rendered into a record.
+
+A proposal is caller input and can be nested without bound or contain itself. Past this the
+rest is replaced by :data:`TOO_DEEP` — a refusal record has to describe the very proposal
+that was refused for being unreadable, so the renderer cannot refuse it too.
+"""
+
+TOO_DEEP: Final = "<nested too deeply>"
+"""What stands in for the part of a value that sits below :data:`RECORD_DEPTH_LIMIT`."""
+
+_PATTERN_TAIL: Final = re.compile(r"(the required pattern)\b.*", re.DOTALL)
+"""A rejection reason from its pattern onward, which is where it quotes the pattern."""
+
 _UNAVAILABLE_HINT: Final[dict[MaskStrategyName, str]] = {
     "hmac": "set SENTRYKIT_HMAC_KEY, or pass key= when building the masker",
     "tokenize": "pass vault= when building the masker",
@@ -101,6 +131,107 @@ def _render(value: object) -> str:
     digest that depended on which strategy rendered it would not correlate with itself.
     """
     return value if isinstance(value, str) else str(value)
+
+
+def _well_formed(text: str) -> str:
+    """Return ``text`` as something every JSON reader accepts.
+
+    A Python ``str`` can hold a lone surrogate — a request body produces one from an escape —
+    and UTF-8 cannot encode it. Writing it as a JSON escape is not enough either: a strict
+    reader refuses the escape too, and a record that cannot be read back cannot be verified.
+    So the surrogate is spelled out as the visible text of its escape. Everything else in
+    the string is untouched.
+    """
+    if text.isascii():
+        return text
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
+
+
+def type_marker(value: object) -> str:
+    """Name a value's type, for a record that cannot hold the value itself.
+
+    The type and nothing else. A ``repr`` is the object's own choice of what to say about
+    itself and routinely says too much — a connection string, a token — and a record is the
+    one place a leak cannot be taken back.
+    """
+    kind = type(value)
+    return f"<{kind.__module__}.{kind.__qualname__}>"
+
+
+def withhold_pattern(reason: str) -> str:
+    """Return a rejection reason with the pattern it quotes removed.
+
+    A per-principal pattern can embed the very value it fences off, which is why a sensitive
+    argument's pattern is masked where the record describes the constraint. The sentence
+    explaining a rejection quotes the same pattern, and it reaches the record by another
+    road.
+    """
+    return _PATTERN_TAIL.sub(r"\1", reason)
+
+
+def _markers_in(annotation: object) -> Sensitive | None:
+    """Return the last :class:`Sensitive` marker in an ``Annotated`` annotation, if any."""
+    found: Sensitive | None = None
+    if get_origin(annotation) is Annotated:
+        for item in get_args(annotation)[1:]:
+            if isinstance(item, Sensitive):
+                found = item
+    return found
+
+
+@functools.lru_cache(maxsize=512)
+def _structure_of(kind: type) -> tuple[dict[str, Sensitive], dict[str, object]]:
+    """Read where a model or a dataclass declares its sensitive fields, and its field types.
+
+    Cached per class: the answer is a property of the type, and the walk that asks runs on
+    every audited decision.
+
+    Returns:
+        Field name to its marker, for the fields that carry one; and field name to its
+        annotation, for every field, so the walk can carry a declared type down into a value
+        that never became an instance of it.
+    """
+    markers: dict[str, Sensitive] = {}
+    hints: dict[str, object] = {}
+    if isinstance(kind, type) and issubclass(kind, BaseModel):
+        for name, info in kind.model_fields.items():
+            hints[name] = info.annotation
+            for item in info.metadata:
+                if isinstance(item, Sensitive):
+                    markers[name] = item
+        return markers, hints
+    try:
+        declared = get_type_hints(kind, include_extras=True)
+    except Exception:
+        return markers, hints
+    for name, annotation in declared.items():
+        hints[name] = annotation
+        marker = _markers_in(annotation)
+        if marker is not None:
+            markers[name] = marker
+    return markers, hints
+
+
+def _structured_type(annotation: object) -> type | None:
+    """Find the model or dataclass an annotation is built around, if there is one.
+
+    ``Order``, ``Order | None``, ``list[Order]`` and ``Annotated[Order, ...]`` all answer
+    ``Order``. Used only for a value that did *not* validate into its declared type — a raw
+    mapping where a model was expected — which has no instance to read markers off.
+    """
+    if isinstance(annotation, type):
+        if issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation):
+            return annotation
+        return None
+    for argument in get_args(annotation):
+        found = _structured_type(argument)
+        if found is not None:
+            return found
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +558,186 @@ class Masker:
             name: (self.mask_value(name, value, plan[name]) if name in plan else value)
             for name, value in values.items()
         }
+
+    def render(
+        self,
+        name: str,
+        value: object,
+        *,
+        hint: object = None,
+        force: MaskStrategyName | None = None,
+    ) -> tuple[object, dict[str, MaskStrategyName]]:
+        """Render one value into plain JSON, masking the sensitive fields it holds.
+
+        Total, bounded and read-only, because a record has to be buildable for *any*
+        argument and must be the same thing each time it is read:
+
+        * what JSON can spell is kept; a model and a dataclass become a record of their
+          fields; a typed scalar becomes the form it serializes to;
+        * an object with no such form becomes :func:`type_marker` — never its ``repr``;
+        * an iterator is named, not read: reading it would consume what the callable is
+          about to receive, and a second reading would differ from the first;
+        * nesting past :data:`RECORD_DEPTH_LIMIT`, which is also how a structure that
+          contains itself ends, becomes :data:`TOO_DEEP`.
+
+        A field marked :class:`Sensitive` *inside* a model or a dataclass is masked where it
+        sits. The marker is read off the instance's own class, so it is found at any depth
+        and inside any container; ``hint`` supplies the declared type for a value that never
+        became an instance — a body that failed validation is still a body full of whatever
+        the caller put in it.
+
+        Args:
+            name: The argument's name, which roots the path a masked field is reported under.
+            value: The value to render.
+            hint: The parameter's declared type, when known.
+            force: Mask every sensitive field with this strategy instead of its own. The
+                caller-facing envelope redacts where the audit trail would digest.
+
+        Returns:
+            The rendering, and the path of every field that was masked with the strategy
+            that masked it — ``order.card.number``, ``cards[].number``.
+        """
+        found: dict[str, MaskStrategyName] = {}
+        return self._walk(value, name, 0, _structured_type(hint), force, found), found
+
+    def _walk(
+        self,
+        value: object,
+        path: str,
+        depth: int,
+        hint: type | None,
+        force: MaskStrategyName | None,
+        found: dict[str, MaskStrategyName],
+    ) -> object:
+        """Render ``value`` and everything inside it. See :meth:`render`."""
+        if isinstance(value, str):
+            return _well_formed(value)
+        if value is None or isinstance(value, bool | int):
+            return value
+        if isinstance(value, float):
+            # JSON has no NaN and no infinity; a record that drops them to null loses the
+            # one thing worth knowing about the proposal.
+            return value if math.isfinite(value) else repr(value)
+        if depth > RECORD_DEPTH_LIMIT:
+            return TOO_DEEP
+
+        members: Iterable[tuple[object, object]] | None = None
+        kind: type | None = None
+        if isinstance(value, BaseModel):
+            members, kind = iter(value), type(value)
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            kind = type(value)
+            members = ((item.name, getattr(value, item.name)) for item in dataclasses.fields(value))
+        elif isinstance(value, Mapping):
+            members, kind = value.items(), hint
+        if members is not None:
+            markers, hints = _structure_of(kind) if kind is not None else ({}, {})
+            rendered: dict[str, object] = {}
+            for key, item in members:
+                field = _well_formed(str(key))
+                where = f"{path}.{field}"
+                marker = markers.get(field)
+                if marker is not None and item is not None:
+                    strategy = force or marker.strategy or self._default
+                    rendered[field] = self.mask_value(where, item, strategy)
+                    found[where] = strategy
+                    continue
+                # A key the declared type does not name keeps the type itself as its hint,
+                # which is what carries ``dict[str, Card]`` down to each ``Card``.
+                below = _structured_type(hints[field]) if field in hints else hint
+                rendered[field] = self._walk(item, where, depth + 1, below, force, found)
+            return rendered
+
+        if isinstance(value, list | tuple | set | frozenset):
+            # A set has no order of its own, and a record has to be the same bytes whenever
+            # it is rebuilt from the same decision.
+            items = sorted(value, key=repr) if isinstance(value, set | frozenset) else value
+            return [self._walk(item, f"{path}[]", depth + 1, hint, force, found) for item in items]
+        if isinstance(value, Iterator):
+            return type_marker(value)
+        try:
+            spelled = to_jsonable_python(value)
+        except Exception:
+            return type_marker(value)
+        if spelled is value:
+            return type_marker(value)
+        # A serializer's output is JSON-native, so this terminates; walking it again applies
+        # the same rules to a type whose JSON form is a container or a non-finite number.
+        return self._walk(spelled, path, depth + 1, None, force, found)
+
+    def render_mapping(
+        self,
+        values: Mapping[str, object],
+        plan: Mapping[str, MaskStrategyName],
+        *,
+        hints: Mapping[str, object] | None = None,
+        force: MaskStrategyName | None = None,
+        only_masked: bool = False,
+    ) -> tuple[dict[str, object], dict[str, MaskStrategyName]]:
+        """Render every value in ``values``, masking what ``plan`` names and what is marked.
+
+        The record-building counterpart to :meth:`mask_mapping`. A name in ``plan`` is
+        masked whole, as before; every other value goes through :meth:`render`, which is
+        what makes the result safe to hash and to write whatever the values were.
+
+        Args:
+            values: Raw values, by argument name.
+            plan: The output of :meth:`plan`.
+            hints: Each argument's declared type, by name.
+            force: As for :meth:`render`.
+            only_masked: Return a value's rendering only where something inside it was
+                masked, and the value itself otherwise. For a caller that wants the masking
+                without the rendering — the envelope, whose values are not bound for a sink.
+
+        Returns:
+            The rendered mapping, and the path of every nested field that was masked.
+        """
+        rendered: dict[str, object] = {}
+        nested: dict[str, MaskStrategyName] = {}
+        for name, value in values.items():
+            key = _well_formed(str(name))
+            if key in plan:
+                rendered[key] = self.mask_value(key, value, force or plan[key])
+                continue
+            hint = hints.get(key) if hints else None
+            safe, found = self.render(key, value, hint=hint, force=force)
+            rendered[key] = value if only_masked and not found else safe
+            nested.update(found)
+        return rendered, nested
+
+    def render_rejections(
+        self,
+        rejected: Iterable[RejectedArgument],
+        plan: Mapping[str, MaskStrategyName],
+        *,
+        hints: Mapping[str, object] | None = None,
+    ) -> tuple[tuple[RejectedArgument, ...], dict[str, MaskStrategyName]]:
+        """Render the rejections for a record: values made safe, sensitive ones masked.
+
+        Does what :meth:`mask_rejections` does and two things more. A value ``plan`` does
+        not name is still rendered, so it cannot fail the record or hide a marked field. And
+        a rejection of a planned argument has its pattern withheld from the ``reason``: the
+        sentence quotes the pattern, and a sensitive argument's pattern is masked everywhere
+        else the record describes it.
+
+        Returns:
+            The rendered rejections in their original order, and the nested paths masked.
+        """
+        rendered: list[RejectedArgument] = []
+        nested: dict[str, MaskStrategyName] = {}
+        for rejection in rejected:
+            update: dict[str, object] = {}
+            strategy = plan.get(rejection.name)
+            if strategy is not None:
+                update["reason"] = withhold_pattern(rejection.reason)
+                if rejection.value is not None:
+                    update["value"] = self.mask_value(rejection.name, rejection.value, strategy)
+            elif rejection.value is not None:
+                hint = hints.get(rejection.name) if hints else None
+                update["value"], found = self.render(rejection.name, rejection.value, hint=hint)
+                nested.update(found)
+            rendered.append(rejection.model_copy(update=update) if update else rejection)
+        return tuple(rendered), nested
 
     def mask_rejections(
         self,

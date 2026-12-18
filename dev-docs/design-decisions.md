@@ -1526,3 +1526,271 @@ lets the call through under fail mode open" used a permit that reads a missing a
 asserted the call ran; it now asserts the refusal. The two ceiling tests used an erroring permit to produce
 "an engine failure"; they now use a clean permit beside an erroring `forbid`, which is the only
 failure the ceiling exception still has anything to decide about.
+
+## ADR-042 — An audit record is made from one rendering of every value, taken once
+**Decision.** `AuditTrail` no longer puts raw argument values into a record. Every value in
+`proposed`, `processed`, `defaults_applied`, a rejection, the environment, the principal
+snapshot and a mutation's grant goes through `Masker.render` first, which returns plain JSON:
+total, depth-bounded at 32, and read-only. The record, its hash and the line a sink writes are
+all made from that one rendering.
+
+**What was wrong.** "An audit record must not be able to fail the decision it describes" is
+written in this module's own docstrings, and it was false whenever an argument was not
+something pydantic's JSON mode could serialize. Measured through `Governor.plan` with a JSONL
+sink:
+
+| Argument | Before |
+| --- | --- |
+| an ordinary object (`self`, a session, anything with no serializer) | the audited call raised `PydanticSerializationError` — not `AuditUnavailable`, so not even classified |
+| a self-referential or very deep value | `ValueError: Circular reference detected` replaced the `UnrepresentableValue` refusal the engine had raised |
+| invalid-UTF-8 `bytes` | `UnicodeDecodeError` |
+| a generator | **consumed by the record**: the callable received it empty, and because the hash was computed on the first reading and the sink serialized a second, `verify()` reported a broken chain on a log nobody had touched |
+| `NaN` | recorded as `null` |
+
+The generator case is the instructive one. The record was serialized twice, by two calls that
+each walked the live values, and nothing guaranteed they saw the same thing.
+
+**Why render rather than catch.** Wrapping the serialization in a `try` would have turned three
+crashes into three dropped records. The values have to be made safe *before* the record
+exists, and made once, or the hash and the stored bytes can still disagree.
+
+**What an unrenderable value becomes.** Its type's qualified name — `<module.Class>` — and
+never its `repr`. A `repr` is the object's own account of itself and routinely includes a
+connection string or a token; `canonical_json` had a `default=repr` fallback that would have
+written exactly that into an immutable log. The fallback is still there and can no longer be
+reached from a record the trail builds.
+
+**Nested `Sensitive` markers are honoured, which is the same walk.** `sensitive_fields` read
+the generated argument model's top-level fields only, so `Annotated[str, Sensitive()]` on a
+field *of* a model parameter — the shape every FastAPI body has — was ignored and the value
+was written in clear. The walk reads markers off each instance's own class, so it finds them
+at any depth and in any container; a body that failed validation never became an instance, so
+the parameter's declared type supplies them there. Dataclasses are read through
+`get_type_hints(include_extras=True)`. The path of each masked field is added to the record's
+`masked` map (`order.card.number`, `cards[].number`).
+
+**A sensitive argument's pattern no longer reaches the record through a reason.** ADR-031
+masks a described constraint's `pattern` because it can embed the value it fences off. The
+sentence that explains a rejection quotes the same pattern, and reached the record twice: in
+`rejected[].reason` and in the top-level `reason`. For an argument in the masking plan both
+are now cut at "the required pattern". The caller still receives the pattern — it is how they
+correct the call — and an argument nobody marked sensitive is recorded as before.
+
+**Text.** A lone surrogate is written as the visible text of its escape. ADR-039 had the hash
+tolerate it with `backslashreplace`; that was not enough, because a strict JSON reader refuses
+the escape itself and a record that cannot be read back cannot be verified.
+
+**The envelope uses the same walk** with `force="redact"` and `only_masked=True`: a value with
+nothing sensitive inside is passed on untouched, since an envelope is not bound for a sink.
+
+**Cost, measured on the win-64 development machine, 3000 decisions:** with the in-memory sink a
+decision went from 0.17 ms to 0.20 ms.
+
+## ADR-043 — A log is verified from its first record, and one JSONL file takes several writers
+**Decision.** `verify_chain(records, whole=True)` requires the first record to be sequence zero
+linked to `GENESIS_HASH`; `JsonlAuditSink.verify()` passes it by default. The JSONL sink takes
+an operating-system lock on a sidecar `<log>.lock` around each write and re-reads the tail if
+the file is not the size it last left it; it exposes that as `exclusive()`, and
+`AuditTrail._append` chains and writes inside it. A final line with no newline that will not
+parse is moved to `<log>.torn` on the next write instead of refusing to open. This amends
+ADR-013 and ADR-032.
+
+**Front and back.** Link checking catches a deletion *between* two records and nothing at
+either end. The front is closable from inside the log and was simply not closed: deleting the
+first two of five records verified clean. The back is not closable from inside — a record
+removed from the tail leaves nothing that says it was there — and both that and a full rewrite
+by whoever can write the file are now asserted as **undetected** in
+`tests/unit/test_audit_tamper.py`, beside the six tamperings that are detected, so the limit
+cannot drift from the docs.
+
+**Why the single-writer rule had to go rather than be enforced.** ADR-013 says one file has one
+writing process and gives the reason: the tail "cannot be shared across processes without a
+distributed lock", and "`fcntl` does not exist on Windows anyway". Nothing enforced the rule,
+and the ordinary way to run a web application is several worker processes. Measured: two sinks
+on one file, three records each, `verify()` → "a record was removed or altered" on a log
+nobody had touched. Enforcing the rule would have made the shipped sink unusable in the
+deployment it is documented for. And the premise was only half right: the lock need not be
+distributed, only shared by the processes on one machine, and Windows has `msvcrt.locking`.
+
+**The shape.** The lock is on a sidecar file, not the log: a byte-range lock on Windows is
+mandatory and would stop a reader reading. `flock` rather than `lockf` on POSIX, because it is
+held by the open file description and so two sinks in one process exclude each other exactly as
+two processes do. The trail takes its own lock, then the sink's, in that order everywhere.
+Inside, `AuditTrail._follow` moves the trail's position **forward** to the file's tail when
+another writer advanced it — and only forward. A tail behind this process, or level with it
+under another hash, means records it wrote are gone; the trail keeps its own position, so its
+next record links to a predecessor the file no longer has and verification breaks there. That
+is a small piece of tail-truncation evidence the chain did not have before, and it exists only
+while the process that wrote the records is still running.
+
+**`exclusive()` is optional, like the tail probes.** Not part of the `AuditSink` Protocol: a
+sink with one writer by construction has nothing to exclude. `CompositeAuditSink` now
+delegates all three to its members — tail from the primary, `exclusive()` over every member in
+order — because without them a trail over a fan-out restarted at sequence zero in every
+process, which for the admin CLI meant every invocation.
+
+**The torn tail.** A crash mid-write left a partial last line and the sink then refused to
+start, so the only way forward was hand-editing the audit log. A line with no terminating
+newline that does not parse can only be an append that did not finish; it is copied to
+`<log>.torn` byte for byte and cut from the log. That happens on the next *write*. Opening a
+sink to verify or report on a log changes nothing in it — a verifier that repaired what it was
+asked to examine would be editing the evidence. A complete line that does not parse still
+refuses: nothing this library writes looks like that.
+
+**Cost, same machine and method as ADR-042:** a decision with the JSONL sink went from 0.22 ms
+to 0.40 ms. That is the lock, one `stat`, and the rendering of ADR-042; `fsync` remains the
+3.7 ms option it was.
+
+**What it does not do.** The lock is advisory and local. It is not a guarantee on a network
+filesystem, and it does not make truncation detectable after the writing process has exited.
+
+## ADR-044 — A decision is joined to its policies by position; a probe is not a decision about a call
+**Decision.** `CedarDecision` carries `determining_ids`, Cedar's own generated ids for the
+determining policies. `PolicyBundle.ceilings_for`, `obligations_for` and `provenance_for` take
+them as `cedar_ids=` and join on them exactly. Looked up by name alone, a name shared by
+several policies resolves to all of them. And `Governor.plan` takes `record=False`, which
+manifest filtering passes.
+
+**The join.** Cedar does not require `@id` to be unique. A decision reported the declared
+name, the bundle indexed names with `setdefault`, and the first policy to declare a name
+answered for every policy that shared it. Found independently by both Phase 2 reviewers.
+Measured: `@id("orders")` on an unbounded permit followed by `@id("orders")` on a permit with
+`maximum: 100` → `limit=1_000_000` processed, nothing rejected. Reversed, another action's
+ceiling was applied to a call it had nothing to do with. An un-annotated first policy plus a
+later `@id("policy0")` did the same, as did a `forbid` sharing a `permit`'s id, which took its
+obligations. A stale `*.bak.cedar` left in the directory is all it takes.
+
+Refusing duplicate ids at load was the alternative. It would have broken working deployments
+at wiring for something that, once the join is exact, no longer affects enforcement — and the
+generated id was already there, positional and unique by construction. So duplicates are a
+warning at load and in `sentrykit policy validate`: what they still cost is that a refusal
+naming `orders` cannot say which one.
+
+The name-only path answers for every namesake on purpose. A caller that knows only a name gets
+every ceiling any of them declares, and ceilings intersect.
+
+**The probe.** ADR-017 has `tools/list` call `Governor.plan` so that hiding and enforcing
+cannot disagree. `plan` ended in `_audit_decision` unconditionally, so every manifest listing
+wrote one `outcome="allowed"` record per visible tool, for a call nobody made, with nothing in
+the record to tell it from one somebody did. The trail's claim is one record per decision
+about a call. A probe is now unrecorded; the dispatch that follows makes the same decision
+again and that one is recorded. Marking probe records instead was considered: it keeps the
+volume and adds a kind every report then has to exclude.
+
+## ADR-045 — The pack's forbids say "unless", and a delegate names its delegator
+**Decision.** Five changes to the shipped Cedar pack.
+
+1. `emergency-resource-forbidden-outside-break-glass` (renamed from `…-without-flag`) fires
+   unless the principal is in the emergency role, raised the flag **and** gave a
+   justification.
+2. Every expiry forbid — entitlement, delegation, JIT — is written
+   `!(context has now && now within the window)` rather than `context has now && now outside`.
+3. `delegation-undeclared-forbidden`: a principal carrying `delegated_by` is refused unless
+   `context.on_behalf_of` names that delegator.
+4. `sod-delegate-of-preparer-approval`: an approval is refused when the resource was prepared
+   by the principal's delegator.
+5. `jit-elevation-expired-forbidden` applies only to resources that require the role the
+   elevation was to.
+
+**Break-glass.** The file's own header says "an entitlement, a flag *and* a justification —
+never a flag alone", and the permit required all three. The forbid stood down on the flag
+alone. The flag is the one part the caller supplies, so once it was raised any other permit in
+the policy set reached the resource. Measured on a resource carrying both `emergency_only` and
+`required_role`: a `support` user outside the emergency role, flag set, no justification →
+allowed by `rbac-required-role`, no `notify:secops`. The existing tests could not see it
+because their vault carried no other pattern's attribute, so the same caller fell to a default
+deny. `== true` rather than a bare boolean so a flag of the wrong type leaves the forbid
+standing instead of failing it.
+
+**"Unless".** A forbid guarded by `context has now` does not fire when there is no `now`. The
+engine supplies one — except that `environment={"now": None}` was dropped on the way to Cedar,
+which has no null, and every expiry then quietly did not apply. Both halves are fixed:
+`merge_environment` replaces a `None`, and the policies refuse a principal with a window when
+the request cannot show the window is open.
+
+**The delegate.** This one is a judgment, and it reverses a tested behaviour. The pattern's
+header says the caller "must also *declare* the delegation in the context, so a delegated
+identity is never used silently". The permit asked for `on_behalf_of`; nothing stopped a
+delegate from leaving it out and being let through by plain RBAC on its own role edge. A
+scenario test named *a delegated identity is never used silently* asserted exactly that
+outcome — an allow, determined by `rbac-required-role`, with no obligation — and described it
+as "an ordinary allow made on the agent's own entitlement". That is the opposite of its name.
+The forbid makes the header true; the test now asserts the refusal. A host whose provider
+establishes delegated principals without `on_behalf_of` will see them refused, which the
+changelog says.
+
+**What was left alone.** The delegation permit checks the delegate's own role, never the
+delegator's. Checking the delegator would need their edges in the entity graph at evaluation,
+and a principal other than the caller is not materialized per request. Whether a delegate can
+hold what its delegator does not is therefore a property of what the store grants it.
+
+**JIT.** The lapsed-elevation forbid had no resource condition, so a principal whose elevation
+had run out — and whose attributes a host had not cleared — was refused everything, including
+resources requiring a role they genuinely hold. The file's own comment says that is wrong.
+
+## ADR-046 — Loading, stores and the admin CLI: a restriction must not be loseable by spelling
+Twelve findings from the two Phase 2 reviews with one shape: something loaded or was stored
+cleanly and then did not mean what it said.
+
+**Linking a template is textual, so what is substituted is escaped.** `link_template` wrote
+`str(EntityRef)` and the `link_id` into Cedar text as they were. A resource id of
+`x"); permit(principal, action, resource == Resource::"secrets` produced two policies. Ids are
+now written as escaped Cedar string literals, a type must be a Cedar name, and the finished
+text must parse to exactly one policy carrying the link's id. A template holding two
+statements is refused: the `@id` went onto the first and the expiry onto the last, so one never
+expired.
+
+**File order.** `sorted()` over `Path` objects compares case-insensitively on Windows. The same
+directory concatenated as `_x, a-permit, B-forbid, Z` there and `B-forbid, Z, _x, a-permit` on
+Linux — different positional ids and a different `policy_set_hash` for identical reviewed
+files. Sorted by the POSIX spelling of the relative path, as text. This changes the hash on
+Windows for a directory with mixed-case names.
+
+**Annotations.** Cedar gives no annotation a meaning, so `@constraint` and `@Obligations`
+parsed, validated and enforced nothing. A name that lower-cases to one sentrykit reads, or to
+its singular, and is not exactly it, is refused. A JSON key written twice in a ceiling took the
+last value; it is refused.
+
+**`entities.json`.** Attribute values were passed through raw, so the only way to write
+"this resource requires that role" — Cedar's `__entity` form — was refused later as a reserved
+key, and the string and record spellings loaded and then failed every relationship policy with
+a type error. The escape is read into an `EntityRef` here, from a reviewed file. Unknown keys
+on an entity are refused: `parent` for `parents` used to load as a role nobody was in.
+
+**The action a constraint is keyed by.** Stored verbatim. `' tool.search'` and
+`Action::tool.search` stored without complaint and were looked up by nothing, which for a
+restriction means it does not apply. And in a composite, an earlier store's `tool.search` and
+a later store's `Action::"tool.search"` were two entries the lookup then layered the wrong way
+round. `context.action_key` is the one spelling: whitespace dropped, `Action::"x"` folded to
+`x`, anything else that is not a bare id or a uid refused at the write.
+
+**A constraint grant that cannot be read restricts.** `constraint: null` on a hand-edited
+record materialized as no constraint. It materializes as one nothing satisfies.
+
+**A `NaN` minimum bounded nothing**, because every comparison with it is false. A NaN bound of
+either kind now refuses everything and is reported by `inconsistencies()`.
+
+**Windows.** A file being replaced cannot be opened and an open file cannot be replaced.
+Measured with three readers against one writer on the JSON grant store: 54 reads failed with
+`PermissionError`. Both are retried for a bounded 200 ms.
+
+**The CLI decided about what was typed.** The gate saw raw `argv` and the canonical forms were
+computed afterwards. With a `forbid` on `kind == "role" && subject == "admin"`,
+`--parent 'Role::"admin"'` granted the admin role; with one on `User::"root"`, `grant root`
+went through. Everything is put in one spelling before the gate. The grant is also checked
+against the store's own rules first, so one the store would refuse is not first recorded as
+allowed; a grant whose audit record cannot be written is withdrawn; and
+`sentrykit policy validate` no longer exits 0 on a file that does not parse merely because
+there was no schema to check the rest against.
+
+**What the CLI does not establish, now said in the docs.** `--as`, `--policy`, `--store` and
+`--sink` are all chosen by whoever runs the command. The boundary is write access to the grant
+store. The operating-system account is recorded in the context as `os_user` because it is the
+one fact that was not typed.
+
+**Left open.** `pack://?schema=true` cannot work unless every protected action declares the
+full context the engine sends, which the docs now say; `admin.revoke` is decided without
+knowing what is being revoked, because the store Protocol has no lookup by id; a constraint
+grant with an expiry widens when it lapses; the bundle hash does not cover the entity graph; a
+third-party entry point can shadow a built-in that is imported lazily.
+

@@ -525,11 +525,26 @@ class Plan:
             named = _ENVELOPE_MASKER.plan(
                 declared=sensitive_fields(self.spec.model), obligations=self.obligations
             )
-            if named:
-                redact: dict[str, MaskStrategyName] = dict.fromkeys(named, "redact")
-                processed = _ENVELOPE_MASKER.mask_mapping(processed, redact)
-                rejected = _ENVELOPE_MASKER.mask_rejections(rejected, redact)
-                defaults_applied = _ENVELOPE_MASKER.mask_mapping(defaults_applied, redact)
+            redact: dict[str, MaskStrategyName] = dict.fromkeys(named, "redact")
+            types = {name: info.annotation for name, info in self.spec.model.model_fields.items()}
+
+            def redacted(values: Mapping[str, object]) -> dict[str, object]:
+                # ``only_masked``: a value with nothing sensitive inside it is passed on as
+                # it is. The envelope is not bound for a sink, so there is no reason to
+                # render what nobody asked to hide.
+                safe, _ = _ENVELOPE_MASKER.render_mapping(
+                    values, redact, hints=types, force="redact", only_masked=True
+                )
+                return safe
+
+            processed = redacted(processed)
+            defaults_applied = redacted(defaults_applied)
+            rejected = tuple(
+                item.model_copy(update={"value": redacted({item.name: item.value})[item.name]})
+                if item.value is not None
+                else item
+                for item in rejected
+            )
         return build_envelope(
             decision="allow" if self.allowed else "deny",
             action=str(self.invocation.action),
@@ -631,6 +646,7 @@ class Governor:
         proposed: Mapping[str, object] | None = None,
         environment: Mapping[str, object] | None = None,
         invocation_id: str | None = None,
+        record: bool = True,
     ) -> Plan:
         """Decide an invocation without performing it.
 
@@ -649,6 +665,11 @@ class Governor:
                 ``now`` and ``channel`` filled in when absent.
             invocation_id: Correlation id. Generated when omitted; pass one to keep an audit
                 trail deterministic in tests.
+            record: Whether this decision is written to the audit trail. A decision about a
+                call somebody is making always is. A *probe* is not: filtering a tool
+                manifest asks "would this be refused" about a call nobody has proposed, and
+                recording the answer as ``allowed`` would put a call that never happened into
+                the trail, indistinguishable from one that did.
 
         Returns:
             The decided plan.
@@ -735,7 +756,8 @@ class Governor:
                 correlation_id=invocation_id,
                 policy_set_hash=self._policy.policy_set_hash,
             )
-            self._audit_refusal(invocation, refused, spec, exc)
+            if record:
+                self._audit_refusal(invocation, refused, spec, exc)
             raise
 
         rejected: tuple[RejectedArgument, ...] = ()
@@ -825,7 +847,8 @@ class Governor:
             processed = spec.validate(arguments)
             self._hold_validated(processed, (granted, *ceilings), context)
         except SentrykitError as exc:
-            self._audit_refusal(invocation, decision, spec, exc, rejected=rejected)
+            if record:
+                self._audit_refusal(invocation, decision, spec, exc, rejected=rejected)
             raise
 
         trace: dict[str, object] = {}
@@ -860,7 +883,8 @@ class Governor:
             obligations=obligations,
             trace=trace,
         )
-        self._audit_decision(plan)
+        if record:
+            self._audit_decision(plan)
         return plan
 
     def _gate(
@@ -1269,7 +1293,9 @@ class Governor:
         """
         if self._bundle is None:
             return ()
-        return self._bundle.ceilings_for(decision.determining_policies)
+        return self._bundle.ceilings_for(
+            decision.determining_policies, cedar_ids=decision.determining_ids or None
+        )
 
     def _obligations(self, decision: CedarDecision, *, allowed: bool) -> tuple[str, ...]:
         """Read the obligations the determining policies attached to this decision.
@@ -1288,7 +1314,11 @@ class Governor:
         """
         if self._bundle is None:
             return ()
-        return self._bundle.obligations_for(decision.determining_policies, allowed=allowed)
+        return self._bundle.obligations_for(
+            decision.determining_policies,
+            allowed=allowed,
+            cedar_ids=decision.determining_ids or None,
+        )
 
     def _declared_sensitive(self, spec: ArgumentSpec) -> dict[str, MaskStrategyName | None]:
         """Read the ``Sensitive`` markers off the protected callable's signature.
@@ -1297,6 +1327,15 @@ class Governor:
         the decision does, and an unaudited governor has no use for the answer.
         """
         return sensitive_fields(spec.model)
+
+    @staticmethod
+    def _argument_types(spec: ArgumentSpec) -> dict[str, object]:
+        """Each parameter's declared type, so a record can mask inside a structured argument.
+
+        A ``Sensitive`` marker on a field *of* a model is read off the instance wherever one
+        exists; this is for the value that never became one.
+        """
+        return {name: info.annotation for name, info in spec.model.model_fields.items()}
 
     def _audit_decision(self, plan: Plan) -> None:
         """Record a decision that permitted the call.
@@ -1321,6 +1360,7 @@ class Governor:
                 signature_defaults=plan.signature_defaults,
                 obligations=plan.obligations,
                 declared_sensitive=self._declared_sensitive(plan.spec),
+                argument_types=self._argument_types(plan.spec),
             )
         )
 
@@ -1357,6 +1397,8 @@ class Governor:
                     rejected=rejected,
                     obligations=self._obligations(decision, allowed=False),
                     declared_sensitive=self._declared_sensitive(spec),
+                    argument_types=self._argument_types(spec),
+                    argument=getattr(error, "name", None),
                 )
             )
         except AuditUnavailable as audit_failure:
@@ -1677,7 +1719,11 @@ def merge_environment(
     if explicit:
         environment.update(explicit)
     environment.setdefault("channel", "internal")
-    environment.setdefault("now", datetime.now(UTC))
+    # ``is None`` and not ``setdefault``: a ``now`` that was passed as ``None`` is dropped on
+    # the way to Cedar, which has no null, so the request would carry no clock at all — and
+    # every expiry a policy guards with ``context has now`` would quietly not apply.
+    if environment.get("now") is None:
+        environment["now"] = datetime.now(UTC)
     # Always the *current* proposal: an ``args`` key left over from an enclosing scope would
     # let a policy decide about the wrong call.
     environment["args"] = dict(proposed or {})

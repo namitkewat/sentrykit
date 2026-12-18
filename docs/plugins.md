@@ -205,6 +205,12 @@ you start the process, not when an auditor runs a report.
 - **A sink may raise.** Signal a failed append with `AuditUnavailable`; under
   `fail_mode="closed"` sentrykit refuses the governed call rather than let an unprovable
   action through.
+- **A sink may report its tail, and may be shared.** Three optional members, none part of the
+  Protocol: `tail_hash()` and `tail_sequence()` let a trail continue a chain across a
+  restart, and `exclusive()` — a context manager — tells it the log can be appended to by
+  other processes. When a sink offers `exclusive()`, the trail enters it, re-reads the tail,
+  chains the record and writes it before leaving, so several writers produce one chain. A
+  sink with one writer by construction offers none of them.
 - **Policy sources own their provenance.** `PolicyBundle.from_text` builds the annotation
   index; set each entry's `origin` to something an auditor can resolve — a file path, an S3
   version id, a git commit. It also parses any

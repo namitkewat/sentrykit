@@ -9,6 +9,7 @@
 
 type PackContext = {
   now?: Long,
+  channel?: String,
   break_glass?: Bool,
   justification?: String,
   on_behalf_of?: User,

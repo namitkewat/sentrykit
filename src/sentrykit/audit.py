@@ -25,11 +25,12 @@ suite rather than the compliance review.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final, Literal, NamedTuple, TypeGuard
@@ -42,7 +43,7 @@ from sentrykit.config import get_settings
 from sentrykit.constraints import RejectedArgument
 from sentrykit.context import Invocation, Principal
 from sentrykit.errors import AuditUnavailable
-from sentrykit.masking import Masker, MaskStrategyName
+from sentrykit.masking import Masker, MaskStrategyName, withhold_pattern
 from sentrykit.stores.base import AuditSink, AuditWindow, PolicyBundle
 
 __all__ = [
@@ -390,26 +391,44 @@ class ChainVerdict(NamedTuple):
     reason: str | None = None
 
 
-def verify_chain(records: Iterable[AuthzAuditRecord]) -> ChainVerdict:
+def verify_chain(records: Iterable[AuthzAuditRecord], *, whole: bool = False) -> ChainVerdict:
     """Verify a run of records: each hash matches its content, and each link matches.
 
     Checks both, because they catch different attacks. Re-hashing catches an edited record;
     link checking catches a *deleted* one, which would otherwise leave every remaining record
     individually valid.
 
+    Link checking alone cannot see a deletion at either *end* of what it was handed: every
+    record that remains still links to its neighbour. ``whole`` closes the front end — it
+    says the run is meant to be an entire log, so it must begin at sequence zero, linked to
+    :data:`GENESIS_HASH`. Nothing inside a log can close the back end. A record removed from
+    the tail leaves nothing behind that says it was there, so detecting that takes something
+    held outside the log: a retained tail hash, or storage that cannot be truncated.
+
     Args:
         records: The records, in write order.
+        whole: Whether ``records`` is a complete log rather than a window over one. Leave it
+            unset for a filtered or time-bounded run, whose first record legitimately links
+            to something outside the run.
 
     Returns:
         The verdict, naming the first record that fails. An empty run is intact by
-        definition. The first record's ``prev_hash`` is not required to be
-        :data:`GENESIS_HASH`, because a run is often a window over a longer log rather than
-        the log itself.
+        definition, whole or not — an emptied log is the back-end case above.
     """
     previous: AuthzAuditRecord | None = None
     for record in records:
         if not record.verify():
             return ChainVerdict(False, record.sequence, "Record hash does not match its content")
+        if (
+            previous is None
+            and whole
+            and (record.sequence != 0 or record.prev_hash != GENESIS_HASH)
+        ):
+            return ChainVerdict(
+                False,
+                record.sequence,
+                "The log does not begin at its first record; earlier records are missing",
+            )
         if previous is not None:
             if record.prev_hash != previous.record_hash:
                 return ChainVerdict(
@@ -437,6 +456,26 @@ def _probe(sink: AuditSink, attribute: str) -> object:
     """
     value = getattr(sink, attribute, None)
     return value() if callable(value) else value
+
+
+@contextlib.contextmanager
+def _exclusively(sink: AuditSink) -> Generator[bool, None, None]:
+    """Enter a sink's exclusive block when it offers one, and say whether it did.
+
+    ``exclusive()`` is not part of the :class:`~sentrykit.stores.base.AuditSink` contract,
+    for the reason the tail probes are not: most sinks have one writer by construction and
+    nothing to exclude. A sink whose log can be appended to by several processes offers it,
+    and the trail then reads the tail, chains and writes with nothing in between.
+
+    Yields:
+        Whether the sink is shared, and so whether its tail should be re-read.
+    """
+    exclusive = getattr(sink, "exclusive", None)
+    if not callable(exclusive):
+        yield False
+        return
+    with exclusive():
+        yield True
 
 
 def _is_sequence_number(value: object) -> TypeGuard[int]:
@@ -530,6 +569,11 @@ class DecisionFacts:
         declared_sensitive: :func:`~sentrykit.masking.sensitive_fields` for the protected
             callable, so a signature-level ``Sensitive`` marker is honored.
         engine_errors: Cedar errors, when the engine failed.
+        argument_types: Each parameter's declared type, by name. A value that never became
+            an instance of its type — a body that failed validation — has no markers of its
+            own to read, so the declared type says where its sensitive fields are.
+        argument: The argument a refusal is about, when it is about one. If that argument is
+            sensitive, the pattern its ``reason`` quotes is withheld from the record.
     """
 
     invocation: Invocation
@@ -544,6 +588,8 @@ class DecisionFacts:
     obligations: tuple[str, ...] = ()
     declared_sensitive: Mapping[str, MaskStrategyName | None] = field(default_factory=dict)
     engine_errors: tuple[str, ...] = ()
+    argument_types: Mapping[str, object] = field(default_factory=dict)
+    argument: str | None = None
 
 
 class AuditTrail:
@@ -709,6 +755,7 @@ class AuditTrail:
         # this call site is already the one that applies it; deriving one is a design change,
         # not an oversight at this line.
         plan = masker.plan()
+        rendered, nested = masker.render_mapping(grant, plan)
         record = AuthzAuditRecord(
             record_id=uuid4().hex,
             timestamp=datetime.now(UTC),
@@ -720,8 +767,8 @@ class AuditTrail:
             decision="allow",
             outcome=outcome,
             reason=reason,
-            grant=masker.mask_mapping(grant, plan),
-            masked=dict(plan),
+            grant=rendered,
+            masked={**plan, **nested},
         )
         return self._append(record)
 
@@ -755,15 +802,13 @@ class AuditTrail:
         own digest — into a sink where it cannot be withdrawn.
         """
         snapshot = PrincipalSnapshot.of(principal)
-        if not plan:
-            # Nothing was declared sensitive, so there is nothing either half could mask.
-            return snapshot
-        return snapshot.model_copy(
-            update={
-                "attributes": masker.mask_mapping(snapshot.attributes, plan),
-                "constraints": _mask_described_constraints(snapshot.constraints, masker, plan),
-            }
+        # Rendered even when nothing is sensitive: an attribute or an allow-set member is
+        # whatever the host put there, and the record has to be writable regardless.
+        attributes, _ = masker.render_mapping(snapshot.attributes, plan)
+        constraints, _ = masker.render_mapping(
+            _mask_described_constraints(snapshot.constraints, masker, plan), {}
         )
+        return snapshot.model_copy(update={"attributes": attributes, "constraints": constraints})
 
     def _mask(self, facts: DecisionFacts) -> tuple[AuthzAuditRecord, dict[str, object]]:
         """Build the record with every sensitive value already masked.
@@ -789,10 +834,30 @@ class AuditTrail:
             name: value for name, value in invocation.environment.items() if name != "args"
         }
 
+        # Every value is rendered here, once, into plain JSON. The record, its hash and the
+        # line the sink writes are all made from that one rendering, so they cannot disagree
+        # — and none of them can fail on, or consume, whatever the caller passed.
+        types = facts.argument_types
+        nested: dict[str, MaskStrategyName] = {}
+
+        def rendered(values: Mapping[str, object], *, typed: bool = True) -> dict[str, object]:
+            safe, found = masker.render_mapping(values, plan, hints=types if typed else None)
+            nested.update(found)
+            return safe
+
+        rejected, found = masker.render_rejections(facts.rejected, plan, hints=types)
+        nested.update(found)
+        reason = facts.reason
+        if reason is not None and facts.argument is not None and facts.argument in plan:
+            reason = withhold_pattern(reason)
+
         provenance: tuple[dict[str, object], ...] = ()
         if self._bundle is not None:
             provenance = tuple(
-                entry.as_record() for entry in self._bundle.provenance_for(determining)
+                entry.as_record()
+                for entry in self._bundle.provenance_for(
+                    determining, cedar_ids=decision.determining_ids or None
+                )
             )
 
         record = AuthzAuditRecord(
@@ -807,14 +872,14 @@ class AuditTrail:
             resource=str(invocation.resource),
             callable_name=invocation.callable_name,
             channel=invocation.channel,
-            environment=masker.mask_mapping(environment, plan),
+            environment=rendered(environment, typed=False),
             decision="allow" if facts.allowed else "deny",
             outcome=facts.outcome,
-            reason=facts.reason,
-            proposed=masker.mask_mapping(invocation.proposed, plan),
-            processed=masker.mask_mapping(facts.processed, plan),
-            rejected=masker.mask_rejections(facts.rejected, plan),
-            defaults_applied=masker.mask_mapping(facts.defaults_applied, plan),
+            reason=reason,
+            proposed=rendered(invocation.proposed),
+            processed=rendered(facts.processed),
+            rejected=rejected,
+            defaults_applied=rendered(facts.defaults_applied),
             # Names, not values, so there is nothing here for the masker to do.
             signature_defaults=facts.signature_defaults,
             obligations=facts.obligations,
@@ -822,7 +887,8 @@ class AuditTrail:
             provenance=provenance,
             policy_set_hash=decision.policy_set_hash,
             engine_errors=facts.engine_errors,
-            masked=dict(plan),
+            # The top-level plan, plus the path of every marked field found inside a value.
+            masked={**plan, **nested},
         )
         context: dict[str, object] = {
             "invocation_id": invocation.id,
@@ -867,13 +933,24 @@ class AuditTrail:
         # describe, and a refused write could no longer leave the chain where it was, because
         # the next record would already have linked past it.
         with self._lock:
+            # Positioned twice on purpose. This first one is what a failure reports and
+            # returns if the sink cannot even be entered; the one inside is the record that
+            # is written, built on a tail no other writer can move.
             chained = record.chained(
                 prev_hash=self._prev_hash,
                 sequence=self._sequence,
                 dropped_since_last_write=self._dropped,
             )
             try:
-                sink.write(chained)
+                with _exclusively(sink) as shared:
+                    if shared:
+                        self._follow(sink)
+                        chained = record.chained(
+                            prev_hash=self._prev_hash,
+                            sequence=self._sequence,
+                            dropped_since_last_write=self._dropped,
+                        )
+                    sink.write(chained)
             except AuditUnavailable as exc:
                 # Counted under both fail modes. Strict refuses the governed call as well, but
                 # a strict failure on a decision that was *already* being refused is swallowed
@@ -902,6 +979,34 @@ class AuditTrail:
             self._sequence += 1
             self._dropped = 0
         return chained
+
+    def _follow(self, sink: AuditSink) -> None:
+        """Move this trail's position up to the sink's tail, when another writer advanced it.
+
+        Called inside the sink's exclusive block, where its tail is current. A log shared by
+        several worker processes has one chain, so each writer chains on what the file ends
+        with rather than on the last record it wrote itself.
+
+        Only ever forwards. A tail that is *behind* this trail, or level with it under a
+        different hash, means records this process wrote are no longer where it left them —
+        and the honest continuation is the one that shows it. The trail keeps its own
+        position, so the next record links to a predecessor the file no longer has and
+        :func:`verify_chain` breaks exactly there, instead of a fresh chain starting cleanly
+        on top of the gap.
+        """
+        tail = _probe(sink, "tail_hash")
+        last = _probe(sink, "tail_sequence")
+        if not (isinstance(tail, str) and tail and _is_sequence_number(last)):
+            return
+        following = last + 1
+        if following > self._sequence:
+            self._prev_hash, self._sequence = tail, following
+        elif following < self._sequence or tail != self._prev_hash:
+            _LOGGER.error(
+                "Audit log no longer ends where this writer left it; continuing its own chain "
+                "so the gap is visible to verification",
+                extra={"expected_sequence": self._sequence - 1, "found_sequence": last},
+            )
 
     @staticmethod
     def _report_failure(record: AuthzAuditRecord, failure: AuditUnavailable) -> None:
@@ -935,6 +1040,8 @@ def build_facts(
     signature_defaults: Sequence[str] = (),
     obligations: Sequence[str] = (),
     declared_sensitive: Mapping[str, MaskStrategyName | None] | None = None,
+    argument_types: Mapping[str, object] | None = None,
+    argument: str | None = None,
 ) -> DecisionFacts:
     """Assemble :class:`DecisionFacts`, filling the engine-error list from ``decision``.
 
@@ -953,6 +1060,8 @@ def build_facts(
         signature_defaults: Governed parameters the callable's own default filled.
         obligations: Obligations from the determining policies.
         declared_sensitive: The callable's ``Sensitive`` markers.
+        argument_types: Each parameter's declared type, by name.
+        argument: The argument a refusal is about, when it is about one.
 
     Returns:
         The assembled facts, with every collection copied so a later mutation of the
@@ -971,4 +1080,6 @@ def build_facts(
         obligations=tuple(obligations),
         declared_sensitive=dict(declared_sensitive or {}),
         engine_errors=tuple(decision.errors),
+        argument_types=dict(argument_types or {}),
+        argument=argument,
     )

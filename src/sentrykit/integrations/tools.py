@@ -227,6 +227,9 @@ def decide_tool(
             # the probe answer an entitlement question and nothing else.
             proposed=None,
             environment=environment,
+            # And no audit record: nobody called anything. The dispatch path makes the same
+            # decision again when a call is actually proposed, and that one is recorded.
+            record=False,
         )
     except ENTITLEMENT_ERRORS as exc:
         _LOGGER.debug(
