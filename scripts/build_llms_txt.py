@@ -95,6 +95,7 @@ PAGES: Final[tuple[Page, ...]] = (
     Page("agents.md", "Guide"),
     Page("scenarios.md", "Guide"),
     Page("policies.md", "Guide"),
+    Page("testing.md", "Guide"),
     Page("audit.md", "Guide"),
     Page("plugins.md", "Guide"),
     Page("api/index.md", "API reference"),

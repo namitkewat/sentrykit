@@ -24,6 +24,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import UnionType
@@ -48,7 +49,13 @@ from sentrykit.cedar import CedarDecision, CedarRequest, Entity, EntityRef, Poli
 from sentrykit.config import Settings, apply_overrides, get_settings
 from sentrykit.constraints import ConstraintSet, RejectedArgument
 from sentrykit.context import Invocation, Principal, current_environment
-from sentrykit.envelope import AuthzEnvelope, attach_envelope, build_envelope, set_last_envelope
+from sentrykit.envelope import (
+    AuthzEnvelope,
+    attach_envelope,
+    build_envelope,
+    record_decisions,
+    set_last_envelope,
+)
 from sentrykit.errors import (
     ArgumentRejected,
     AuditUnavailable,
@@ -63,6 +70,7 @@ from sentrykit.errors import (
     ValidationFailed,
 )
 from sentrykit.masking import (
+    REDACTED,
     Masker,
     MaskStrategyName,
     sensitive_fields,
@@ -86,6 +94,7 @@ from sentrykit.stores.base import (
 
 __all__ = [
     "ArgumentSpec",
+    "Explanation",
     "Governor",
     "Injected",
     "Plan",
@@ -224,6 +233,26 @@ Deliberately finer-grained than allow/deny: "Cedar permitted the call and then e
 the caller proposed was refused" is a different event to an auditor than "no policy permits
 this at all", even though the caller experiences both as a denial.
 """
+
+
+def _refusal_outcome(error: SentrykitError) -> AuditOutcome:
+    """Classify one refusal in the audit trail's outcome vocabulary.
+
+    The single place the mapping is applied, so the record of a refusal and an
+    :class:`Explanation` of the same call cannot name it differently.
+
+    Args:
+        error: The refusal the pipeline raised.
+
+    Returns:
+        The outcome, ``denied`` for a refusal with no finer classification of its own.
+    """
+    outcome: AuditOutcome = _REFUSAL_OUTCOMES.get(type(error), "denied")
+    if isinstance(error, AuthzDenied) and error.engine_errors:
+        # A refusal because the engine could not evaluate is a different event from one
+        # because a policy said no: the first is a broken policy set.
+        outcome = "engine-error"
+    return outcome
 
 
 def _qualified_name(fn: Callable[..., object]) -> str:
@@ -676,53 +705,17 @@ class Plan:
         processed: Mapping[str, object] = self.processed
         rejected = self.rejected
         defaults_applied: Mapping[str, object] = self.defaults_applied
-        if self.settings.redaction and rejected and self.settings.verbosity == "summary":
-            # ``summary`` carries no values, but it does carry each rejection's reason, and a
-            # reason quotes the pattern. For a sensitive argument that pattern can embed the
-            # very value it fences off, so it is withheld -- as the audit record and a
-            # refusal body already do. Paid for only when something was rejected.
-            hidden = _ENVELOPE_MASKER.plan(
-                declared=sensitive_fields(self.spec.model), obligations=self.obligations
-            )
-            rejected = tuple(
-                item.model_copy(update={"reason": withhold_pattern(item.reason)})
-                if item.name in hidden
-                else item
-                for item in rejected
-            )
         if self.settings.redaction and self.settings.verbosity in ("verbose", "debug"):
             # Only the two verbosities that carry values at all, so the default ``summary``
             # never pays for introspecting the argument model.
-            named = _ENVELOPE_MASKER.plan(
-                declared=sensitive_fields(self.spec.model), obligations=self.obligations
-            )
-            redact: dict[str, MaskStrategyName] = dict.fromkeys(named, "redact")
-            types = {name: info.annotation for name, info in self.spec.model.model_fields.items()}
-
-            def redacted(values: Mapping[str, object]) -> dict[str, object]:
-                # ``only_masked``: a value with nothing sensitive inside it is passed on as
-                # it is. The envelope is not bound for a sink, so there is no reason to
-                # render what nobody asked to hide.
-                safe, _ = _ENVELOPE_MASKER.render_mapping(
-                    values, redact, hints=types, force="redact", only_masked=True
-                )
-                return safe
-
-            processed = redacted(processed)
-            defaults_applied = redacted(defaults_applied)
-            rejected = tuple(
-                item.model_copy(update={"value": redacted({item.name: item.value})[item.name]})
-                if item.value is not None
-                else item
-                for item in rejected
-            )
-            # And the pattern a sensitive argument's rejection quotes, for the reason above.
-            rejected = tuple(
-                item.model_copy(update={"reason": withhold_pattern(item.reason)})
-                if item.name in named
-                else item
-                for item in rejected
-            )
+            redaction = _Redaction.of(self.spec, self.obligations)
+            processed = redaction.values(processed)
+            defaults_applied = redaction.values(defaults_applied)
+            rejected = redaction.rejections(rejected)
+        elif self.settings.redaction and rejected:
+            # ``summary`` carries no values, but it does carry each rejection's reason, and a
+            # reason quotes the pattern. Paid for only when something was rejected.
+            rejected = _Redaction.of(self.spec, self.obligations).rejections(rejected)
         return build_envelope(
             decision="allow" if self.allowed else "deny",
             action=str(self.invocation.action),
@@ -739,6 +732,292 @@ class Plan:
             trace=self.trace or None,
             verbosity=self.settings.verbosity,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _Redaction:
+    """Which of one call's arguments are sensitive, and how their values stay out of a view.
+
+    Shared by the two things that show a decision's values to somebody — the caller-facing
+    envelope and an :class:`Explanation` — so that the two cannot disagree about what is
+    hidden. Always a redaction and never a digest: neither view is bound for a sink, so
+    nothing needs to correlate.
+
+    Attributes:
+        named: The arguments masked whole — marked :class:`~sentrykit.masking.Sensitive` on
+            the signature, or named by a masking obligation.
+        types: Each parameter's declared type, which is where a marked field *inside* a
+            structured argument is found when the value never became an instance of it.
+    """
+
+    named: Mapping[str, MaskStrategyName]
+    types: Mapping[str, object]
+
+    @classmethod
+    def of(cls, spec: ArgumentSpec, obligations: Sequence[str]) -> _Redaction:
+        """Read what one decision has to hide off its callable and its obligations."""
+        named = _ENVELOPE_MASKER.plan(
+            declared=sensitive_fields(spec.model), obligations=obligations
+        )
+        redact: dict[str, MaskStrategyName] = dict.fromkeys(named, "redact")
+        types = {name: info.annotation for name, info in spec.model.model_fields.items()}
+        return cls(named=redact, types=types)
+
+    def split(self, values: Mapping[str, object]) -> tuple[dict[str, object], tuple[str, ...]]:
+        """Redact ``values``, and name every place something was hidden.
+
+        Returns:
+            The values with every sensitive one replaced, and the name or dotted path of
+            each replacement.
+        """
+        # ``only_masked``: a value with nothing sensitive inside it is passed on as it is.
+        # Neither reader is a sink, so there is no reason to render what nobody asked to hide.
+        safe, nested = _ENVELOPE_MASKER.render_mapping(
+            values, self.named, hints=self.types, force="redact", only_masked=True
+        )
+        return safe, (*(name for name in safe if name in self.named), *nested)
+
+    def values(self, values: Mapping[str, object]) -> dict[str, object]:
+        """Return ``values`` with every sensitive one replaced."""
+        return self.split(values)[0]
+
+    def rejections(self, rejected: Sequence[RejectedArgument]) -> tuple[RejectedArgument, ...]:
+        """Return the rejections with what a sensitive argument's rejection discloses replaced.
+
+        That is the offending value, and for an argument masked whole also the pattern its
+        reason quotes: a pattern over a sensitive argument can embed the very value it fences
+        off, which is why the audit record and a refusal body withhold it too.
+        """
+        shown: list[RejectedArgument] = []
+        for item in rejected:
+            update: dict[str, object] = {}
+            if item.value is not None:
+                update["value"] = self.values({item.name: item.value})[item.name]
+            if item.name in self.named:
+                update["reason"] = withhold_pattern(item.reason)
+            shown.append(item.model_copy(update=update) if update else item)
+        return tuple(shown)
+
+
+@dataclass(slots=True)
+class _Notes:
+    """What one pass through the pipeline resolved, kept for whoever asked to see it.
+
+    :meth:`Governor.plan` returns a :class:`Plan` or raises, and a raised refusal carries
+    only what a caller may be shown. An :class:`Explanation` has to account for a refusal as
+    fully as for an allow, so the pipeline writes down what it resolved as it goes. Filled
+    only when :meth:`Governor.explain` hands one in: an ordinary decision passes ``None`` and
+    pays for none of it.
+
+    Attributes:
+        invocation: The normalized invocation, once the resource was settled.
+        decision: What Cedar said, or the synthesized deny for a request refused unread.
+        constraints: The grant intersected with every contributing ceiling, once the gate
+            let the call through.
+        rejected: Every rejection made before the call was refused.
+    """
+
+    invocation: Invocation | None = None
+    decision: CedarDecision | None = None
+    constraints: ConstraintSet | None = None
+    rejected: tuple[RejectedArgument, ...] = ()
+
+
+_SHAPE_RULES: Final = frozenset({"minimum", "maximum", "policy", "required", "has_default"})
+"""The rules of a described constraint that state a shape and hold no value.
+
+A bound identifies nobody, and neither does a flag or a policy id. Everything else a
+constraint describes — an allow-set, a deny-set, a pattern, and any rule this list has not
+been taught about — is treated as holding values, so for a sensitive argument it is hidden.
+Naming the safe rules rather than the unsafe ones is what makes a rule nobody listed fall on
+the hidden side."""
+
+_EXPLANATION_LABEL_WIDTH: Final = 22
+"""Column the values of :meth:`Explanation.render` start in, past the longest label."""
+
+
+def _pairs(values: Mapping[str, object]) -> str:
+    """Render arguments as ``name=value`` pairs on one line, or say there are none."""
+    return ", ".join(f"{name}={value!r}" for name, value in values.items()) or "(none)"
+
+
+@dataclass(frozen=True, slots=True)
+class Explanation:
+    """Why one call would be allowed or refused, and what its principal may pass.
+
+    What :meth:`Governor.explain` returns. It describes a decision that was *made* and a call
+    that was *not*: the whole pipeline ran, nothing was written to the audit trail, and the
+    callable was never invoked. A refusal is reported here rather than raised, so the two
+    questions a developer or an operator actually asks — "why was this refused?" and "what
+    may this principal pass?" — are answered by reading one object.
+
+    **This is a diagnostic for the people who run the system, and it must not be returned to
+    a caller.** It names the determining policies, the rule behind every rejection and the
+    whole constraint set whatever ``verbosity`` is configured, because that is what makes it
+    useful in a terminal and in a failing test — and it is exactly what ``verbosity`` exists
+    to keep from the other side of the boundary. The caller-facing account of a decision is
+    the envelope.
+
+    It is written to end up in terminals and CI logs, so the value of a sensitive argument
+    never appears in it. An argument marked :class:`~sentrykit.masking.Sensitive`, a marked
+    field inside a structured argument, and an argument named by a masking obligation are
+    replaced wherever a value would have been shown — in :attr:`proposed`,
+    :attr:`arguments`, :attr:`defaults_applied` and on each rejection — and the rules that
+    enumerate such an argument's values are replaced in :attr:`constraints`. That holds
+    whatever the ``redaction`` setting says: the setting governs what a caller is shown, and
+    a log has no caller to trust. A value that is not sensitive is shown as it is.
+
+    Attributes:
+        allowed: Whether the call would run.
+        outcome: What would happen, in the vocabulary of the audit record's ``outcome`` —
+            ``allowed``, ``denied``, ``engine-error``, ``no-valid-arguments`` and the rest —
+            so an explanation and the record of the same call name it identically.
+        action: The action, as a Cedar uid.
+        principal: Who the call was decided for, as a Cedar uid, or ``None`` when it was
+            refused for having no principal at all.
+        resource: The resource the call was decided against, as a Cedar uid, or ``None``
+            when it was refused before one could be settled.
+        determining_policies: The policies that decided the gate, by their ``@id``. Empty on
+            a default deny, which means no policy matched.
+        engine_errors: Cedar's own errors, when a policy failed to evaluate. Present on an
+            ``engine-error`` refusal and beside an allow that ``fail_mode="open"`` let
+            through.
+        proposed: The arguments as proposed, brought to the callable's declared types —
+            which is what the gate and the filter were shown.
+        arguments: What the callable would receive: filtered, defaulted and validated.
+            ``None`` when the call is refused. A parameter absent from it is left to the
+            callable's own signature default.
+        narrowed: The proposed arguments whose value would not survive, whether a default
+            replaced it or nothing did.
+        rejected: Every argument policy refused, with the rule, the reason and the id of the
+            grant or reviewed policy that carried it.
+        defaults_applied: The arguments policy would fill in from the principal's defaults.
+        signature_defaults: Governed parameters left to the callable's own default, after the
+            constraint that governs them accepted it.
+        constraints: What this principal may pass for this action, argument by argument: the
+            grant intersected with every ceiling the permitting policies declare, described
+            as an error payload describes it. ``None`` when the call was refused before its
+            constraints were read, and empty when nothing is constrained.
+        obligations: The obligations the determining policies attached.
+        redacted: The name or dotted path of every value this explanation hid.
+        error: The name of the exception a real call would raise, when refused.
+        message: That exception's message, with each field error named for a validation
+            failure and a sensitive argument's pattern withheld.
+    """
+
+    allowed: bool
+    outcome: AuditOutcome
+    action: str
+    principal: str | None = None
+    resource: str | None = None
+    determining_policies: tuple[str, ...] = ()
+    engine_errors: tuple[str, ...] = ()
+    proposed: Mapping[str, object] = field(default_factory=dict)
+    arguments: Mapping[str, object] | None = None
+    narrowed: tuple[str, ...] = ()
+    rejected: tuple[RejectedArgument, ...] = ()
+    defaults_applied: Mapping[str, object] = field(default_factory=dict)
+    signature_defaults: tuple[str, ...] = ()
+    constraints: Mapping[str, Mapping[str, object]] | None = None
+    obligations: tuple[str, ...] = ()
+    redacted: tuple[str, ...] = ()
+    error: str | None = None
+    message: str | None = None
+
+    def render(self) -> str:
+        """Render the explanation as a few lines of plain text.
+
+        The form an assertion failure prints and a terminal shows: the verdict first, then
+        only the sections that have something in them. It holds what the attributes hold and
+        nothing else, so it is as safe to log as the object is.
+
+        Returns:
+            The text, one fact to a line, with no trailing newline.
+        """
+        verdict = "allowed" if self.allowed else "refused"
+        if self.narrowed:
+            verdict += ", narrowed"
+        target = self.action if self.resource is None else f"{self.action} on {self.resource}"
+        lines = [f"{verdict}: {target}"]
+
+        def row(label: str, text: str) -> None:
+            lines.append(f"  {label + ':':<{_EXPLANATION_LABEL_WIDTH}}{text}")
+
+        row("principal", self.principal or "(none established)")
+        row("outcome", self.outcome)
+        if self.error is not None:
+            row("refused by", f"{self.error}: {self.message}")
+        row("determining policies", ", ".join(self.determining_policies) or "(none)")
+        if self.engine_errors:
+            row("engine errors", "; ".join(self.engine_errors))
+        row("proposed", _pairs(self.proposed))
+        if self.arguments is not None:
+            row("arguments", _pairs(self.arguments))
+        if self.narrowed:
+            row("narrowed", ", ".join(self.narrowed))
+        if self.rejected:
+            lines.append("  rejected:")
+            for item in self.rejected:
+                source = item.rule if item.policy is None else f"{item.rule}, {item.policy}"
+                offered = "" if item.value is None else f", proposed {item.value!r}"
+                lines.append(f"    {item.name}: {item.reason} [{source}]{offered}")
+        if self.defaults_applied:
+            row("defaults applied", _pairs(self.defaults_applied))
+        if self.signature_defaults:
+            row("signature defaults", ", ".join(self.signature_defaults))
+        if self.obligations:
+            row("obligations", ", ".join(self.obligations))
+        if self.constraints is None:
+            row("may pass", "(not resolved: refused before the constraints were read)")
+        elif not self.constraints:
+            row("may pass", "(anything: no argument is constrained)")
+        else:
+            lines.append("  may pass:")
+            for name, rules in self.constraints.items():
+                lines.append(f"    {name}: {_pairs(rules)}")
+        if self.redacted:
+            row("redacted", ", ".join(self.redacted))
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        """Return :meth:`render`, so printing an explanation prints the readable form."""
+        return self.render()
+
+
+def _refusal_message(error: SentrykitError, sensitive: frozenset[str]) -> str:
+    """Return a refusal's message as an :class:`Explanation` may carry it.
+
+    Two refusals need more than their own text. A validation failure says only how many
+    fields failed, which is no use to somebody deciding what to fix, so each field error is
+    named — by pydantic's message, or by the error's type alone where the field is sensitive,
+    since a validator's message is free to quote the value it refused. And a refusal about
+    one sensitive argument quotes the pattern that argument failed, which can embed the very
+    value it fences off, so the pattern is withheld.
+
+    Args:
+        error: The refusal.
+        sensitive: The names and dotted paths the refused call marked sensitive.
+
+    Returns:
+        The message.
+    """
+    text = str(error)
+    if isinstance(error, ValidationFailed):
+        details: list[str] = []
+        for item in error.errors:
+            location = item.get("loc")
+            parts = list(location) if isinstance(location, tuple | list) else []
+            names = [str(part) for part in parts if not isinstance(part, int)]
+            prefixes = {".".join(names[: end + 1]) for end in range(len(names))}
+            said = item.get("type") if prefixes & sensitive else item.get("msg")
+            where = ".".join(str(part) for part in parts) or "arguments"
+            details.append(f"{where}: {said}")
+        return f"{text}: {'; '.join(details)}" if details else text
+    if getattr(error, "name", None) in sensitive:
+        withheld = withhold_pattern(text)
+        # The pattern sits inside a parenthesis in one of the two messages that quote it.
+        return f"{withheld})" if text.endswith(")") and withheld != text else withheld
+    return text
 
 
 class Governor:
@@ -867,6 +1146,200 @@ class Governor:
             ValidationFailed: If the final argument set does not satisfy the callable's
                 model.
         """
+        return self._decide(
+            spec,
+            principal=principal,
+            action=action,
+            resource=resource,
+            proposed=proposed,
+            environment=environment,
+            invocation_id=invocation_id,
+            record=record,
+            notes=None,
+        )
+
+    def explain(
+        self,
+        spec: ArgumentSpec,
+        *,
+        principal: Principal,
+        action: EntityRef,
+        resource: EntityRef | ResourceResolver | None = None,
+        proposed: Mapping[str, object] | None = None,
+        environment: Mapping[str, object] | None = None,
+        invocation_id: str | None = None,
+    ) -> Explanation:
+        """Say what :meth:`plan` would decide about a call, and why, without making it.
+
+        Runs the same pipeline on the same inputs, with three differences. Nothing is
+        written to the audit trail, because the call is not being made and a record of it
+        would be a record of something that did not happen. The callable is never invoked.
+        And a refusal comes back as part of the answer rather than as an exception, so asking
+        why a call is refused does not itself have to be wrapped in a ``try``.
+
+        It also leaves no trace in the ambient state a real decision writes:
+        :func:`~sentrykit.envelope.last_envelope` is what it was before, and a boundary that
+        is counting the decisions made while serving a request does not count this one.
+
+        The answer is an :class:`Explanation`, which is a diagnostic for a developer or an
+        operator and is not to be handed to a caller — read its own description before
+        putting one anywhere a caller can reach.
+
+        Args:
+            spec: The target callable's argument spec.
+            principal: Who the call would be made as.
+            action: What they would propose to do.
+            resource: What they would propose to do it to, on the terms :meth:`plan` takes
+                it: a fixed reference, a resolver over the proposed arguments, or ``None``
+                for the resource derived from the action.
+            proposed: The arguments as they would be supplied.
+            environment: Request environment, merged over the ambient one as for
+                :meth:`plan`. A policy that reads ``context.now`` is explained against the
+                clock unless one is passed here.
+            invocation_id: Correlation id for the operational log lines the pipeline writes.
+                Generated when omitted.
+
+        Returns:
+            The explanation, for an allow and for a refusal alike.
+
+        Raises:
+            ConfigurationError: If the question could not be decided at all — arguments that
+                do not fit the signature, a resource resolver that failed. That is a fault in
+                the wiring, and reporting it as a refusal would hide it.
+        """
+        notes = _Notes()
+        plan: Plan | None = None
+        refusal: SentrykitError | None = None
+
+        def decide() -> Plan:
+            # A throwaway account, installed in the copied context this runs in. The gate
+            # reports a refusal to whichever recorder is ambient, and the boundary's own must
+            # not hear about a call nobody made.
+            record_decisions()
+            return self._decide(
+                spec,
+                principal=principal,
+                action=action,
+                resource=resource,
+                proposed=proposed,
+                environment=environment,
+                invocation_id=invocation_id,
+                record=False,
+                notes=notes,
+            )
+
+        try:
+            # In a copy of the context, so that the envelope a decision leaves behind is left
+            # in the copy. The ambient principal and environment are read through it as usual.
+            plan = copy_context().run(decide)
+        except (ConfigurationError, AuditUnavailable):
+            raise
+        except SentrykitError as exc:
+            refusal = exc
+
+        decision = notes.decision
+        invocation = notes.invocation
+        obligations: tuple[str, ...] = ()
+        if decision is not None:
+            # Both effects, where a real decision reads one. A determining set is all permits
+            # or all forbids, so this is simply "what the deciding policies attached" -- and
+            # a masking obligation is honored whichever way the call went.
+            obligations = tuple(
+                dict.fromkeys(
+                    (
+                        *self._obligations(decision, allowed=True),
+                        *self._obligations(decision, allowed=False),
+                    )
+                )
+            )
+        redaction = _Redaction.of(spec, obligations)
+        sensitive = frozenset(redaction.named) | sensitive_paths(spec.model)
+        hidden: dict[str, None] = {}
+
+        def shown(values: Mapping[str, object]) -> dict[str, object]:
+            safe, paths = redaction.split(values)
+            hidden.update(dict.fromkeys(paths))
+            return safe
+
+        # In reading order, so ``redacted`` names what was hidden in the order it appears.
+        offered = shown(
+            invocation.proposed if invocation is not None else spec.coerce(proposed or {})
+        )
+        arguments = shown(plan.processed) if plan is not None else None
+        rejected: list[RejectedArgument] = []
+        for item in plan.rejected if plan is not None else notes.rejected:
+            update: dict[str, object] = {}
+            if item.value is not None:
+                update["value"] = shown({item.name: item.value})[item.name]
+            if item.name in sensitive:
+                # The sentence quotes the pattern the value failed, and a sensitive
+                # argument's pattern can embed the very value it fences off.
+                update["reason"] = withhold_pattern(item.reason)
+            rejected.append(item.model_copy(update=update) if update else item)
+        defaults_applied = shown(plan.defaults_applied) if plan is not None else {}
+        constraints: dict[str, dict[str, object]] | None = None
+        if notes.constraints is not None:
+            constraints = {
+                name: {
+                    rule: (value if name not in sensitive or rule in _SHAPE_RULES else REDACTED)
+                    for rule, value in constraint.describe().items()
+                }
+                for name, constraint in notes.constraints.arguments.items()
+            }
+
+        return Explanation(
+            allowed=plan is not None,
+            outcome="allowed" if refusal is None else _refusal_outcome(refusal),
+            action=str(action),
+            principal=str(principal.uid),
+            resource=str(invocation.resource) if invocation is not None else None,
+            determining_policies=decision.determining_policies if decision is not None else (),
+            engine_errors=decision.errors if decision is not None else (),
+            proposed=offered,
+            arguments=arguments,
+            narrowed=plan.narrowing()[0] if plan is not None else (),
+            rejected=tuple(rejected),
+            defaults_applied=defaults_applied,
+            signature_defaults=plan.signature_defaults if plan is not None else (),
+            constraints=constraints,
+            obligations=obligations,
+            redacted=tuple(hidden),
+            error=type(refusal).__name__ if refusal is not None else None,
+            message=_refusal_message(refusal, sensitive) if refusal is not None else None,
+        )
+
+    def _decide(
+        self,
+        spec: ArgumentSpec,
+        *,
+        principal: Principal,
+        action: EntityRef,
+        resource: EntityRef | ResourceResolver | None,
+        proposed: Mapping[str, object] | None,
+        environment: Mapping[str, object] | None,
+        invocation_id: str | None,
+        record: bool,
+        notes: _Notes | None,
+    ) -> Plan:
+        """Run the pipeline once. The body of :meth:`plan`, which documents it.
+
+        Separate from :meth:`plan` only so that :meth:`explain` can run the very same code
+        and be handed what it resolved along the way.
+
+        Args:
+            spec: As for :meth:`plan`.
+            principal: As for :meth:`plan`.
+            action: As for :meth:`plan`.
+            resource: As for :meth:`plan`.
+            proposed: As for :meth:`plan`.
+            environment: As for :meth:`plan`.
+            invocation_id: As for :meth:`plan`.
+            record: As for :meth:`plan`.
+            notes: Where to write down what was resolved, or ``None`` to keep none of it.
+
+        Returns:
+            The decided plan.
+        """
         # A new decision begins, so nothing an earlier one left behind may be read as this
         # one's. Most refusals raise without recording an envelope of their own.
         set_last_envelope(None)
@@ -898,6 +1371,8 @@ class Governor:
             environment=env,
             callable_name=spec.name,
         )
+        if notes is not None:
+            notes.invocation = invocation
 
         try:
             decision = self._policy.evaluate(
@@ -938,10 +1413,14 @@ class Governor:
                 correlation_id=invocation_id,
                 policy_set_hash=self._policy.policy_set_hash,
             )
+            if notes is not None:
+                notes.decision = refused
             if record:
                 self._audit_refusal(invocation, refused, spec, exc)
             raise
 
+        if notes is not None:
+            notes.decision = decision
         rejected: tuple[RejectedArgument, ...] = ()
         try:
             self._gate(decision, settings, action, resource, principal, context, env)
@@ -957,6 +1436,8 @@ class Governor:
             constraints = granted
             for ceiling in ceilings:
                 constraints = constraints.intersected_with(ceiling)
+            if notes is not None:
+                notes.constraints = constraints
 
             kept, rejected = granted.filter(proposed_arguments)
             for ceiling in ceilings:
@@ -1034,6 +1515,8 @@ class Governor:
                 # The refusal is rendered by a boundary that has never seen the callable, so
                 # the error carries what must not be shown. Computed only here, on a refusal.
                 exc.sensitive = sensitive_paths(spec.model)
+            if notes is not None:
+                notes.rejected = rejected
             if record:
                 self._audit_refusal(invocation, decision, spec, exc, rejected=rejected)
             raise
@@ -1572,11 +2055,7 @@ class Governor:
         trail = self._audit
         if trail is None or not trail.enabled:
             return
-        outcome: AuditOutcome = _REFUSAL_OUTCOMES.get(type(error), "denied")
-        if isinstance(error, AuthzDenied) and error.engine_errors:
-            # A refusal because the engine could not evaluate is a different event from one
-            # because a policy said no: the first is a broken policy set.
-            outcome = "engine-error"
+        outcome = _refusal_outcome(error)
         try:
             trail.record(
                 build_facts(

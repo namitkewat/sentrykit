@@ -273,6 +273,44 @@ def _on_receiver(
     return functools.partial(target, **held), tuple(remaining)
 
 
+def resolve_call(
+    fn: Callable[..., _R],
+    meta: ProtectedMeta,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> tuple[Governor, Principal, Callable[..., _R], dict[str, object]]:
+    """Work out who a call acts as, which governor decides it, and what it proposes.
+
+    Everything the wrapper settles before a decision is made, in the order it settles it:
+    the principal first, so a call with nobody behind it is refused before anything else is
+    looked at; then the governor; then the proposal, with the receiver and whatever a
+    framework injected taken out of it. One function so that anything asking "what would
+    this call be decided as" — :mod:`sentrykit.testing` does — reads the answer from the
+    code the wrapper runs, not from a second copy of it.
+
+    Args:
+        fn: The callable the wrapper guards.
+        meta: Its metadata.
+        args: The positional arguments as passed, receiver first where there is one.
+        kwargs: The keyword arguments as passed. ``_as=``, a receiver passed by name and any
+            injected parameter are removed from it.
+
+    Returns:
+        The governor that decides the call, the principal it acts as, the callable to invoke
+        once it is decided, and the proposed arguments by parameter name.
+
+    Raises:
+        NoContext: If no principal is ambient and none was passed as ``_as=``.
+        ConfigurationError: If ``_as=`` is not a principal, no governor is installed, or the
+            arguments do not fit the signature.
+    """
+    # Stripped before binding: ``_as`` is sentrykit's keyword, not the callable's.
+    principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
+    active = meta.governor or get_governor()
+    target, proposed = _on_receiver(fn, meta.spec, args, kwargs)
+    return active, principal, target, meta.spec.bind(proposed, kwargs)
+
+
 def _wrap_sync(
     fn: Callable[P, T],
     meta: ProtectedMeta,
@@ -284,16 +322,13 @@ def _wrap_sync(
         # Before anything can refuse: a call that is turned away for having no principal
         # must not leave the previous caller's envelope readable as if it were its own.
         set_last_envelope(None)
-        # Stripped before binding: ``_as`` is sentrykit's keyword, not the callable's.
-        principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
-        active = meta.governor or get_governor()
-        target, proposed = _on_receiver(fn, meta.spec, args, kwargs)
+        active, principal, target, proposed = resolve_call(fn, meta, args, kwargs)
         plan = active.plan(
             meta.spec,
             principal=principal,
             action=meta.action,
             resource=meta.resource,
-            proposed=meta.spec.bind(proposed, kwargs),
+            proposed=proposed,
         )
         return active.invoke(target, plan)
 
@@ -309,15 +344,13 @@ def _wrap_async(
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
         set_last_envelope(None)
-        principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
-        active = meta.governor or get_governor()
-        target, proposed = _on_receiver(fn, meta.spec, args, kwargs)
+        active, principal, target, proposed = resolve_call(fn, meta, args, kwargs)
         plan = active.plan(
             meta.spec,
             principal=principal,
             action=meta.action,
             resource=meta.resource,
-            proposed=meta.spec.bind(proposed, kwargs),
+            proposed=proposed,
         )
         return await active.ainvoke(target, plan)
 
