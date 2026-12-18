@@ -1119,24 +1119,28 @@ def test_an_engine_failure_refuses_the_call_and_says_it_was_an_engine_failure(
 
 
 @pytest.mark.unit
-def test_an_engine_failure_lets_the_call_through_under_fail_mode_open(
+def test_a_permit_that_cannot_be_evaluated_does_not_permit_under_fail_mode_open(
     governor: Governor,
     search_spec: ArgumentSpec,
     entitled_principal: Principal,
 ) -> None:
+    # The only permit for this action reads an attribute the principal lacks, so it fails
+    # to evaluate and Cedar answers ``Deny``. Fail-open tolerates an error beside a permit;
+    # here there is no permit, and a condition that could not be evaluated was not met.
+    # ``tests/unit/test_fail_open.py`` holds the rest of the mode's contract.
     configure(fail_mode="open")
 
-    plan = governor.plan(
-        search_spec,
-        principal=entitled_principal,
-        action=AUDIT_EXPORT_ACTION,
-        resource=ORDERS_TOOL,
-        proposed={"customer_id": "c-1"},
-    )
+    with pytest.raises(AuthzDenied) as caught:
+        governor.plan(
+            search_spec,
+            principal=entitled_principal,
+            action=AUDIT_EXPORT_ACTION,
+            resource=ORDERS_TOOL,
+            proposed={"customer_id": "c-1"},
+        )
 
-    assert plan.allowed is True
-    assert plan.decision.failed is True
-    assert governor.invoke(search_orders, plan)["customer_id"] == "c-1"
+    assert caught.value.engine_errors
+    assert _CALLED == []
 
 
 @pytest.mark.unit

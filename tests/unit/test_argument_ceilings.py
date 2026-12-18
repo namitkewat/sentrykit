@@ -506,19 +506,23 @@ def test_a_value_the_backstop_allows_is_still_narrowed_by_the_ceiling(
 def test_an_engine_failure_refuses_under_fail_open_when_the_bundle_declares_a_ceiling(
     spec: ArgumentSpec,
 ) -> None:
-    """A failed decision reports no determining policies, therefore no ceilings.
+    """A ceiling binds through its permit, so one whose permit failed does not apply.
 
-    Letting the call through would drop every declared bound at exactly the moment the engine
-    is least trustworthy, so a bundle that declares any refuses instead. The check lives on
-    the fail-open path rather than at wiring because ``fail_mode`` is per-action overridable
-    on every call.
+    Here a permit matches cleanly and a ``forbid`` beside it fails to evaluate — the one
+    engine failure fail-open would otherwise tolerate. Letting the call through would trust
+    the bounds at exactly the moment the engine is least trustworthy, so a bundle that
+    declares any ceiling refuses instead. The check lives on the fail-open path rather than
+    at wiring because ``fail_mode`` is per-action overridable on every call.
     """
     configure(fail_mode="open")
     unevaluable = """
-@id("reads-an-attribute-nobody-has")
+@id("anyone-up-to-a-hundred")
 @constraints("{\\"limit\\": {\\"maximum\\": 100}}")
-permit (principal, action, resource)
-when { principal.clearance == "high" };
+permit (principal, action, resource);
+
+@id("reads-an-attribute-nobody-has")
+forbid (principal, action, resource)
+when { principal.clearance == "low" };
 """
 
     with pytest.raises(AuthzDenied) as caught:
@@ -537,9 +541,12 @@ when { principal.clearance == "high" };
 def test_a_bundle_with_no_ceilings_still_fails_open(spec: ArgumentSpec) -> None:
     configure(fail_mode="open")
     unevaluable = """
+@id("anyone")
+permit (principal, action, resource);
+
 @id("reads-an-attribute-nobody-has")
-permit (principal, action, resource)
-when { principal.clearance == "high" };
+forbid (principal, action, resource)
+when { principal.clearance == "low" };
 """
 
     plan = _governor(unevaluable).plan(

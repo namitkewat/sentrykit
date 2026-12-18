@@ -15,10 +15,12 @@ The knobs and their meaning:
     ``lenient`` silently drops arguments the policy rejects; ``strict`` raises
     :class:`~sentrykit.errors.ArgumentRejected` on the first violation.
 ``fail_mode``
-    What to do when the *engine* fails (unparseable policies, a Cedar evaluation error, an
-    unavailable audit sink) — ``closed`` refuses the call, ``open`` proceeds
-    and records the failure. A policy *denial* is not an engine failure: it denies under both
-    modes, as does a missing principal.
+    What to do when the *engine* fails beside a call Cedar otherwise allowed — a policy that
+    will not evaluate, an unavailable audit sink. ``closed`` refuses the call; ``open``
+    proceeds and records the failure. Neither mode lets a call through that no policy
+    permitted: a *denial* denies under both, as does a missing principal, and so does an
+    evaluation that failed without any permit matching cleanly. ``open`` tolerates an error
+    beside a permit, never one in place of a permit.
 ``redaction``
     Whether sensitive argument values are masked before they leave the engine. The flag is
     carried through the envelope; the strategies themselves live in

@@ -28,6 +28,14 @@ All notable changes to this project are documented here. Format follows
   type made the request unparseable, which was classified as an engine failure and allowed — for
   a principal holding no permit at all. Rendering for Cedar is now total: such a value is
   rendered exactly or refused with the new `UnrepresentableValue`, under either fail mode.
+- **`fail_mode="open"` no longer treats a failed evaluation as a permit.** It allowed a call
+  on any engine failure, including when Cedar had answered deny because no permit matched. A
+  policy that reads an argument fails to evaluate on a value of another type, and the caller
+  chooses the type, so a caller holding no permit could be allowed. The mode now tolerates a
+  policy that fails *beside* a permit that matched cleanly, and nothing else: a `permit` whose
+  condition could not be evaluated refuses, and so does a request Cedar could not decide.
+  **This changes behaviour for a fail-open deployment whose only permit for an action fails
+  to evaluate** — that action is now refused, with `engine_errors` saying why.
 - **A misspelled per-action override no longer fails open.** `override_action(...,
   fail_mode="Closed")` was stored unchecked and compared unequal to `"closed"`, so the action
   ran fail-open. Overrides are validated when registered, and `configure` and `override_action`

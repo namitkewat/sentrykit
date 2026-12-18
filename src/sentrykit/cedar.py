@@ -96,7 +96,7 @@ RENDER_DEPTH_LIMIT: Final = 32
 
 A request is caller input, so it can be nested past any plausible depth or contain itself.
 Cedar's own JSON reader stops at a fixed depth and answers a request beyond it with
-``NoDecision`` — an engine failure, which ``fail_mode="open"`` would wave through — so the
+``NoDecision`` — an engine failure that blames the policy set for the caller's input — so the
 walk stops well short of that and the value is refused with
 :class:`~sentrykit.errors.UnrepresentableValue` instead. No policy reads thirty records down.
 """
@@ -458,9 +458,9 @@ def coerce_value(value: object) -> object | None:
     refused here with :class:`~sentrykit.errors.UnrepresentableValue` — one nested past
     :data:`RENDER_DEPTH_LIMIT` or containing itself, text that is not well-formed Unicode, an
     entity reference whose type is not a Cedar name. None of those may reach the evaluator,
-    because an unreadable *request* comes back as ``NoDecision``, which the governor
-    classifies as an engine failure and ``fail_mode="open"`` tolerates: a caller holding no
-    permit could otherwise choose to be allowed by choosing an argument.
+    because an unreadable *request* comes back as ``NoDecision``, which the governor can only
+    classify as an engine failure: the operator would be told their policy set is broken
+    when it was the caller's input that could not be read.
 
     **A supplied mapping is never an escape form.** A record key beginning with ``__`` is
     reserved by Cedar — ``__entity`` promotes a record into a typed entity reference,

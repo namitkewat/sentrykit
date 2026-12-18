@@ -284,9 +284,10 @@ class PolicyBundle:
     def declares_ceilings(self) -> bool:
         """Whether any policy in this bundle declares an argument ceiling.
 
-        Read on the fail-open path. A ``no-decision`` reports *no* determining policies, so
-        every ceiling in the bundle silently stops applying at exactly the moment the engine
-        is least trustworthy. A governor over a bundle that declares any refuses instead.
+        Read on the fail-open path. A ceiling binds through the permit that declares it, so
+        one whose permit failed to evaluate silently stops applying, at exactly the moment
+        the engine is least trustworthy. A governor over a bundle that declares any refuses
+        an engine failure instead of proceeding on some other permit without the bound.
         """
         return any(entry.ceiling is not None for entry in self.provenance)
 
