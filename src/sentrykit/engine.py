@@ -26,7 +26,19 @@ from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Final, NoReturn, TypeVar, cast, get_type_hints
+from types import UnionType
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    NoReturn,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
@@ -50,7 +62,7 @@ from sentrykit.errors import (
     UnrepresentableValue,
     ValidationFailed,
 )
-from sentrykit.masking import Masker, MaskStrategyName, sensitive_fields
+from sentrykit.masking import Masker, MaskStrategyName, sensitive_fields, sensitive_paths
 from sentrykit.registry import (
     Configured,
     build_audit_sink,
@@ -69,6 +81,7 @@ from sentrykit.stores.base import (
 __all__ = [
     "ArgumentSpec",
     "Governor",
+    "Injected",
     "Plan",
     "current_governor",
     "get_governor",
@@ -80,10 +93,82 @@ __all__ = [
 T = TypeVar("T")
 _B = TypeVar("_B")
 
+ResourceResolver = Callable[[Mapping[str, object]], EntityRef]
+"""Derives the resource a call is about from the arguments it was made with.
+
+It returns an :class:`~sentrykit.cedar.EntityRef`, and not text: the text would be built from
+what the caller sent, and reading it as a Cedar uid would let the caller choose the resource's
+type."""
+
+_UNIONS: Final = (Union, UnionType)
+
 _LOGGER: Final = logging.getLogger("sentrykit.engine")
 
 DEFAULT_RESOURCE_TYPE: str = "Resource"
 """Entity type used for the synthetic resource when a protected callable declares none."""
+
+
+class Injected:
+    """Marks a parameter the framework supplies, as opposed to one the caller proposes.
+
+    ```python
+    @protect(action="orders.search")
+    def search(region: str, db: Annotated[Session, Injected]) -> dict: ...
+    ```
+
+    A protected callable's parameters are, by default, the caller's proposal: they are shown
+    to policy as ``context.args``, filtered against the principal's constraints, and written
+    to the audit record. A database session, the current request, a dependency a framework
+    resolved — none of those was proposed by anyone, and treating them as if they were puts
+    whatever they hold, an ``Authorization`` header included, in front of policy and into a
+    log that cannot be edited. A marked parameter is passed straight through to the callable
+    and appears nowhere else.
+
+    The parameters a web framework injects are recognised without the marker: one annotated
+    with a Starlette, FastAPI, Flask or Werkzeug type, and one whose default is FastAPI's
+    ``Depends``, ``Security``, ``Header`` or ``Cookie``. Use the marker for your own.
+    """
+
+
+_FRAMEWORK_PACKAGES: Final = frozenset({"starlette", "fastapi", "flask", "werkzeug"})
+"""Packages whose types, as a parameter's annotation, mean "the framework hands me this".
+Named as text and never imported: the core depends on no web framework."""
+
+_DEPENDENCY_MARKERS: Final = frozenset({"Depends", "Security", "Header", "Cookie"})
+"""FastAPI's parameter markers for a value that is not the caller's business argument: a
+resolved dependency, or a header or cookie, which is where credentials travel."""
+
+
+def _unwrapped(annotation: object) -> tuple[list[object], list[object]]:
+    """Split an annotation into the types it may be and the ``Annotated`` metadata it carries."""
+    metadata: list[object] = []
+    while get_origin(annotation) is Annotated:
+        base, *extra = get_args(annotation)
+        metadata.extend(extra)
+        annotation = base
+    members = list(get_args(annotation)) if get_origin(annotation) in _UNIONS else [annotation]
+    return members, metadata
+
+
+def _is_injected(parameter: inspect.Parameter, annotation: object) -> bool:
+    """Whether a parameter is supplied by a framework rather than proposed by the caller."""
+    members, metadata = _unwrapped(annotation)
+    for item in (*metadata, parameter.default):
+        if item is Injected or isinstance(item, Injected):
+            return True
+        kind = type(item)
+        if kind.__name__ in _DEPENDENCY_MARKERS and kind.__module__.split(".")[0] == "fastapi":
+            return True
+    return any(
+        isinstance(member, type) and member.__module__.split(".")[0] in _FRAMEWORK_PACKAGES
+        for member in members
+    )
+
+
+_RECEIVERS: Final = frozenset({"self", "cls"})
+"""The conventional names of a method's receiver. A convention, and the only signal there
+is: a function is decorated before it is bound to anything, so its first parameter's name is
+all that says it is a method."""
 
 _UNSET: Final = object()
 """Default of every field of :attr:`ArgumentSpec.partial`, so that no field is required."""
@@ -107,9 +192,16 @@ def _same_value(left: object, right: object) -> bool:
     verdict and owes the engine nothing — and because a *report* that quietly disagrees with
     the *filter* about whether a value changed is worse than three duplicated lines.
     """
+    if left is right:
+        # Identity first: a NaN is not equal to itself, and an argument that reached the
+        # callable as the very object that was proposed has not changed.
+        return True
     if isinstance(left, bool) is not isinstance(right, bool):
         return False
-    return bool(left == right)
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
 
 
 _REFUSAL_OUTCOMES: Final[dict[type[BaseException], AuditOutcome]] = {
@@ -165,6 +257,15 @@ class ArgumentSpec:
         is_async: Whether the callable is a coroutine function.
         accepts_var_keyword: Whether the callable declares ``**kwargs``, in which case a
             policy default for an unlisted name is still deliverable.
+        receiver: The name of the leading ``self`` or ``cls`` parameter, when the callable
+            is written as a method. It is not one of the callable's *arguments* — nobody
+            proposes it and no policy governs it — so it is left out of everything above,
+            and the decorator binds it before the call is planned.
+        injected: The parameters a framework supplies — see :class:`Injected`. Left out of
+            everything above on the same terms as the receiver.
+        positional: Every positional parameter the callable declares after its receiver, in
+            order, injected ones included — what the decorator needs in order to pick an
+            injected argument out of a call that passed it by position.
     """
 
     name: str
@@ -176,6 +277,9 @@ class ArgumentSpec:
     partial: type[BaseModel]
     is_async: bool
     accepts_var_keyword: bool
+    receiver: str | None = None
+    injected: frozenset[str] = frozenset()
+    positional: tuple[str, ...] = ()
 
     @classmethod
     def from_callable(cls, fn: Callable[..., object]) -> ArgumentSpec:
@@ -206,6 +310,50 @@ class ArgumentSpec:
             # An unresolvable forward reference is a wiring mistake, not a runtime condition:
             # surface it at decoration time rather than on the first protected call.
             raise ConfigurationError(f"Cannot resolve the annotations of {name}: {exc}") from exc
+
+        # A method's receiver is the object the call is made *on*, not something the caller
+        # proposed. Left in, it reached Cedar as ``context.args.self``, was written to every
+        # audit record, and counted as an argument that survived filtering — so a method
+        # whose only governed argument was refused ran on its default, where the same
+        # function would have been refused for having nothing of the caller's left.
+        receiver: str | None = None
+        declared = list(signature.parameters.values())
+        if (
+            declared
+            and declared[0].name in _RECEIVERS
+            and declared[0].kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ):
+            receiver = declared[0].name
+            signature = signature.replace(parameters=declared[1:])
+
+        # What a framework hands the callable is not the caller's proposal either. Left in,
+        # a route's ``request: Request`` reached policy and the audit record as the whole
+        # request, ``Authorization`` header and all.
+        declared = list(signature.parameters.values())
+        positional = tuple(
+            parameter.name
+            for parameter in declared
+            if parameter.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        injected = frozenset(
+            parameter.name
+            for parameter in declared
+            if parameter.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and _is_injected(parameter, hints.get(parameter.name, object))
+        )
+        if injected:
+            if any(item.kind is inspect.Parameter.VAR_POSITIONAL for item in declared):
+                raise ConfigurationError(
+                    f"{name} declares *args beside injected parameters "
+                    f"({', '.join(sorted(injected))}); an injected parameter is passed by "
+                    "name, which a variadic positional signature cannot guarantee"
+                )
+            signature = signature.replace(
+                parameters=[item for item in declared if item.name not in injected]
+            )
 
         parameters: list[str] = []
         positional_only: list[str] = []
@@ -265,6 +413,9 @@ class ArgumentSpec:
             partial=partial,
             is_async=inspect.iscoroutinefunction(fn),
             accepts_var_keyword=accepts_var_keyword,
+            receiver=receiver,
+            injected=injected,
+            positional=positional,
         )
 
     def bind(self, args: Sequence[object], kwargs: Mapping[str, object]) -> dict[str, object]:
@@ -642,7 +793,7 @@ class Governor:
         *,
         principal: Principal,
         action: EntityRef,
-        resource: EntityRef | None = None,
+        resource: EntityRef | ResourceResolver | None = None,
         proposed: Mapping[str, object] | None = None,
         environment: Mapping[str, object] | None = None,
         invocation_id: str | None = None,
@@ -659,7 +810,10 @@ class Governor:
             action: What they propose to do.
             resource: What they propose to do it to. Defaults to
                 ``Resource::"<action id>"`` so that a callable which declares no resource is
-                still expressible in Cedar's three-part model.
+                still expressible in Cedar's three-part model. A callable is handed the
+                proposed arguments, brought to their declared types, and returns the
+                resource *this* call is about — which is what makes "may they read order 17"
+                a different question from "may they read order 3".
             proposed: The arguments as supplied.
             environment: Request environment. Merged over the ambient environment, with
                 ``now`` and ``channel`` filled in when absent.
@@ -690,12 +844,12 @@ class Governor:
         # one's. Most refusals raise without recording an envelope of their own.
         set_last_envelope(None)
         settings = apply_overrides(self._settings or get_settings(), action.id)
-        resource = resource or EntityRef(DEFAULT_RESOURCE_TYPE, action.id)
         invocation_id = invocation_id or uuid4().hex
         # Coerced before the gate as well as before the filter. An argument-aware ``forbid``
         # is a rule about a value too, and one that compared the caller's spelling would be
         # defeated by the same ``"5"`` that defeats a deny-set.
         proposed_arguments = spec.coerce(proposed or {})
+        resource = _resolved(resource, action, proposed_arguments)
         env = merge_environment(current_environment(), environment, proposed=proposed_arguments)
 
         context = {
@@ -750,6 +904,7 @@ class Governor:
                     "Supplied data has no form Cedar can read; refusing the request",
                     extra={**context, "path": exc.path, "reason": exc.reason},
                 )
+            exc.verbosity = settings.verbosity
             refused = CedarDecision(
                 allowed=False,
                 decision="deny",
@@ -836,8 +991,8 @@ class Governor:
 
             # The slot nobody filled. Everything above decides what sentrykit *passes*; what
             # Python does with a parameter it was passed nothing for is fill it from the
-            # signature -- a value no constraint had ever seen. ADR-027's rule is that a
-            # default answers to the constraint that governs it; this applies the same rule
+            # signature -- a value no constraint had ever seen. A policy default answers to
+            # the constraint that governs it; this applies the same rule
             # to a default from the other source. Last, so a call that some other rule
             # already refuses keeps the error it has always raised.
             signature_defaults = self._check_signature_defaults(
@@ -847,6 +1002,11 @@ class Governor:
             processed = spec.validate(arguments)
             self._hold_validated(processed, (granted, *ceilings), context)
         except SentrykitError as exc:
+            exc.verbosity = settings.verbosity
+            if settings.redaction:
+                # The refusal is rendered by a boundary that has never seen the callable, so
+                # the error carries what must not be shown. Computed only here, on a refusal.
+                exc.sensitive = sensitive_paths(spec.model)
             if record:
                 self._audit_refusal(invocation, decision, spec, exc, rejected=rejected)
             raise
@@ -1386,6 +1546,10 @@ class Governor:
         if trail is None or not trail.enabled:
             return
         outcome: AuditOutcome = _REFUSAL_OUTCOMES.get(type(error), "denied")
+        if isinstance(error, AuthzDenied) and error.engine_errors:
+            # A refusal because the engine could not evaluate is a different event from one
+            # because a policy said no: the first is a broken policy set.
+            outcome = "engine-error"
         try:
             trail.record(
                 build_facts(
@@ -1400,6 +1564,16 @@ class Governor:
                     argument_types=self._argument_types(spec),
                     argument=getattr(error, "name", None),
                 )
+            )
+        except ConfigurationError as misconfigured:
+            # The record could not be *built* -- a sensitive argument whose masking strategy
+            # is not configured, say. On a call that is being allowed that refuses the call,
+            # which is right. Here the call is already refused, and letting this out would
+            # replace the refusal the caller needs with a complaint about a masking key.
+            error.audit_failure = AuditUnavailable("audit", str(misconfigured))
+            _LOGGER.error(
+                "A refusal record could not be built; the refusal itself still stands",
+                extra={"invocation_id": invocation.id, "error": str(misconfigured)},
             )
         except AuditUnavailable as audit_failure:
             # Attached to the error as well as logged, because the operational channel is
@@ -1669,6 +1843,51 @@ def use_governor(governor: Governor) -> Generator[Governor, None, None]:
         yield governor
     finally:
         set_governor(previous)
+
+
+def _resolved(
+    resource: EntityRef | ResourceResolver | None,
+    action: EntityRef,
+    proposed: Mapping[str, object],
+) -> EntityRef:
+    """Settle the resource one call is decided against.
+
+    Args:
+        resource: A fixed reference, a resolver, or ``None`` for the synthesized default.
+        action: The action, which names the default resource.
+        proposed: The proposed arguments, already brought to their declared types.
+
+    Returns:
+        The resource.
+
+    Raises:
+        DefaultUnavailable: If a resolver needs an argument the call did not carry.
+        ConfigurationError: If a resolver fails otherwise, or returns something that is not
+            an entity reference.
+    """
+    if resource is None:
+        return EntityRef(DEFAULT_RESOURCE_TYPE, action.id)
+    if isinstance(resource, EntityRef):
+        return resource
+    try:
+        named = resource(proposed)
+    except KeyError as missing:
+        # The resolver asked for an argument the caller did not send. Nothing can be decided
+        # about a resource nobody named, and it is the caller's to supply.
+        raise DefaultUnavailable(str(missing.args[0]) if missing.args else "resource") from None
+    except Exception as exc:
+        raise ConfigurationError(
+            f"the resource for {action} could not be derived from the call's arguments: {exc}"
+        ) from exc
+    if isinstance(named, EntityRef):
+        return named
+    # Text is refused, a uid included. It was built from the caller's arguments, and parsing
+    # it would hand the caller the resource's type: ``Vault::"main"`` sent as an order id
+    # would be decided as a vault. The type is the application's to state.
+    raise ConfigurationError(
+        f"the resource resolver for {action} returned {type(named).__name__}; it must return "
+        'an EntityRef, such as EntityRef("Order", arguments["order_id"])'
+    )
 
 
 def derive_action(fn: Callable[..., object]) -> EntityRef:

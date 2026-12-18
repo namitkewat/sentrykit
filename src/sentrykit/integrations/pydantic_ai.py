@@ -388,8 +388,11 @@ def _effective_provider(provider: PydanticAIProvider | None) -> PydanticAIProvid
         provider: An explicitly supplied provider, or ``None``.
 
     Returns:
-        The explicit provider, the installed governor's when it is a
-        :class:`PydanticAIProvider`, or a freshly built default.
+        The explicit provider, or the installed governor's when it is a
+        :class:`PydanticAIProvider`.
+
+    Raises:
+        ConfigurationError: If there is neither.
     """
     if provider is not None:
         return provider
@@ -401,7 +404,11 @@ def _effective_provider(provider: PydanticAIProvider | None) -> PydanticAIProvid
     wired = governor.context_provider if governor is not None else None
     if isinstance(wired, PydanticAIProvider):
         return wired
-    return PydanticAIProvider()
+    raise ConfigurationError(
+        "no context provider: pass provider=..., or call install(context_provider=...) before "
+        "wiring the application. A provider that lets the request name its own caller has to "
+        "be chosen explicitly, never arrived at by default"
+    )
 
 
 def _report_narrowing(provider: PydanticAIProvider, result: object) -> object:
@@ -434,7 +441,12 @@ def _report_narrowing(provider: PydanticAIProvider, result: object) -> object:
         return result
     recorder = current_recorder()
     if recorder is not None and recorder.last_was_in_band:
-        return result
+        # In band, and complete: the envelope inside the result names every argument that
+        # was narrowed. A tool that called another protected callable has narrowing on the
+        # recorder its own envelope does not mention, and that still has to be said.
+        shown = recorder.envelope.narrowed_arguments if recorder.envelope is not None else ()
+        if set(arguments) <= set(shown):
+            return result
 
     envelope = last_envelope()
     guidance = envelope.guidance if envelope is not None else None
@@ -656,7 +668,13 @@ def tool_filter(
             if (
                 fn is None
                 or decide_tool(
-                    definition.name, fn, principal=principal, environment=environment
+                    definition.name,
+                    fn,
+                    principal=principal,
+                    # The dispatch names the tool it is deciding about in the context, so the
+                    # probe has to as well, or a policy that reads ``context.tool`` hides a
+                    # tool the dispatch would allow.
+                    environment={**environment, "tool": definition.name},
                 ).visible
             ):
                 kept.append(definition)

@@ -200,6 +200,13 @@ def search_orders(region: str, limit: int, status: str = "open") -> dict[str, ob
 # Watch in the envelope: ``resource`` is ``Order::"ord-0003"`` for both principals and ``decision``
 # differs. At ``debug`` verbosity, alice's ``determining_policies`` names
 # ``project-members-may-read-project-orders`` — a policy that mentions neither of them.
+# One fixed order, on purpose, and it is a simplification worth naming. This tool is authorized
+# against ``Order::"ord-0003"`` whatever ``order_id`` it is then called with, because a tool
+# manifest is filtered by asking "would this be refused" before any argument exists -- and a
+# resource that depends on an argument cannot be asked about yet. A real tool that takes an id
+# has to be decided against *that* id: pass ``resource=`` a function of the arguments, as the
+# web examples' ``read_order`` does. Such a tool is then always listed, and each call is
+# decided on the order it names. Copy that shape, not this one.
 @protect(action='Action::"orders.read"', resource='Order::"ord-0003"')
 def read_order(order_id: str) -> dict[str, object]:
     """Read one order.

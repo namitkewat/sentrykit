@@ -110,8 +110,9 @@ up governed by the same engine it administers.
 ## Argument constraints
 
 Constraints are resolved per `(principal, action)`. Lookup runs least- to most-specific: the
-`"*"` wildcard set, then the bare action id, then the full uid — each layered over the last,
-so a baseline can be refined per action.
+`"*"` wildcard set, then the bare action id, then the full uid — each layered over the last.
+The layering is per argument and whole: a more specific entry for an argument *replaces* the
+wildcard's constraint on that argument, bounds and default included, rather than adding to it.
 
 | Rule | Effect |
 | --- | --- |
@@ -206,10 +207,10 @@ store.grant(GrantSpec(principal=..., kind="constraint", subject="limit",
 # ConfigurationError: the constraint on argument 'limit' cannot be satisfied: ...
 ```
 
-Four checks: the pattern compiles, `minimum` is not above `maximum`, every `allow` member
-satisfies the constraint's other rules, and a configured `default` satisfies the constraint.
-The last two delegate to the same `check()` the filter runs, so what a grant promises and what
-the filter enforces cannot drift apart.
+Six checks: the pattern compiles, neither bound is NaN, `minimum` is not above `maximum`, an
+allow-set is not empty, every `allow` member satisfies the constraint's other rules, and a
+configured `default` satisfies the constraint. The last two delegate to the same `check()` the
+filter runs, so what a grant promises and what the filter enforces cannot drift apart.
 
 The check is deliberately **not** a validator on the model itself. A store also *reads*
 constraints, and refusing at construction would make one bad row already on disk fail the load
@@ -255,10 +256,12 @@ the call may happen, and the argument layer decides what it may carry.
 | `ArgumentRejected` | An argument violated its constraint under `arg_handling="strict"` — or, under either setting, a value satisfied its constraint as proposed and no longer did once validated. |
 | `NoValidArguments` | The caller supplied arguments and **every one** was rejected. |
 | `DefaultUnavailable` | A required argument has neither a supplied value nor a default. |
+| `SignatureDefaultRejected` | Nothing the caller supplied for a governed argument survived, no policy default applies, and the callable's own default is refused by the rule too. |
 | `ValidationFailed` | The final argument set failed the callable's model. Carries pydantic's structured errors. |
 | `ReservedKey` | Supplied data spelled one of Cedar's reserved `__` keys. Refused under either fail mode. |
 | `UnrepresentableValue` | Supplied data has no form Cedar can read: nested too deeply, containing itself, or not well-formed Unicode. Refused under either fail mode. |
-| `ConfigurationError` | Bad settings, an unparseable policy, or no installed governor. |
+| `AuditUnavailable` | The audit sink refused a record for a call that was being allowed. Under `fail_mode="closed"` the call is refused. |
+| `ConfigurationError` | Bad settings, an unparseable policy, no installed governor — or arguments that do not fit the callable's signature at all, such as an unexpected keyword. |
 
 `NoValidArguments` fires *even when defaults could complete the call*. That is deliberate:
 filling in defaults after discarding the entire request would answer a question the caller
@@ -431,8 +434,7 @@ same as `rejected` being non-empty, and the difference runs both ways:
 | situation | `rejected` | `narrowed` |
 | --- | --- | --- |
 | a proposed value was refused and refilled from the principal's default | non-empty | **true** |
-| a proposed value was refused and nothing refilled it | non-empty | **true**, and `guidance` marks it unverified |
-| a value was refused but the argument kept a surviving value of the caller's own | non-empty | false |
+| a proposed value was refused and nothing refilled it | non-empty | **true**, and `guidance` says the callable's own default ran |
 | a default was injected for an argument the caller never mentioned | empty | **false** — nothing was taken away |
 | a configured default was withheld for failing its own constraint | non-empty | false, unless the caller proposed that argument |
 
@@ -498,7 +500,7 @@ response-level report has to answer. It also solves a problem `last_envelope()` 
 survives its return. The recorder is a mutable object reached *through* the context variable, so
 the copy points at the same instance and the mutation reaches the boundary. A hand-written
 `ContextProvider` that does not inherit `BaseContextProvider` needs to call `record_decisions()`
-and close it to get any of this. See ADR-029.
+and close it to get any of this.
 
 ## Two output channels, never conflated
 

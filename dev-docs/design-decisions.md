@@ -1797,3 +1797,206 @@ knowing what is being revoked, because the store Protocol has no lookup by id; a
 grant with an expiry widens when it lapses; the bundle hash does not cover the entity graph; a
 third-party entry point can shadow a built-in that is imported lazily.
 
+
+## ADR-047 — Who the caller is has to be chosen: an id is never parsed, and no provider is the default
+Three findings from the Phase 3 boundary reviews, one shape: the request was able to say who
+was making it, by a route nobody had chosen.
+
+**A string identity is an id.** `ContextProvider.resolve_principal` read a `str` returned by
+`identify=` with `EntityRef.parse`, so `x-user: Role::"admin"` became the entity
+`Role::"admin"`. Cedar's `in` is reflexive, and the pack's role permit is written
+`principal in resource.required_role` — the caller was in the role by being called it. A string is now
+wrapped as `User::"<the whole string>"` and never parsed. An application whose principals are
+another type returns an `EntityRef` or a `Principal`, where the type is written by the
+application. The same rule is applied to the resource (ADR-048): a resolver returns an
+`EntityRef`, and text is refused.
+
+**No provider is arrived at by default.** Every wiring function — `protect_app` and the
+dependency for FastAPI, the Flask hooks, `protect_server` and the middleware for MCP, and the
+Pydantic-AI adapter, `tool_prepare` and `tool_filter` — fell back to a freshly built provider
+when none was passed and the installed governor had none of the right kind. That provider
+identifies the caller from `x-user` (web) or from the message's `_meta` (agents). So an
+application that called `protect_app` one line before `install(context_provider=…)` — or
+installed a Flask provider and wired a FastAPI app — ran with header identity, silently, and
+everything still worked for whoever named themselves. All four now raise `ConfigurationError`.
+The header-identifying provider still exists and is still what the examples use; it has to be
+written down by whoever wants it.
+
+**A transport header outranks `_meta`.** `MCPProvider.read_header` consulted the request's
+`_meta` first and the transport's headers second. `_meta` is part of the message body, which
+the client writes; a header is what an authenticating gateway sets. Where there is a
+transport, it now answers and `_meta` is not consulted; `_meta` is read only on a transport
+with no headers at all (stdio), where there is nothing else.
+
+**Two failures of `identify=` that were 500s.** An `HTTPException` raised by a FastAPI
+`identify` — the application's own "401" — escaped the middleware, which sits outside the
+framework's exception handling; it is now rendered as the status it names, and a
+`SentrykitError` raised there is rendered as a refusal. An `async def identify` was never
+awaited, so the "identity" was a coroutine object and every request failed; it is refused when
+the provider is built.
+
+**Not done, and recorded as a decision for the maintainer.** A refusal raised before any
+decision exists — no principal, an unknown `_as` — writes no audit record, so probing without
+credentials is invisible in the log. Three reviewers flagged it across two phases. The docs
+now state the exception instead of claiming every refusal is recorded. Recording them needs a
+decision about what an unauthenticated caller may cause to be written to an append-only file.
+
+## ADR-048 — What was proposed, and what the call is about: receivers, injected parameters, per-call resources
+`ArgumentSpec.from_callable` treated every parameter as the caller's proposal. Three kinds of
+parameter are not.
+
+**A method's receiver.** `self` reached Cedar as `context.args.self`, was written to every
+audit record as its `str()`, and counted as an argument that survived filtering — so a method
+whose only governed argument was refused ran on its default, where the same function would
+have raised `NoValidArguments`. A leading positional parameter named `self` or `cls` is now
+the spec's `receiver`: left out of the model, the gate, the filter and the record, and bound
+by the decorator before the call is planned. The name is a convention and the only signal
+there is, since a function is decorated before it is bound to anything.
+
+**What a framework injects.** With `@protect` directly on a route, `request: Request`,
+`db: Session = Depends(get_db)` and `authorization: str = Header()` were proposed arguments.
+The whole request, bearer token included, went to policy as `context.args`, into the audit
+record, and into a `verbose` refusal body. A parameter is now *injected* — passed through to
+the callable and appearing nowhere else — when it is annotated with a Starlette, FastAPI,
+Flask or Werkzeug type, when its default is FastAPI's `Depends`, `Security`, `Header` or
+`Cookie`, or when it is marked `Annotated[T, Injected]`. Recognition is by package and class
+*name*; the core still imports no framework, and `tests/unit/test_core_boundaries.py` holds
+that. A callable that declares `*args` beside an injected parameter is refused at decoration,
+because an injected parameter is passed by name.
+
+The cost: a `Header()` parameter can no longer be constrained or read by policy. That is the
+intended reading — a header is where credentials travel — and an application that wants a
+header value governed takes it as an ordinary parameter through its own dependency.
+
+**The resource a call names.** `@protect(resource='Order::"ord-0003"')` on a callable that
+takes `order_id` authorizes the fixed order and serves whichever was asked for. That was the
+shape of all four shipped examples. `resource=` now also takes a function of the proposed
+arguments — as the callable would receive them, after coercion — returning the `EntityRef` to
+decide against. A resolver that needs an argument the call did not carry refuses the call as
+`DefaultUnavailable`; any other failure is a `ConfigurationError`. It returns a reference and
+never text: a uid assembled from the caller's arguments and then parsed would let
+`Vault::"main"`, sent as an order id, be decided as a vault.
+
+A tool whose resource is a resolver is always listed in a manifest. A probe names no resource,
+so there is nothing to decide until the dispatch, which is the same deferral an argument-level
+rule already gets.
+
+**The examples.** The FastAPI and Flask examples now decide `orders.read` against the order
+that was asked for, with a test that reading someone else's order is refused. The MCP and
+Pydantic-AI examples keep the fixed resource, with a comment saying it is a simplification:
+their manifest tests assert a tool is hidden from a principal with no grant, and with a
+resolver the tool is listed and refused at dispatch instead. Changing what those examples
+demonstrate is a 0.2.0 decision, not a fix.
+
+## ADR-049 — A refusal is rendered under the settings that decided it, and says no more than they allow
+The success path honoured `verbosity` and `redaction`. The refusal path — the one an attacker
+is looking at — honoured neither reliably.
+
+**Verbosity is stamped, not resolved again.** `error_payload` resolved settings from the
+action the error named. An argument error names no action, so a per-action
+`verbosity="off"` was lost for exactly the refusals that quote rules; and a governor built
+with its own `Settings` was ignored entirely in favour of the process default. The governor
+now stamps `verbosity` on every refusal it raises, and a boundary renders at that level. Only
+a refusal raised before any decision still resolves from the action it names.
+
+**Redaction reaches the refusal.** With `redaction` on, the governor stamps the refused
+call's sensitive paths — top-level parameters and marked fields inside a model or dataclass —
+on the error as `sensitive`. A boundary knows nothing about the callable, so the error has to
+say which of the values it carries must not be shown. For a sensitive argument: the pattern
+is withheld from a rejection's reason, an allow-set, deny-set or pattern in
+`NoValidArguments.allowed` is `[redacted]` while bounds stay (a bound identifies nobody), and
+a validation error located at or below a sensitive path has its `input` redacted. Other
+inputs are rendered to plain JSON first, so a `NaN` or an object in what the caller sent can
+no longer make the refusal itself fail to serialize.
+
+**The message of `AuthzDenied`.** `str(AuthzDenied)` carried the determining policy ids and
+engine errors. A message is what a framework prints when nothing renders the error, which is
+at every verbosity to every caller. It now says what was refused; the ids and errors stay on
+the attributes, where a boundary shows them at the level that allows it. The scenario harness
+printed the message and now prints the attribute.
+
+**Statuses.** `SignatureDefaultRejected` and `UnrepresentableValue` had no entry and rendered
+as 500. Both are the caller's to fix and are 400.
+
+**Three things the record said that the code did not do.** The audit outcome `engine-error`
+was documented and never emitted; a refusal that carries `engine_errors` is now recorded
+under it, which separates a broken policy set from a policy that said no. A sensitive
+argument whose masking strategy is not configured raised `ConfigurationError` out of the
+audit path and *replaced the refusal* being recorded; on a refusal it is now attached as
+`audit_failure` and the refusal stands (on a call being allowed it still refuses the call).
+And the guidance sentence for an argument left on its signature default said the default was
+unverified, which stopped being true in 0.1.1.
+
+**A NaN argument was reported as narrowed.** `NaN != NaN`, so an argument that reached the
+callable as the very object proposed was listed in `narrowed_arguments`. Identity is checked
+first, and an `__eq__` that raises is "not the same" rather than an exception.
+
+**Left as it is.** At `summary` verbosity a success envelope's `rejected[]` entries still name
+the policy that set the rule. That is the documented meaning of `summary`; whether it should
+be is a 0.2.0 question.
+
+## ADR-050 — The narrowing report reaches the model whole, and never breaks the tool that produced it
+The guarantee the agent integrations make is that a model is told when what it asked for is
+not what ran. Three ways it was not.
+
+**A tool that calls a protected callable.** The envelope in a tool's result describes that
+tool's own decision. An argument narrowed in a call it made is on the boundary's recorder and
+nowhere in the result — and both integrations skipped the out-of-band notice whenever the
+result carried an envelope at all. The notice is now skipped only when the in-band envelope
+names every narrowed argument the recorder holds.
+
+**A declared return type with no room for `_authz`.** mcp validates a tool's result against
+its return annotation after the tool has run. A tool declared `-> dict[str, int]` failed that
+validation on every call once an envelope was added — after its side effect, which reads to a
+model as "try again". A `TypedDict` passed and silently lost the key. The envelope is now
+taken back out of a result whose declared type spells out its shape (anything but an
+unannotated return or an open mapping), and the recorder is told the result no longer speaks
+for itself, so the narrowing is carried out of band as it is for a list or a string.
+
+**The probe and the dispatch asked different questions.** The Pydantic-AI `tool_filter`
+decided visibility without `tool` in the context, and the dispatch decides with it. A policy
+reading `context.tool` hid a tool the dispatch would allow.
+
+**Left open.** A Pydantic-AI `ToolReturn` is re-wrapped rather than extended, and the
+"registered without `@protect`" warning is logged once per message rather than once per tool.
+Neither loses a report.
+
+## ADR-051 — The claims are pinned, the extras are bounded, and the lock is behind on purpose
+**Claims.** A third reviewer read every statement in `README.md`, `SECURITY.md` and `docs/`
+against the code. Where the code was wrong it is fixed above. Where the text was wrong it is
+corrected — "every refusal is recorded" (not one raised before a decision), `verify` on a log
+(its start is detected, its end is not), the layering of grants and ceilings, the outcomes an
+audit record can carry, how an entity file spells attributes. Seven statements that had no
+test now have one, in `tests/unit/test_documented_claims.py`, named for the sentence each
+holds. One printed refusal body in the web guide was stale and is now read from the page by
+its test. Six places in shipped text cited a decision record by number, which a reader of the
+installed package cannot open; they are removed and a test refuses the next one.
+`sentrykit policy validate` also parses the schema the way a deployment does: it accepted a
+schema in Cedar's JSON form that `install` then refused.
+
+**Extras.** `sentrykit[pydantic-ai]` was unbounded and `sentrykit[mcp]` admitted `mcp 2.0.0`.
+`pip-audit` over the locked set reported advisories against `mcp 2.0.0` (fixed in 2.2.0),
+`pydantic-ai 1.47` (fixed in 2.44.0 on the 2.x line) and `werkzeug 3.1.8`, and none against
+sentrykit's own runtime dependencies. The published floors are now `mcp>=2.2,<3` and
+`pydantic-ai>=2.44,<3`: an unbounded extra installs a major nothing here has met, and a floor
+that admits a release with a known vulnerability is a floor somebody's resolver lands on.
+**This raises the minimum `pydantic-ai` across a major version** for anyone installing the
+extra; the integration itself is unchanged and was green on 2.81 in the weekly job.
+
+**The lock is behind those floors, knowingly.** `pixi.lock` still pins `mcp 2.0.0` and
+`pydantic-ai 1.44`/`1.47`. Re-solving it failed on Windows: the version-pinned CI
+environments are `linux-64` only and the solve needs a build for them that cannot run from
+another platform. The environment's own ranges in `pixi.toml` are therefore left at what the
+lock satisfies, with a comment saying so, and the package is installed there without extras,
+so the lock is consistent with the manifest. What is true today: the locked matrix exercises
+releases *older* than the published floors, and `upstream.yml` — a weekly fresh resolve —
+exercises the newest ones. **Before 0.1.2 is tagged the lock is re-solved on Linux and the
+`pixi.toml` floors raised to match**, so the matrix tests the range that is published.
+
+**Watching.** `upstream.yml` gains a `pip-audit` step over what it resolved, so an advisory
+against a dependency in range is a red weekly job and not something found by a user.
+`.github/dependabot.yml` keeps the SHA-pinned actions current (weekly, no major bumps). PyPI
+attestations were already produced by the publish action and needed nothing.
+
+**Not done.** Python 3.14 is not in the matrix: `cedarpy` ships a wheel per CPython version
+and a 3.14 wheel was not verified.

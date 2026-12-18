@@ -29,9 +29,17 @@ class SentrykitError(Exception):
         audit_failure: The audit sink failure that stopped this refusal from being recorded,
             or ``None`` — which is what it is on every refusal a reachable sink accepted, so
             on all but a vanishing fraction of them.
+        sensitive: The names of the arguments the refused call marked sensitive, when
+            ``redaction`` is on. An error is rendered into a refusal body by a boundary that
+            knows nothing about the callable, so the error itself has to say which of the
+            values it carries — a rejected input, an allow-set, a pattern — must not be shown.
     """
 
     audit_failure: AuditUnavailable | None = None
+    sensitive: frozenset[str] = frozenset()
+    verbosity: str | None = None
+    """The verbosity the refused decision ran under, stamped by the governor. A boundary
+    renders the refusal at this level rather than resolving the settings a second time."""
 
 
 class ConfigurationError(SentrykitError):
@@ -85,12 +93,13 @@ class AuthzDenied(SentrykitError):
         self.resource = resource
         self.determining_policies = determining_policies
         self.engine_errors = engine_errors or []
-        detail = (
-            f"denied: action={action!r} resource={resource!r} "
-            f"determining_policies={determining_policies}"
-        )
+        # The message says what was refused and nothing about why. Policy ids and engine
+        # errors stay on the attributes, where a boundary shows them at the verbosity that
+        # allows it; a message is what a framework prints when nothing renders the error,
+        # and that printed them to every caller at every verbosity.
+        detail = f"denied: action={action!r} resource={resource!r}"
         if self.engine_errors:
-            detail += f" engine_errors={self.engine_errors}"
+            detail += " (the authorization engine failed)"
         super().__init__(detail)
 
 

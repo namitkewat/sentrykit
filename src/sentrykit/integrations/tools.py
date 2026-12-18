@@ -68,6 +68,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
+from sentrykit.cedar import EntityRef
 from sentrykit.context import Principal
 from sentrykit.decorator import ProtectedMeta, protected_meta
 from sentrykit.engine import Governor, Plan, current_governor
@@ -215,6 +216,12 @@ def decide_tool(
     meta = governed_meta(fn)
     if meta is None:
         return ToolDecision(name=name, visible=True, governed=False)
+
+    if callable(meta.resource) and not isinstance(meta.resource, EntityRef):
+        # The resource is whatever a call names, and a probe names nothing. Whether this
+        # principal may use the tool depends on which resource they ask for, so it is shown
+        # and the dispatch decides -- the same deferral an argument-level rule gets.
+        return ToolDecision(name=name, visible=True, governed=True)
 
     active = _governor_for(name, meta, governor)
     try:

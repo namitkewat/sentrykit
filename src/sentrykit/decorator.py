@@ -23,7 +23,13 @@ from typing import Any, Final, ParamSpec, TypeVar, cast, overload
 
 from sentrykit.cedar import EntityRef
 from sentrykit.context import Principal, current_principal
-from sentrykit.engine import ArgumentSpec, Governor, derive_action, get_governor
+from sentrykit.engine import (
+    ArgumentSpec,
+    Governor,
+    ResourceResolver,
+    derive_action,
+    get_governor,
+)
 from sentrykit.envelope import set_last_envelope
 from sentrykit.errors import ConfigurationError, NoContext
 
@@ -40,6 +46,7 @@ T = TypeVar("T")
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+_R = TypeVar("_R")
 
 AS_KEYWORD: str = "_as"
 """Call keyword that overrides the ambient principal for a single invocation."""
@@ -61,14 +68,15 @@ class ProtectedMeta:
 
     Attributes:
         action: The action this callable is authorized as.
-        resource: The declared resource, or ``None`` to let the governor synthesize one.
+        resource: The declared resource, a resolver that derives it from each call's
+            arguments, or ``None`` to let the governor synthesize one.
         spec: The cached argument spec.
         governor: A governor pinned to this callable, or ``None`` to use the process default
             at call time.
     """
 
     action: EntityRef
-    resource: EntityRef | None
+    resource: EntityRef | ResourceResolver | None
     spec: ArgumentSpec
     governor: Governor | None
 
@@ -81,7 +89,7 @@ def protect(fn: Callable[P, T], /) -> Callable[P, T]: ...
 def protect(
     *,
     action: str | EntityRef | None = None,
-    resource: str | EntityRef | None = None,
+    resource: str | EntityRef | ResourceResolver | None = None,
     governor: Governor | None = None,
 ) -> Callable[[Callable[P, T]], Callable[P, T]]: ...
 
@@ -91,7 +99,7 @@ def protect(
     /,
     *,
     action: str | EntityRef | None = None,
-    resource: str | EntityRef | None = None,
+    resource: str | EntityRef | ResourceResolver | None = None,
     governor: Governor | None = None,
 ) -> Callable[P, T] | Callable[[Callable[P, T]], Callable[P, T]]:
     """Guard a callable with pre-action authorization.
@@ -122,6 +130,20 @@ def protect(
         resource: The Cedar resource. Accepts a full uid or a bare id read as a
             ``Resource``. Defaults to a resource derived from the action, so that a callable
             with no natural resource still fits Cedar's principal/action/resource model.
+
+            Pass a **function** when the resource is whatever the call names. It receives the
+            call's arguments and returns the :class:`~sentrykit.cedar.EntityRef` to decide
+            against — a reference and never text, so that what the caller sent supplies the
+            id and cannot supply the type:
+
+            ```python
+            @protect(action="orders.read",
+                     resource=lambda arguments: EntityRef("Order", arguments["order_id"]))
+            def read_order(order_id: str) -> dict: ...
+            ```
+
+            A fixed resource on a callable that takes an id authorizes the *fixed* one and
+            then serves whichever the caller asked for.
         governor: Pin a governor to this callable. Defaults to the process-installed one,
             resolved at call time so wiring order does not matter.
 
@@ -143,7 +165,9 @@ def protect(
                 else derive_action(target)
             ),
             resource=(
-                EntityRef.parse(resource, default_type="Resource") if resource is not None else None
+                resource
+                if resource is None or (callable(resource) and not isinstance(resource, EntityRef))
+                else EntityRef.parse(resource, default_type="Resource")
             ),
             spec=spec,
             governor=governor,
@@ -208,6 +232,47 @@ def _resolve_principal(meta: ProtectedMeta, override: object) -> Principal:
     return principal
 
 
+def _on_receiver(
+    fn: Callable[..., _R],
+    spec: ArgumentSpec,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> tuple[Callable[..., _R], tuple[object, ...]]:
+    """Bind a method's receiver, and hand back what is left to be decided about.
+
+    ``self`` is the object a call is made on, not an argument anyone proposed. It is bound
+    here, before the plan is made, so the governor sees only the arguments — and the call it
+    then makes is on the same object.
+
+    Args:
+        fn: The protected callable.
+        spec: Its argument spec, which says whether it has a receiver.
+        args: The positional arguments as passed, receiver first where there is one.
+        kwargs: The keyword arguments as passed. A receiver passed by name is removed.
+
+    Returns:
+        The callable to invoke, and the positional arguments that are the caller's.
+    """
+    target: Callable[..., _R] = fn
+    if spec.receiver is not None:
+        if spec.receiver in kwargs:
+            target = functools.partial(fn, **{spec.receiver: kwargs.pop(spec.receiver)})
+        elif args:
+            target, args = functools.partial(fn, args[0]), args[1:]
+    if not spec.injected:
+        return target, args
+
+    # What a framework supplied is handed straight to the callable, by name. It is taken out
+    # of the keywords, and out of the positional arguments where a plain Python call passed
+    # it that way -- from the highest position down, so the ones before it stay put.
+    held = {name: kwargs.pop(name) for name in spec.injected if name in kwargs}
+    remaining = list(args)
+    for index in range(min(len(remaining), len(spec.positional)) - 1, -1, -1):
+        if spec.positional[index] in spec.injected:
+            held[spec.positional[index]] = remaining.pop(index)
+    return functools.partial(target, **held), tuple(remaining)
+
+
 def _wrap_sync(
     fn: Callable[P, T],
     meta: ProtectedMeta,
@@ -222,14 +287,15 @@ def _wrap_sync(
         # Stripped before binding: ``_as`` is sentrykit's keyword, not the callable's.
         principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
         active = meta.governor or get_governor()
+        target, proposed = _on_receiver(fn, meta.spec, args, kwargs)
         plan = active.plan(
             meta.spec,
             principal=principal,
             action=meta.action,
             resource=meta.resource,
-            proposed=meta.spec.bind(args, kwargs),
+            proposed=meta.spec.bind(proposed, kwargs),
         )
-        return active.invoke(fn, plan)
+        return active.invoke(target, plan)
 
     return wrapper
 
@@ -245,13 +311,14 @@ def _wrap_async(
         set_last_envelope(None)
         principal = _resolve_principal(meta, kwargs.pop(AS_KEYWORD, _ABSENT))
         active = meta.governor or get_governor()
+        target, proposed = _on_receiver(fn, meta.spec, args, kwargs)
         plan = active.plan(
             meta.spec,
             principal=principal,
             action=meta.action,
             resource=meta.resource,
-            proposed=meta.spec.bind(args, kwargs),
+            proposed=meta.spec.bind(proposed, kwargs),
         )
-        return await active.ainvoke(fn, plan)
+        return await active.ainvoke(target, plan)
 
     return wrapper

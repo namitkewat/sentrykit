@@ -1,0 +1,26 @@
+# Keeps the pinned actions current, and nothing else.
+#
+# Every `uses:` in `.github/workflows/` is pinned to a commit SHA with the version it names
+# in a trailing comment. A pin that nobody revisits is a pin that quietly ages past the
+# release that fixed something, so this opens a pull request when an action publishes a new
+# version, updating the SHA and the comment together.
+#
+# Python dependencies are deliberately not listed. Their versions are locked in `pixi.lock`,
+# which this tool does not read, and the question "has upstream moved under us" is already
+# asked weekly by `upstream.yml`, which resolves afresh, runs the whole gate and audits the
+# result for published vulnerabilities.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    # Majors are taken deliberately, one at a time, with their own rehearsal of the release
+    # chain: `dev-docs/packaging-standards.md` lists the ones currently held back and why.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "ci"
+    open-pull-requests-limit: 5

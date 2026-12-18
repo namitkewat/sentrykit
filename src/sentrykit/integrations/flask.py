@@ -241,16 +241,22 @@ def _effective_provider(provider: FlaskProvider | None) -> FlaskProvider:
     :attr:`~sentrykit.integrations.base.BaseContextProvider.grants`.
 
     A governor wired to some *other* framework's provider is ignored rather than treated as an
-    error, since a process may legitimately serve a WSGI app beside an ASGI one. The fallback
-    is a bare header-identifying provider, which fails closed for any caller who sends no
-    header.
+    error, since a process may legitimately serve a WSGI app beside an ASGI one.
+
+    There is no fallback. With no provider passed and none installed this raises: the only
+    provider that could be built from nothing reads the caller's identity from a request
+    header, and wiring the application before ``install()`` would otherwise have served it
+    with that one — which is the ordering mistake this turns into an error.
 
     Args:
         provider: An explicitly supplied provider, or ``None``.
 
     Returns:
-        The explicit provider, the installed governor's when it is a :class:`FlaskProvider`, or
-        a freshly built default.
+        The explicit provider, or the installed governor's when it is a
+        :class:`FlaskProvider`.
+
+    Raises:
+        ConfigurationError: If there is neither.
     """
     if provider is not None:
         return provider
@@ -262,7 +268,11 @@ def _effective_provider(provider: FlaskProvider | None) -> FlaskProvider:
     wired = governor.context_provider if governor is not None else None
     if isinstance(wired, FlaskProvider):
         return wired
-    return FlaskProvider()
+    raise ConfigurationError(
+        "no context provider: pass provider=..., or call install(context_provider=...) before "
+        "wiring the application. A provider that lets the request name its own caller has to "
+        "be chosen explicitly, never arrived at by default"
+    )
 
 
 def install_error_handlers(

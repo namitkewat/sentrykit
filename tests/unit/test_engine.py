@@ -1553,8 +1553,9 @@ def test_a_rejected_argument_with_no_default_is_narrowed_and_unsupplied(
 ) -> None:
     """``limit`` carries a range and no default, so nothing refills the slot.
 
-    The callable's own signature default lands there instead, which no constraint ever
-    checked — so the envelope must be able to say this part of the result is unverified.
+    The callable's own signature default lands there instead. It was held to the same
+    constraint and accepted, so the envelope says whose value it is — the application's,
+    checked — rather than letting "adjusted" read as "replaced by the policy's value".
     """
     plan = governor.plan(
         search_spec,
@@ -1568,7 +1569,10 @@ def test_a_rejected_argument_with_no_default_is_narrowed_and_unsupplied(
     assert plan.narrowing() == (("limit",), ("limit",))
     envelope = plan.envelope()
     assert envelope is not None
-    assert "unverified" in str(envelope.guidance)
+    assert envelope.signature_defaults == ("limit",)
+    assert "the callable's own default applied" in str(envelope.guidance)
+    assert "satisfies it" in str(envelope.guidance)
+    assert "unverified" not in str(envelope.guidance)
 
 
 @pytest.mark.unit

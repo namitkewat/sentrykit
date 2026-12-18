@@ -80,6 +80,45 @@ All notable changes to this project are documented here. Format follows
   copy.
 - **A closed context scope stays closed.** Resetting an inner scope after its outer one
   restored the outer principal with both scopes closed.
+- **A string identity is an id, never a Cedar uid.** A provider's `identify=` returning
+  `'Role::"admin"'` — which is what a header-reading `identify` returns when the caller sends
+  that — made the principal the role itself, and a role is a member of itself. The string is
+  now the id of a `User`, whole. **An `identify=` that returned a full uid as text to name
+  another entity type must return an `EntityRef` or a `Principal` instead.**
+- **No context provider is built by default.** `protect_app`, `protect_server`, the Flask hooks
+  and the Pydantic-AI adapters fell back to a provider that reads the caller's identity from
+  the `x-user` header or from the message's `_meta` whenever none was passed and none was
+  installed — so wiring the application one line before `install(context_provider=...)` served
+  it with header identity, silently. They now raise `ConfigurationError`. **An application
+  that relied on the fallback must pass `provider=` or install one first.**
+- **An MCP transport header outranks `_meta`.** `_meta` is written by the client and was read
+  first, so a client could name a different caller than the gateway in front of it had
+  authenticated. `_meta` is now read only where the transport has no headers.
+- **What a framework injects is no longer a proposed argument.** With `@protect` directly on a
+  route, `request: Request`, a `Depends(...)` session and a `Header()` value were sent to
+  policy as `context.args`, written to the audit record and shown in `verbose` refusals — the
+  `Authorization` header included. Parameters annotated with a Starlette, FastAPI, Flask or
+  Werkzeug type, or defaulting to FastAPI's `Depends`, `Security`, `Header` or `Cookie`, are
+  passed through to the callable and appear nowhere else. The new `Injected` marker does the
+  same for your own. **A policy or constraint that read such a parameter no longer sees it.**
+- **A method's `self` is not an argument.** It reached policy as `context.args.self`, was
+  written to every audit record, and counted as a surviving argument, so a method whose only
+  governed argument was refused ran on its default instead of raising `NoValidArguments`.
+- **`resource=` can be the resource the call names.** A fixed resource on a callable that takes
+  an id authorizes the fixed one and serves whichever was asked for. `resource=` now also takes
+  a function of the arguments returning an `EntityRef`. The FastAPI and Flask examples decide
+  a read against the order in the path.
+- **Refusal bodies honour `verbosity` and `redaction`.** A per-action `verbosity="off"` was
+  lost for argument refusals, and a governor's own settings were ignored in favour of the
+  process default. With `redaction` on, a sensitive argument's pattern, its allow-set and
+  deny-set, and its rejected input — including a marked field inside a request body — are no
+  longer shown in a refusal.
+- **`str(AuthzDenied)` no longer carries policy ids or engine errors.** The message is what a
+  framework prints when nothing renders the error. Both remain on `determining_policies` and
+  `engine_errors`. **Code that parsed the message must read the attributes.**
+- **The agent extras are bounded past published advisories**: `sentrykit[mcp]` installs
+  `mcp>=2.2,<3` and `sentrykit[pydantic-ai]` installs `pydantic-ai>=2.44,<3` (it was
+  unbounded). **This raises the minimum `pydantic-ai` to the 2.x line.**
 
 ### Changed
 
@@ -120,6 +159,25 @@ All notable changes to this project are documented here. Format follows
   With no envelope to attach, a top-level `_authz` key in the result is removed.
 - **`last_envelope()` is cleared when a decision begins**, so it never returns an earlier call's
   envelope. A boundary's `EnvelopeRecorder` counts one call as one decision; it counted two.
+- **A narrowing inside a composite tool is reported.** A tool that calls another protected
+  callable carried only its own envelope, and the out-of-band notice was skipped because an
+  envelope was present. The notice is now sent unless the envelope in the result names every
+  argument that was narrowed.
+- **An MCP tool with a spelled-out return type keeps working.** `-> dict[str, int]` failed
+  mcp's output validation once `_authz` was added — after the tool had run. For a return type
+  with no room for the key, the envelope is left out of the result and the narrowing is
+  reported out of band.
+- **A tool whose `resource=` is a function is always listed** in a manifest and decided at
+  dispatch, since a listing names no resource.
+- **`SignatureDefaultRejected` and `UnrepresentableValue` are answered 400.** Both rendered as
+  a 500.
+- **A refusal caused by an engine failure is recorded with the outcome `engine-error`.** The
+  outcome was documented and never written; such refusals were recorded as `denied`.
+- **`sentrykit policy validate` reads the schema the way a deployment does**, and fails on one
+  `install` would refuse.
+- **The weekly upstream job audits what it resolved** with `pip-audit`, and the pinned GitHub
+  Actions are kept current by Dependabot.
+- **The documentation link on the package index points at the published site.**
 
 ### Fixed
 
@@ -141,9 +199,29 @@ All notable changes to this project are documented here. Format follows
 - `ArgumentConstraint.check` could raise on an object whose `__eq__` or iteration raises.
 - `ValidationFailed.errors` could not be serialized to JSON when a validator had raised.
 - The audit hash raised on a record whose proposal held text that is not well-formed Unicode.
+- An `HTTPException` raised by a FastAPI `identify=` — the application's own 401 — was
+  answered as a 500, and so was any sentrykit refusal raised while establishing the caller.
+- An `async def identify` was never awaited and failed every request; it is refused when the
+  provider is built.
+- A sensitive argument whose masking strategy was not configured replaced the refusal being
+  recorded with a `ConfigurationError`. The refusal now stands and carries `audit_failure`.
+- A `NaN` argument was reported as narrowed although it reached the callable unchanged, and a
+  `NaN` in a rejected input made the refusal body fail to serialize.
+- The guidance for an argument left on its signature default said the default was unverified;
+  it is checked against the same rule.
+- The Pydantic-AI tool filter decided visibility without `tool` in the context, so a policy
+  reading `context.tool` hid a tool the dispatch would have allowed.
+- Documentation corrected where it claimed more than the code does: not every refusal is
+  recorded (one raised before a principal is established is not), verification detects records
+  removed from the start of a log and not from its end, and the audit outcomes, the entity-file
+  attribute spelling and the Flask hooks are now listed as they are.
 
 ### Added
 
+- **`Injected`**, exported from `sentrykit`: `Annotated[Session, Injected]` marks a parameter
+  the framework supplies, so it is passed to the callable and kept out of policy, constraints
+  and the audit record.
+- **`resource=` accepts a function** on `@protect` and `Governor.plan` — see Security.
 - **A social-preview card, and one place the palette is written down.** `brand/` holds the
   cards as hand-authored SVG — a dark tile carrying the mark, a two-tone wordmark, the
   tagline, and a rule along the bottom edge — in a light version, a dark one, and a third

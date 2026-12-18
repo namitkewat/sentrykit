@@ -67,6 +67,7 @@ from sentrykit.decorator import ProtectedMeta, is_protected, protect, protected_
 from sentrykit.engine import (
     ArgumentSpec,
     Governor,
+    Injected,
     Plan,
     current_governor,
     get_governor,
@@ -142,6 +143,7 @@ __all__ = [
     "GrantRecord",
     "GrantSpec",
     "GrantStore",
+    "Injected",
     "Invocation",
     "LinkedPolicySource",
     "Masker",

@@ -183,10 +183,11 @@ def narrowing_guidance(narrowed_arguments: Sequence[str], *, unsupplied: Sequenc
 
     The lead is **conditional**, and that is the point of the ``unsupplied`` argument. When
     every narrowed argument was refilled from the principal's own entitlement, the call ran
-    on values policy approves and the result can be vouched for. When one was not, the
-    callable's own signature default landed in the slot, no constraint ever saw it, and
-    claiming the result is "valid" would be precisely the overclaim this envelope exists to
-    prevent — so that case says "served" and marks the affected part unverified instead.
+    on values policy *chose*. When one was not, the callable's own signature default landed
+    in the slot. That default was held to the same constraint and satisfies it — a call
+    whose signature default the rule refuses does not run at all — so the result is within
+    policy either way; what differs is whose value it is, and the sentence says so rather
+    than letting "adjusted" be read as "replaced by the policy's value".
 
     Only names appear, never values and never policy ids, which is what makes the sentence
     safe to emit at ``summary`` verbosity alongside the trimmed fields.
@@ -194,8 +195,8 @@ def narrowing_guidance(narrowed_arguments: Sequence[str], *, unsupplied: Sequenc
     Args:
         narrowed_arguments: Parameter names whose proposed value did not survive.
         unsupplied: The subset of those for which sentrykit supplied no replacement, so the
-            callable's own signature default applied. Called out separately because
-            sentrykit never saw that value and must not imply it is policy-approved.
+            callable's own signature default applied. Called out separately because that
+            value is the application's own, checked against the rule but not chosen by it.
 
     Returns:
         One sentence, suitable for a human reading an HTTP response or a model reading a
@@ -214,16 +215,17 @@ def narrowing_guidance(narrowed_arguments: Sequence[str], *, unsupplied: Sequenc
             f"not retry with the original values."
         )
 
-    # At least one argument reached the callable with no policy-supplied value, so the lead
-    # cannot claim the result is policy-approved: sentrykit never saw what landed there.
-    # Saying "valid" here would be the exact overclaim the envelope exists to prevent.
+    # At least one argument reached the callable with no policy-supplied value. The
+    # callable's own default filled it, and that default was checked against the rule and
+    # accepted -- otherwise the call would have been refused -- so the result is within
+    # policy. The sentence still says whose value it was.
     sentence = (
         f"This result was served, with {names} adjusted by the authorization policy because "
         f"the proposed value is not one this principal may use. Report the result as "
         f"delivered and say which parameters were adjusted; do not retry with the original "
         f"values. Note that for {', '.join(unsupplied)} the policy supplied no replacement, "
-        f"so the callable's own default applied and no constraint checked it — treat that "
-        f"part of the result as unverified."
+        f"so the callable's own default applied; that default was checked against the same "
+        f"rule and satisfies it."
     )
     if refilled:
         sentence += f" {', '.join(refilled)} did come from this principal's own entitlement."
@@ -435,7 +437,7 @@ class EnvelopeRecorder:
     ``ContextVar`` write propagates *downward* into a copied context and never back *up*: a
     sync framework route runs in a worker thread holding a copy, so nothing the engine sets
     while that route executes is visible to the middleware that has to write the response
-    headers. Measured, not assumed — see ADR-029.
+    headers. Measured, not assumed.
 
     A recorder closes that gap by being a **mutable object reached through** the context
     variable rather than a value stored in it. The copy a worker thread receives points at

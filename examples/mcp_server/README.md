@@ -179,8 +179,8 @@ print(result.structured_content["brief"]["_authz"]["action"])
 One dispatch, two audit records, the outer one written **before** the body ran:
 
 ```
-seq 44  Action::"orders.brief"       allow  allowed    callable=examples.mcp_server.service.brief_orders
-seq 45  Action::"orders.summarize"   allow  allowed    callable=examples.mcp_server.service.summarize_orders
+seq 23  Action::"orders.brief"       allow  allowed    callable=examples.mcp_server.service.brief_orders
+seq 24  Action::"orders.summarize"   allow  allowed    callable=examples.mcp_server.service.summarize_orders
 ```
 
 Had the inner decision been a refusal, its `AuthzDenied` would have travelled out through

@@ -18,6 +18,7 @@ from typing import Annotated
 import pytest
 from pydantic import AfterValidator
 
+from sentrykit.audit import AuditTrail
 from sentrykit.cedar import EntityRef, PolicyEngine
 from sentrykit.config import Settings, configure, override_action, settings_for
 from sentrykit.constraints import ArgumentConstraint, ConstraintSet
@@ -37,7 +38,9 @@ from sentrykit.errors import (
     NoValidArguments,
     ValidationFailed,
 )
-from sentrykit.masking import REDACTED, Sensitive
+from sentrykit.masking import REDACTED, Masker, Sensitive
+from sentrykit.stores.base import AuditWindow
+from sentrykit.stores.memory import InMemoryAuditSink
 
 ACTION = EntityRef("Action", "desk.act")
 PERMIT_ALL = '@id("anyone") permit (principal, action, resource);'
@@ -336,3 +339,81 @@ def test_a_failure_raised_by_a_validator_can_be_written_into_a_json_refusal() ->
 
     rendered = json.dumps(caught.value.errors)
     assert "must be even" in rendered
+
+
+# --- a method's receiver is not an argument --------------------------------------------
+
+
+class Repository:
+    """A class whose methods are protected, the way a service object's usually are."""
+
+    def __init__(self, governor: Governor) -> None:
+        self.calls: list[int] = []
+        self.governor = governor
+
+    def __repr__(self) -> str:
+        return "<Repository dsn=postgres://user:hunter2@db>"
+
+
+def _repository(governor: Governor) -> Repository:
+    @protect(action="desk.act", governor=governor)
+    def search(self: Repository, limit: int = 1) -> dict[str, object]:
+        self.calls.append(limit)
+        return {"limit": limit}
+
+    @protect(action="desk.act", governor=governor)
+    async def asearch(self: Repository, limit: int = 1) -> dict[str, object]:
+        self.calls.append(limit)
+        return {"limit": limit}
+
+    Repository.search = search  # type: ignore[attr-defined]
+    Repository.asearch = asearch  # type: ignore[attr-defined]
+    return Repository(governor)
+
+
+def test_a_protected_method_runs_on_the_object_it_was_called_on() -> None:
+    repo = _repository(_governor())
+
+    assert repo.search(limit=3, _as=ALICE)["limit"] == 3  # type: ignore[attr-defined]
+    assert repo.calls == [3]
+
+
+async def test_a_protected_async_method_runs_on_the_object_it_was_called_on() -> None:
+    repo = _repository(_governor())
+
+    assert (await repo.asearch(limit=4, _as=ALICE))["limit"] == 4  # type: ignore[attr-defined]
+    assert repo.calls == [4]
+
+
+def test_the_receiver_is_neither_proposed_nor_recorded_nor_shown_to_policy() -> None:
+    sink = InMemoryAuditSink()
+    settings = Settings(verbosity="verbose")
+    governor = Governor(
+        PolicyEngine(PERMIT_ALL),
+        settings,
+        audit=AuditTrail(sink, masker=Masker.from_settings(settings)),
+    )
+    repo = _repository(governor)
+
+    result = repo.search(limit=3, _as=ALICE)  # type: ignore[attr-defined]
+
+    (record,) = list(sink.query(AuditWindow()))
+    assert record.proposed == {"limit": 3}
+    assert "self" not in result[ENVELOPE_KEY]["processed"]
+    assert "hunter2" not in json.dumps(record.model_dump(mode="json"))
+
+
+def test_a_method_whose_only_argument_is_refused_is_refused_like_a_function_would_be() -> None:
+    # ``self`` used to count as an argument that survived filtering, so the call went ahead
+    # on the default instead of being refused for having nothing of the caller's left.
+    repo = _repository(_governor())
+    refused = Principal(
+        id="bob",
+        constraints={
+            "desk.act": ConstraintSet(arguments={"limit": ArgumentConstraint(maximum=0, default=0)})
+        },
+    )
+
+    with pytest.raises(NoValidArguments):
+        repo.search(limit=5, _as=refused)  # type: ignore[attr-defined]
+    assert repo.calls == []
