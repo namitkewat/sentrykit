@@ -85,6 +85,7 @@ This is the import people write. Everything in it is **public**.
 | `ValidationFailed` | public | The final argument dict failed the callable's pydantic model. |
 | `NoContext` | public | No resolvable principal. The fail-closed refusal. |
 | `ReservedKey` | public | Supplied data spelled one of Cedar's reserved `__` escape keys. Distinct from `AuthzDenied` because it is not a policy verdict — the request was refused before the policy set was consulted. |
+| `UnrepresentableValue` | public | Supplied data has no form Cedar can read. The same kind of refusal as `ReservedKey`, kept separate because the remedy differs: that one is a forgery and is answered 403, this one is a malformed request and is answered 400. |
 | `AuditUnavailable` | public | The sink refused a write on an allow path, so the call is refused. |
 | `ConfigurationError` | public | Misconfiguration: bad DSN, missing backend, unusable settings. |
 

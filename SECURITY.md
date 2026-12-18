@@ -43,7 +43,12 @@ that is the layer sentrykit adds to the engine underneath it.
   the nearest one the principal may have, and where a grant holds no default the argument is
   dropped from what sentrykit passes. A default is itself checked against the constraint that
   governs it and withheld if it fails, so omitting an argument is not a way around the rule on
-  it — **and that includes the callable's own default.** Dropping a governed argument leaves a
+  it — **and that includes the callable's own default.** A rule decides about the value the
+  callable would receive, not the spelling the caller chose: the proposal is brought to the
+  declared types before the gate and the filter see it, a typed value is compared in the
+  form a grant could spell, a deny-set reads inside a model as it does inside a `dict`, and
+  the validated arguments are held to the same rules once more before they are passed.
+  Dropping a governed argument leaves a
   slot Python would fill from the signature, so that value answers to the same constraint as
   any other default: if it satisfies the rule the call proceeds on it and says so, and if it
   does not the call is refused with `SignatureDefaultRejected`. Otherwise a bound could be
@@ -73,6 +78,10 @@ that is the layer sentrykit adds to the engine underneath it.
   so a `dict`-valued argument cannot promote itself into an entity of the caller's choosing.
   That closes the *spelling* and nothing more: a parameter your own signature annotates as an
   entity reference is still a caller-chosen entity, type included — the boundary listed below.
+  Supplied data Cedar cannot read at all — nested past a fixed depth, containing itself, or not
+  well-formed Unicode — is refused on the same terms, and anything else is rendered into a
+  form it can read. So no caller can turn a denial into an engine failure, and under
+  `fail_mode="open"` into an allow, by choosing what to send.
 - **What an agent is shown.** On the agent side the tool manifest is filtered per principal: a
   tool is hidden from a caller exactly when invoking it would be refused. Hiding is a usability
   affordance rather than a control — the dispatch path re-runs the identical decision, so a
@@ -178,7 +187,9 @@ not a missing feature — and each one names the layer that does cover it.
 If you are deploying sentrykit into something that matters:
 
 1. Run **fail-closed** (`fail_mode="closed"`, the default) and leave it there. Fail-open means
-   an engine or sink failure silently authorizes.
+   an engine or sink failure silently authorizes — and a policy that reads an argument can
+   fail to evaluate on a value of a type it did not expect, which is a failure a caller can
+   cause.
 2. Point the audit sink at **durable, write-once storage**, and verify the chain on a schedule
    rather than only after an incident.
 3. Keep policy logic in **git**, reviewed. Keep grants in a store the admin surface mutates —

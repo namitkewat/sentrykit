@@ -82,6 +82,7 @@ from sentrykit.errors import (
     NoValidArguments,
     ReservedKey,
     SentrykitError,
+    UnrepresentableValue,
     ValidationFailed,
 )
 from sentrykit.stores.base import ContextProvider, GrantStore
@@ -204,6 +205,10 @@ STATUS_BY_ERROR: Final[Mapping[type[BaseException], int]] = {
     # decided, so this is a refusal rather than a 400: telling the caller which spelling was
     # rejected would be telling them what to try next.
     ReservedKey: 403,
+    # A supplied value Cedar cannot read at all: nested too deeply, or not well-formed text.
+    # Nothing was decided either, but there is nothing to probe for — the request is
+    # malformed, and saying so is how the caller fixes it.
+    UnrepresentableValue: 400,
     # The caller proposed something policy will not accept. Their request, their fix.
     ArgumentRejected: 400,
     NoValidArguments: 400,
@@ -286,6 +291,9 @@ def reason_for(error: Exception) -> str:
             return f"No principal in context for action {error.action}; the call was denied."
         case ReservedKey():
             return "The request contained a reserved key and was denied."
+        case UnrepresentableValue():
+            # The reason and never the path: a path is built from the caller's own keys.
+            return f"The request contained a value that cannot be evaluated: {error.reason}."
         case ArgumentRejected():
             return f"Argument {error.name!r} was rejected: {error.reason}"
         case NoValidArguments():

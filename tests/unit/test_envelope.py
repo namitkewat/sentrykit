@@ -176,8 +176,11 @@ def test_a_mapping_result_carries_the_envelope_home() -> None:
 
     returned = attach_envelope(result, envelope)
 
-    assert returned is result
-    attached = result[ENVELOPE_KEY]
+    # A copy carries the envelope; the callable's own object is left as it was returned.
+    assert returned is not result
+    assert result == {"orders": []}
+    assert returned["orders"] is result["orders"]
+    attached = returned[ENVELOPE_KEY]
     payload = attached.as_dict() if isinstance(attached, AuthzEnvelope) else attached
     assert isinstance(payload, dict)
     assert payload["decision"] == "allow"

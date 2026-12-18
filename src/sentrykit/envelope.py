@@ -39,6 +39,7 @@ masked, and hash-chained regardless of what verbosity shows the caller.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from typing import Literal, TypeVar, cast
@@ -340,33 +341,62 @@ def build_envelope(
 def attach_envelope(result: T, envelope: AuthzEnvelope | None) -> T:
     """Attach ``envelope`` to a result and record it as the context's last envelope.
 
-    A mapping result gets the envelope under ``_authz`` in place — which is what an agent
-    tool result or a JSON handler return usually is, and the reason the README can promise
-    the report travels with the answer. Any other result is returned untouched: rewrapping
-    it would change the protected callable's return type and break both static typing and
-    every caller. Those callers read :func:`last_envelope` instead, which is how the
-    web framework providers attach it to an HTTP response.
+    A mutable mapping result comes back as a **shallow copy** carrying the envelope under
+    ``_authz`` — which is what an agent tool result or a JSON handler return usually is, and
+    the reason the README can promise the report travels with the answer. A copy, never the
+    callable's own object: a function that returns a cached or module-level mapping hands
+    every caller the same one, and writing one caller's principal and arguments into it
+    would show them to the next.
+
+    Any other result is returned untouched: rewrapping it would change the protected
+    callable's return type and break both static typing and every caller. Those callers read
+    :func:`last_envelope` instead, which is how the web framework providers attach it to an
+    HTTP response.
+
+    ``_authz`` is sentrykit's key. When there is no envelope to attach — verbosity ``off``,
+    or ``envelope_on_success`` unset — a result that carries the key anyway comes back
+    without it, so data a callable merely passed along cannot speak with the envelope's
+    authority to whoever reads the result. Only the top level is sentrykit's: the same key
+    nested inside a result is the callable's own data and is left alone.
 
     Args:
         result: Whatever the protected callable returned.
         envelope: The envelope, or ``None`` to attach nothing.
 
     Returns:
-        ``result`` — the same object, mutated in place when it is a mapping.
+        A copy of ``result`` with the key set or removed when it is a mutable mapping that
+        can be copied; otherwise ``result`` itself.
     """
     set_last_envelope(envelope)
-    if envelope is None:
+    if not isinstance(result, MutableMapping):
         return result
-    if isinstance(result, MutableMapping):
-        # ``T`` is preserved: the same object comes back, only with one key added. The cast
-        # is needed because a narrowing on ``T`` does not tell mypy the keys are strings.
-        cast("MutableMapping[str, object]", result)[ENVELOPE_KEY] = envelope.as_dict()
-        recorder = _RECORDER.get()
-        if recorder is not None:
-            # The boundary now knows this result speaks for itself, so an adapter does not
-            # have to annotate it a second time out of band.
-            recorder.last_was_in_band = True
-    return result
+    try:
+        if envelope is None:
+            if ENVELOPE_KEY not in result:
+                return result
+            cleaned = _copied(result)
+            del cleaned[ENVELOPE_KEY]
+            return cast("T", cleaned)
+        annotated = _copied(result)
+        annotated[ENVELOPE_KEY] = envelope.as_dict()
+    except Exception:
+        # A mapping that cannot be copied, or will not take the key, simply does not carry
+        # the envelope. The side effect has already happened; failing the call now would
+        # report an error for work that was done.
+        return result
+    recorder = _RECORDER.get()
+    if recorder is not None:
+        # The boundary now knows this result speaks for itself, so an adapter does not
+        # have to annotate it a second time out of band.
+        recorder.last_was_in_band = True
+    return cast("T", annotated)
+
+
+def _copied(result: MutableMapping[str, object]) -> MutableMapping[str, object]:
+    """Shallow-copy a mapping, keeping its type."""
+    if type(result) is dict:
+        return dict(result)
+    return copy.copy(result)
 
 
 def last_envelope() -> AuthzEnvelope | None:
@@ -385,8 +415,10 @@ def last_envelope() -> AuthzEnvelope | None:
 def set_last_envelope(envelope: AuthzEnvelope | None) -> None:
     """Record ``envelope`` as this context's most recent decision.
 
-    Called by the engine on both allow and deny, so a provider rendering an error response
-    has the same detail available as one rendering a success. It also feeds the boundary's
+    Called by the engine when a call runs and when the gate refuses one, and cleared when a
+    new decision begins — so what :func:`last_envelope` returns is never left over from an
+    earlier call. A refusal after the gate (a rejected argument, a missing default) carries
+    its detail on the raised error and leaves this ``None``. It also feeds the boundary's
     :class:`EnvelopeRecorder` when one is installed, which is the only path that survives a
     decision made inside a copied context.
     """

@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, TypedDict, cast
 
 from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -190,8 +190,17 @@ def _build(overrides: SettingsOverrides) -> Settings:
         The validated settings.
 
     Raises:
-        ConfigurationError: If any resolved value is invalid.
+        ConfigurationError: If any resolved value is invalid, or if ``overrides`` names a
+            setting that does not exist. A misspelled name is refused rather than ignored:
+            ``configure(fail_mod="closed")`` would otherwise report success and change
+            nothing, and a security setting that silently did not apply is the worst kind.
     """
+    unknown = sorted(set(overrides) - set(Settings.model_fields))
+    if unknown:
+        raise ConfigurationError(
+            f"Unknown sentrykit setting(s): {', '.join(unknown)}; "
+            f"expected any of {', '.join(sorted(Settings.model_fields))}"
+        )
     try:
         return Settings(**overrides)
     except ValidationError as exc:
@@ -254,9 +263,19 @@ def override_action(action: str, **overrides: Unpack[SettingsOverrides]) -> None
             (``"tool.search_orders"``) or the full Cedar uid (``Action::"tool.search_orders"``).
             Both spellings resolve to the same override.
         **overrides: Fields to override for that action only.
+
+    Raises:
+        ConfigurationError: If an override names a setting that does not exist or holds a
+            value the setting does not accept. Checked here, at registration, because the
+            engine compares these values by equality: an unchecked ``fail_mode="Closed"`` is
+            not ``"closed"``, so the action would run fail-*open* on a capital letter.
     """
     key = _normalize_action(action)
-    _action_overrides[key] = overrides
+    validated = _build(overrides)
+    # Stored as the validated values rather than as passed, so a key handed over as a plain
+    # string is held as the ``SecretStr`` the setting declares and cannot be printed.
+    checked = cast("SettingsOverrides", {name: getattr(validated, name) for name in overrides})
+    _action_overrides[key] = checked
     _logger.debug("Registered settings override for action %s; fields=%s", key, sorted(overrides))
 
 
