@@ -1983,15 +1983,21 @@ that admits a release with a known vulnerability is a floor somebody's resolver 
 **This raises the minimum `pydantic-ai` across a major version** for anyone installing the
 extra; the integration itself is unchanged and was green on 2.81 in the weekly job.
 
-**The lock is behind those floors, knowingly.** `pixi.lock` still pins `mcp 2.0.0` and
-`pydantic-ai 1.44`/`1.47`. Re-solving it failed on Windows: the version-pinned CI
-environments are `linux-64` only and the solve needs a build for them that cannot run from
-another platform. The environment's own ranges in `pixi.toml` are therefore left at what the
-lock satisfies, with a comment saying so, and the package is installed there without extras,
-so the lock is consistent with the manifest. What is true today: the locked matrix exercises
-releases *older* than the published floors, and `upstream.yml` — a weekly fresh resolve —
-exercises the newest ones. **Before 0.1.2 is tagged the lock is re-solved on Linux and the
-`pixi.toml` floors raised to match**, so the matrix tests the range that is published.
+**The lock follows the floors.** `pixi.toml` carries the same two ranges and the whole lock
+was re-solved: `mcp 2.3.0`, `pydantic-ai 2.82.0`, `werkzeug 3.1.9`, and `cedarpy 4.12.2` (from
+4.8.7), with the toolchain moved forward alongside. `pip-audit` over the result reports no
+known vulnerability, where the previous lock had 156 advisories across 20 packages. All four
+gates pass on it unchanged — no source or test edit was needed for the major-version move of
+`pydantic-ai` or the `cedarpy` minor.
+
+The first attempts to re-solve failed on Windows with "no compatible Python interpreter for
+'win-64'" in one of the `py3xx-*` environments, and that was first read as "the lock can only
+be solved on Linux". That was wrong: the fourth attempt succeeded, and so did every one after.
+The likely cause, inferred from the order of the solver's log and not confirmed in pixi's
+source: solving needs this package's metadata, which has to be built because the version is
+dynamic; a `linux-64`-only environment has no interpreter for the host and cannot build it,
+a multi-platform one can, and the result is then cached. Retrying is the remedy, and
+`pixi.toml` says so beside the ranges.
 
 **Watching.** `upstream.yml` gains a `pip-audit` step over what it resolved, so an advisory
 against a dependency in range is a red weekly job and not something found by a user.

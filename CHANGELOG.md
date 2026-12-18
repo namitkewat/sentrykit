@@ -177,6 +177,9 @@ All notable changes to this project are documented here. Format follows
   `install` would refuse.
 - **The weekly upstream job audits what it resolved** with `pip-audit`, and the pinned GitHub
   Actions are kept current by Dependabot.
+- **The development lock is re-solved**: `cedarpy` 4.12.2, `mcp` 2.3.0, `pydantic-ai` 2.82.0,
+  with no known vulnerability reported by `pip-audit` across it. The environments use the
+  same ranges as the published extras.
 - **The documentation link on the package index points at the published site.**
 
 ### Fixed

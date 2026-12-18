@@ -35,13 +35,16 @@ uvicorn = ">=0.29"
 
 # ---- Feature: agent integrations -------------------------------------------
 [feature.agent.pypi-dependencies]
-# Looser than the published extras in `pyproject.toml` (`mcp>=2.2`, `pydantic-ai>=2.44`) on
-# purpose, and temporarily: these are the ranges the committed lock satisfies. The lock has
-# to be re-solved on Linux -- the version-pinned CI environments are linux-64 only and need
-# a source build this cannot do from another platform -- and once it is, these floors move
-# up to match. Until then `upstream.yml` is what runs the gate on the versions users get.
-mcp = ">=2,<3"
-pydantic-ai = ">=1.44,<3"
+# The same ranges as the published extras in `pyproject.toml`, so the locked matrix tests
+# releases a user's resolver can actually choose. Change both together.
+#
+# Re-solving from Windows has failed with "no compatible Python interpreter for 'win-64'" in
+# one of the `py3xx-*` environments, three times running, and then succeeded on a retry and
+# every time after. Those environments are linux-64 only; the likely cause is that the solve
+# must build this package's metadata, can only do so in an environment with an interpreter
+# for the host, and caches it once one has. If it fails, run `pixi lock` again.
+mcp = ">=2.2,<3"
+pydantic-ai = ">=2.44,<3"
 anyio = ">=4.3"
 
 # ---- Feature: the example apps' own data layer -----------------------------
