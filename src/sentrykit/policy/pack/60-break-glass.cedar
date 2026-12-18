@@ -6,16 +6,30 @@
 // `emergency_role`, the principal must be in it, and the context must carry a non-empty
 // justification.
 //
-// The forbid half is what makes an emergency-only resource emergency-only: it fires whenever
-// the flag is absent, and forbid beats every other permit in the pack. The permit carries a
-// mandatory obligation, so a call that proceeds this way cannot proceed quietly.
-@id("emergency-resource-forbidden-without-flag")
+// The forbid half is what makes an emergency-only resource emergency-only, and its exception
+// is the *whole* of that sentence, not the flag. A forbid that stood down as soon as the flag
+// was raised would hand the resource to any other permit in the policy set -- an ordinary
+// role, an owner, a group -- with no emergency entitlement, no justification and no
+// obligation, because the flag is the one part the caller supplies. So it fires unless the
+// principal holds the emergency role *and* raised the flag *and* said why. The permit carries
+// a mandatory obligation, so a call that proceeds this way cannot proceed quietly.
+//
+// `== true` rather than a bare `context.break_glass`: equality never fails to evaluate, so a
+// flag that arrives as the wrong type leaves the forbid standing instead of skipping it.
+@id("emergency-resource-forbidden-outside-break-glass")
 forbid (principal, action, resource)
 when
 {
   resource has emergency_only &&
-  resource.emergency_only &&
-  !(context has break_glass && context.break_glass)
+  resource.emergency_only == true &&
+  !(
+    context has break_glass &&
+    context.break_glass == true &&
+    resource has emergency_role &&
+    principal in resource.emergency_role &&
+    context has justification &&
+    context.justification != ""
+  )
 };
 
 @id("break-the-glass")

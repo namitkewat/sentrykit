@@ -32,7 +32,7 @@ from uuid import uuid4
 
 from sentrykit.cedar import Entity, EntityRef
 from sentrykit.constraints import ArgumentConstraint, ConstraintSet
-from sentrykit.context import Principal
+from sentrykit.context import WILDCARD_ACTION, Principal, action_key
 from sentrykit.errors import ConfigurationError
 from sentrykit.registry import DSN, register_audit_sink, register_grant_store
 from sentrykit.stores.base import AuditWindow, GrantRecord, GrantSpec
@@ -173,8 +173,22 @@ class InMemoryGrantStore:
                 parents.setdefault(EntityRef.parse(spec.subject), None)
             elif spec.kind == "attribute":
                 attributes[spec.subject] = spec.value
-            elif spec.constraint is not None:
-                constraints.setdefault(spec.action, {})[spec.subject] = spec.constraint
+            else:
+                # A constraint grant is a *restriction*, so one that cannot be read must not
+                # materialize as no restriction. :meth:`grant` refuses both of these at the
+                # write; a record that reaches here some other way — a hand-edited file —
+                # becomes a rule nothing satisfies, which refuses the argument rather than
+                # freeing it.
+                try:
+                    key = action_key(spec.action)
+                except ConfigurationError:
+                    key = WILDCARD_ACTION
+                    constraint: ArgumentConstraint | None = None
+                else:
+                    constraint = spec.constraint
+                constraints.setdefault(key, {})[spec.subject] = (
+                    constraint if constraint is not None else _UNSATISFIABLE
+                )
 
         return Principal(
             id=reference.id,
@@ -231,7 +245,7 @@ class InMemoryGrantStore:
                 Rejected here, at the write, so a malformed grant cannot sit in the store and
                 surface as a materialization failure on some unrelated request.
         """
-        _check(spec)
+        spec = check_grant(spec)
         record = GrantRecord(id=uuid4().hex, spec=spec, granted_at=_now(now))
         with self._lock:
             self._grants[record.id] = record
@@ -465,30 +479,46 @@ def _edge_target(spec: GrantSpec) -> EntityRef | None:
     return None
 
 
-def _check(spec: GrantSpec) -> None:
-    """Reject a grant that could not be materialized later.
+_UNSATISFIABLE: Final = ArgumentConstraint(allow=())
+"""What a constraint grant that cannot be read materializes as: a rule no value satisfies."""
+
+
+def check_grant(spec: GrantSpec) -> GrantSpec:
+    """Reject a grant that could not be materialized later, and normalize one that can.
+
+    Public so that an admin surface can run it *before* asking policy whether the grant may
+    be made: a grant the store is going to refuse should be refused before the decision to
+    allow it has been recorded.
 
     Args:
         spec: The grant to check.
 
+    Returns:
+        The grant, with a constraint's action key reduced to its one stored spelling.
+
     Raises:
         ConfigurationError: If the subject is empty, a ``constraint`` grant carries no
-            constraint, a ``constraint`` grant carries one that contradicts itself, or a
-            ``parent`` grant's subject is not a Cedar entity reference.
+            constraint, a ``constraint`` grant carries one that contradicts itself or names
+            an action that is not one, or a ``parent`` grant's subject is not a Cedar entity
+            reference.
     """
     if not spec.subject.strip():
         raise ConfigurationError(f"a {spec.kind!r} grant needs a non-empty subject")
     if spec.kind == "constraint":
-        if spec.constraint is None:
+        constraint = spec.constraint
+        if constraint is None:
             raise ConfigurationError(
                 f"a 'constraint' grant for argument {spec.subject!r} carries no constraint"
             )
+        key = action_key(spec.action)
+        if key != spec.action:
+            spec = spec.model_copy(update={"action": key})
         # Checked here rather than on ``ArgumentConstraint`` itself, because a store also
         # *reads* constraints: a validator on the model would make one bad row already on
         # disk fail the load of every principal in the file, which is a wider refusal than
         # the fault deserves. The write is the moment the fault is introduced and the moment
         # someone is present to fix it.
-        problems = spec.constraint.inconsistencies()
+        problems = constraint.inconsistencies()
         if problems:
             raise ConfigurationError(
                 f"the constraint on argument {spec.subject!r} cannot be satisfied: "
@@ -498,3 +528,4 @@ def _check(spec: GrantSpec) -> None:
         # Raises ConfigurationError on a bare id, which is the point: a parent edge has to
         # name the entity type or Cedar cannot resolve the relationship it stands for.
         EntityRef.parse(spec.subject)
+    return spec

@@ -386,7 +386,7 @@ def test_an_emergency_resource_is_refused_outright_when_the_flag_is_absent() -> 
     )
 
     assert not decision.allowed
-    assert decision.determining_policies == ("emergency-resource-forbidden-without-flag",)
+    assert decision.determining_policies == ("emergency-resource-forbidden-outside-break-glass",)
 
 
 @pytest.mark.unit
@@ -398,7 +398,54 @@ def test_the_flag_alone_authorizes_nobody() -> None:
     )
 
     assert not decision.allowed
-    assert decision.determining_policies == ()
+    assert decision.determining_policies == ("emergency-resource-forbidden-outside-break-glass",)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "also",
+    [{"required_role": SUPPORT}, {"owner": user("sam")}, {"group": group("everyone")}],
+    ids=["a-role", "ownership", "a-group"],
+)
+def test_raising_the_flag_does_not_hand_the_resource_to_another_permit(
+    also: dict[str, object],
+) -> None:
+    # The resource is emergency-only *and* reachable by an ordinary pattern. `sam` holds that
+    # ordinary entitlement and not the emergency role. The flag is the one part of the
+    # emergency a caller supplies themselves, so raising it must not be what lets an
+    # ordinary permit through.
+    vault = node(thing("vault"), {"emergency_only": True, "emergency_role": INCIDENT, **also})
+    graph = (
+        node(INCIDENT),
+        node(SUPPORT),
+        node(group("everyone")),
+        vault,
+        node(user("ivy"), parents=[INCIDENT]),
+        node(user("sam"), parents=[SUPPORT, group("everyone")]),
+    )
+
+    refused = decide(user("sam"), OPEN_VAULT, thing("vault"), entities=graph, context=EMERGENCY)
+    opened = decide(user("ivy"), OPEN_VAULT, thing("vault"), entities=graph, context=EMERGENCY)
+
+    assert not refused.allowed
+    assert refused.determining_policies == ("emergency-resource-forbidden-outside-break-glass",)
+    assert opened.allowed
+    assert "break-the-glass" in opened.determining_policies
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("flag", ["true", 1, "yes"])
+def test_a_flag_of_the_wrong_type_leaves_the_resource_forbidden(flag: object) -> None:
+    decision = decide(
+        user("ivy"),
+        OPEN_VAULT,
+        thing("vault"),
+        entities=BTG_GRAPH,
+        context={"break_glass": flag, "justification": "SEV-1 #4412"},
+    )
+
+    assert not decision.allowed
+    assert "emergency-resource-forbidden-outside-break-glass" in decision.determining_policies
 
 
 @pytest.mark.unit
@@ -412,7 +459,7 @@ def test_break_the_glass_refuses_an_entitled_principal_with_no_justification() -
     )
 
     assert not decision.allowed
-    assert decision.determining_policies == ()
+    assert decision.determining_policies == ("emergency-resource-forbidden-outside-break-glass",)
 
 
 # --- separation of duties ----------------------------------------------------------------
@@ -547,3 +594,96 @@ def test_the_pack_decides_identically_with_and_without_its_schema(
         bare.decision,
         bare.determining_policies,
     )
+
+
+# --- what the pack decides when a request carries no clock --------------------------------
+#
+# The engine always supplies ``now``. A request that reaches these policies without one came
+# from somewhere else — a host building its own Cedar context — and a window that cannot be
+# shown to be open is treated as closed.
+
+NO_CLOCK = {"now": None}
+"""``coerce_value`` drops a ``None``, so this is a context with no ``now`` at all."""
+
+WINDOW_GRAPH = (
+    node(SUPPORT),
+    node(thing("desk"), {"required_role": SUPPORT}),
+    node(user("tia"), {"entitlement_expires": LATER}, [SUPPORT]),
+    node(user("uma"), {"entitlement_starts": EARLIER}, [SUPPORT]),
+    node(user("val"), parents=[SUPPORT]),
+)
+READ = EntityRef("Action", "access")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("who", "forbid"),
+    [("tia", "entitlement-expired-forbidden"), ("uma", "entitlement-not-yet-valid-forbidden")],
+)
+def test_an_entitlement_window_is_closed_to_a_request_with_no_clock(who: str, forbid: str) -> None:
+    with_clock = decide(user(who), READ, thing("desk"), entities=WINDOW_GRAPH)
+    without = decide(user(who), READ, thing("desk"), entities=WINDOW_GRAPH, context=NO_CLOCK)
+
+    assert with_clock.allowed
+    assert not without.allowed
+    assert without.determining_policies == (forbid,)
+
+
+@pytest.mark.unit
+def test_a_principal_with_no_window_is_unaffected_by_a_missing_clock() -> None:
+    decision = decide(user("val"), READ, thing("desk"), entities=WINDOW_GRAPH, context=NO_CLOCK)
+
+    assert decision.allowed
+
+
+# --- a lapsed elevation refuses the role it elevated to, and nothing else -----------------
+
+OPS = role("ops")
+LAPSED_GRAPH = (
+    node(DBA),
+    node(OPS),
+    node(thing("ledger"), {"required_role": DBA}),
+    node(thing("runbook"), {"required_role": OPS}),
+    # Elevated to DBA until yesterday; a standing member of ops, and — the case the forbid
+    # exists for — still carrying the DBA edge a store failed to drop.
+    node(user("kai"), {"elevation_role": DBA, "elevation_until": EARLIER}, [OPS, DBA]),
+)
+
+
+@pytest.mark.unit
+def test_a_lapsed_elevation_is_refused_the_role_it_elevated_to() -> None:
+    decision = decide(user("kai"), READ, thing("ledger"), entities=LAPSED_GRAPH)
+
+    assert not decision.allowed
+    assert decision.determining_policies == ("jit-elevation-expired-forbidden",)
+
+
+@pytest.mark.unit
+def test_a_lapsed_elevation_does_not_lock_the_principal_out_of_a_role_they_hold() -> None:
+    decision = decide(user("kai"), READ, thing("runbook"), entities=LAPSED_GRAPH)
+
+    assert decision.allowed
+    assert decision.determining_policies == ("rbac-required-role",)
+
+
+# --- four eyes means two people -----------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_an_agent_acting_for_the_preparer_cannot_approve_what_they_prepared() -> None:
+    graph = (
+        node(SUPPORT),
+        node(APPROVE),
+        node(thing("invoice"), {"required_role": SUPPORT, "prepared_by": user("pat")}),
+        node(user("pat"), parents=[SUPPORT]),
+        node(user("pats-agent"), {"delegated_by": user("pat")}, [SUPPORT]),
+        node(user("quinn"), parents=[SUPPORT]),
+    )
+    declared = {"on_behalf_of": user("pat")}
+
+    agent = decide(user("pats-agent"), APPROVE, thing("invoice"), entities=graph, context=declared)
+    colleague = decide(user("quinn"), APPROVE, thing("invoice"), entities=graph)
+
+    assert not agent.allowed
+    assert agent.determining_policies == ("sod-delegate-of-preparer-approval",)
+    assert colleague.allowed

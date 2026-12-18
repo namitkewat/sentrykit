@@ -36,6 +36,41 @@ All notable changes to this project are documented here. Format follows
   condition could not be evaluated refuses, and so does a request Cedar could not decide.
   **This changes behaviour for a fail-open deployment whose only permit for an action fails
   to evaluate** — that action is now refused, with `engine_errors` saying why.
+- **A shared `@id` no longer drops an argument ceiling.** Two policies declaring the same `@id`
+  — a copied file, a stale backup in the directory — were joined to a decision by name, and
+  the first one answered for both: a ceiling on the second was not applied, or the first's was
+  applied to a call it had nothing to do with. Decisions are now joined to policies by Cedar's
+  positional id. A shared id is a warning at load and in `sentrykit policy validate`.
+- **Break-the-glass: raising the flag no longer hands the resource to another permit.** The
+  pack's `forbid` on an emergency-only resource stood down as soon as `break_glass` was set, so
+  a resource that was also reachable by a role, an owner or a group was open to anyone holding
+  that ordinary entitlement — no emergency role, no justification, no `notify:secops`. It now
+  stands unless the principal holds the emergency role, raised the flag and gave a
+  justification. **The policy id is renamed** to
+  `emergency-resource-forbidden-outside-break-glass`.
+- **A delegated principal must name its delegator on every call.** New pack policy
+  `delegation-undeclared-forbidden`. A delegate that left `on_behalf_of` out used to be let
+  through by any other permit it qualified for, with nothing on the record to say it acted for
+  someone. **This refuses calls that used to be allowed** when a provider establishes a
+  delegated principal without `on_behalf_of`.
+- **Pack expiries fail closed without a clock**, and `now=None` in the environment is replaced
+  rather than dropped. Entitlement, delegation and elevation windows were skipped when a
+  request carried no `now`.
+- **An agent acting for whoever prepared a thing cannot approve it** (new pack policy
+  `sod-delegate-of-preparer-approval`).
+- **Linking a template no longer injects policy.** An id containing Cedar syntax ended its own
+  string literal and the rest was read as policy text. Ids are escaped, and a template holding
+  more than one policy is refused.
+- **The admin CLI decides about canonical values.** A rule on `--role admin` was passed by
+  `--parent 'Role::"admin"'`, and one on `User::"root"` by `grant root`.
+- **A `Sensitive` field inside a model or dataclass argument is masked.** Only top-level
+  parameters were read, so a marked field of a request body was written to the audit log in
+  clear. A sensitive argument's `pattern` is also withheld from rejection reasons.
+- **Records deleted from the start of an audit log are detected.** `JsonlAuditSink.verify()`
+  now requires the log to begin at its first record.
+- **A constraint keyed by a malformed action is refused**, and one that cannot be read
+  restricts rather than frees. A stray space or missing quote used to store a restriction
+  nothing ever looked up.
 - **A misspelled per-action override no longer fails open.** `override_action(...,
   fail_mode="Closed")` was stored unchecked and compared unequal to `"closed"`, so the action
   ran fail-open. Overrides are validated when registered, and `configure` and `override_action`
@@ -48,6 +83,30 @@ All notable changes to this project are documented here. Format follows
 
 ### Changed
 
+- **Several processes can append to one JSONL audit log.** Each remembered its own tail, so a
+  multi-worker server forked the chain and verification reported tampering on an untouched
+  file. The sink now takes an OS lock on a sidecar `<log>.lock` and re-reads the tail before
+  each record. A fan-out sink resumes its primary's chain instead of restarting at zero in
+  every process.
+- **An audit record is built from one rendering of the arguments.** Objects with no JSON form
+  are recorded as their type's name, iterators are named rather than read, `NaN` and infinity
+  are recorded as text, and anything nested more than 32 deep is cut. See Fixed for what this
+  repairs.
+- **Tool-manifest filtering writes no audit records.** Each `tools/list` used to record one
+  `allowed` decision per visible tool for a call nobody made.
+- **A lapsed JIT elevation refuses only the role it elevated to**, not every resource.
+- **Policy files are concatenated in the same order on every operating system.** On Windows
+  the order was case-insensitive, so `policy_set_hash` and positional ids differed from Linux
+  for the same directory. The hash of a directory with mixed-case file names changes on
+  Windows.
+- **`entities.json` accepts entity-valued attributes** in Cedar's `__entity` form, and refuses
+  an entity object carrying a key other than `uid`, `attrs` or `parents`.
+- **Look-alike annotations are refused at load**: `@constraint`, `@Constraints`, `@obligation`
+  and the like used to parse and enforce nothing. A ceiling naming a key twice is refused too.
+- **`sentrykit grant` records the OS account that ran it** as `os_user` in the request context,
+  withdraws a grant whose audit record could not be written, and refuses a grant the store
+  would reject before the decision to allow it is recorded.
+- **`sentrykit policy validate` fails on a file that does not parse**, with or without a schema.
 - **`redaction` is implemented.** It was documented as governing the caller-facing envelope and
   did nothing. Arguments marked `Sensitive`, or named by a masking obligation, now appear as
   `[redacted]` in a `verbose` or `debug` envelope unless `redaction` is turned off.
@@ -64,6 +123,19 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
+- With an audit sink configured, an argument with no JSON form — an ordinary object, a
+  session, `self` — made the protected call raise a serializer error.
+- A generator argument was consumed by the audit record, so the function received it empty and
+  the record failed verification afterwards.
+- A self-referential or very deep argument replaced the refusal it should have produced with a
+  `ValueError` from the audit path.
+- A crash part-way through an audit write left a torn last line that stopped the next start;
+  it is now set aside in `<log>.torn`.
+- On Windows, reading the JSON grant store while it was being rewritten failed with
+  `PermissionError`.
+- A `NaN` minimum on a constraint bounded nothing.
+- The documentation said an action with an empty context works alongside the pack's schema; it
+  is refused on every call. The requirement is now stated.
 - A value nested thousands of levels deep raised `RecursionError` out of the decision instead
   of being refused and recorded.
 - `ArgumentConstraint.check` could raise on an object whose `__eq__` or iteration raises.

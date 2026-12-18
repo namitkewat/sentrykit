@@ -68,6 +68,11 @@ Both call the **same** decision, through one framework-free module
 
 Both halves are load-bearing, and both are asserted in the same test.
 
+**A manifest is not a call, and is not recorded as one.** Deciding whether to show a tool asks
+"would this be refused" about a call nobody has proposed, so it writes nothing to the audit
+trail. The trail holds what was attempted: the dispatch below makes the decision again, and
+that one is recorded.
+
 **Hiding is never the enforcement.** The dispatch path re-runs the identical decision, so a
 client that skips `tools/list` and calls a hidden tool by name is refused exactly as if it had
 never been hidden. "The model did not know the tool existed" is not an access-control

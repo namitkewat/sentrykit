@@ -102,7 +102,7 @@ def test_a_subset_dsn_loads_only_those_patterns(pack_entities: list[Entity]) -> 
 def test_the_pattern_table_reads_as_the_page_prints_it() -> None:
     """The `PATTERNS` snippet, output included."""
     assert PATTERNS["break-glass"].policy_ids == (
-        "emergency-resource-forbidden-without-flag",
+        "emergency-resource-forbidden-outside-break-glass",
         "break-the-glass",
     )
     assert PATTERNS["break-glass"].requires == (

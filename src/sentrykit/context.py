@@ -20,6 +20,7 @@ wherever the callable happens to live. Three rules follow from that, and they ar
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token, copy_context
@@ -32,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sentrykit.cedar import EntityRef
 from sentrykit.constraints import ConstraintSet
 from sentrykit.envelope import set_last_envelope
-from sentrykit.errors import NoContext
+from sentrykit.errors import ConfigurationError, NoContext
 
 __all__ = [
     "Channel",
@@ -59,6 +60,46 @@ Channel = Literal["http", "agent", "internal"]
 
 WILDCARD_ACTION: str = "*"
 """Key under which a :class:`Principal` may carry constraints that apply to every action."""
+
+_ACTION_UID: Final = re.compile(
+    r'(?P<type>[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)::"(?P<id>.*)"'
+)
+"""An action written as a Cedar uid."""
+
+
+def action_key(action: str) -> str:
+    """Reduce the action a constraint is keyed by to its one stored spelling.
+
+    A constraint names its action as ``"*"``, a bare id (``tool.search``) or a full uid
+    (``Action::"tool.search"``), and :meth:`Principal.constraints_for` looks all three up.
+    Stored exactly as typed, the same action could sit under two keys — and a key with a
+    stray space, or a uid missing its quotes, under one nothing ever looks up, which is a
+    restriction that silently does not apply. So surrounding whitespace is dropped, an
+    ``Action::"x"`` uid is folded to the bare ``x`` every other spelling of it means, and
+    anything that is neither a bare id nor a uid is refused.
+
+    Args:
+        action: The key as written.
+
+    Returns:
+        ``"*"``, a bare action id, or a uid of some entity type other than ``Action``.
+
+    Raises:
+        ConfigurationError: If ``action`` is empty or is not one of those three shapes.
+    """
+    key = action.strip()
+    if key == WILDCARD_ACTION:
+        return key
+    matched = _ACTION_UID.fullmatch(key)
+    if matched is not None:
+        return matched.group("id") if matched.group("type") == "Action" else key
+    if not key or "::" in key or '"' in key or any(character.isspace() for character in key):
+        raise ConfigurationError(
+            f"{action!r} does not name an action; expected '*', a bare action id, or a "
+            'Cedar uid such as Action::"tool.search"'
+        )
+    return key
+
 
 _DEFAULT_CHANNEL: Final = "internal"
 """Channel assumed when a provider established none — a plain in-process call."""

@@ -205,7 +205,14 @@ class FilesystemPolicySource:
                 f"policy source {self._name!r} cannot read {str(self._path)!r}: "
                 "it is not a directory"
             )
-        paths = sorted(path for path in self._path.glob(self._pattern) if path.is_file())
+        # Sorted by the path's POSIX spelling, as text. Sorting the ``Path`` objects themselves
+        # is not the same thing: on Windows they compare case-insensitively, so one directory
+        # concatenated in one order there and another on Linux — different positional policy
+        # ids and a different bundle hash for the same reviewed files.
+        paths = sorted(
+            (path for path in self._path.glob(self._pattern) if path.is_file()),
+            key=lambda path: path.relative_to(self._path).as_posix(),
+        )
         if not paths:
             # An empty policy set denies everything, which is safe but silent. A source
             # pointed at the wrong directory should say so at wiring time instead.
@@ -364,6 +371,15 @@ def _entity_from_json(raw: object, origin: Path) -> Entity:
         raise ConfigurationError(
             f"{str(origin)!r} holds a {type(raw).__name__} where a cedar entity was expected"
         )
+    unknown = sorted(set(raw) - _ENTITY_KEYS)
+    if unknown:
+        # ``parent`` for ``parents`` or ``attr`` for ``attrs`` used to load as an entity with
+        # no parents and no attributes, which is a role nobody is in and a resource no
+        # pattern matches: a silent default-deny that reads like a policy bug.
+        raise ConfigurationError(
+            f"{str(origin)!r}: entity carries unknown key(s) {', '.join(map(repr, unknown))}; "
+            f"expected {', '.join(sorted(_ENTITY_KEYS))}"
+        )
     attributes = raw.get("attrs", raw.get("attributes", {})) or {}
     if not isinstance(attributes, dict):
         raise ConfigurationError(f"{str(origin)!r}: entity 'attrs' must be an object")
@@ -372,9 +388,46 @@ def _entity_from_json(raw: object, origin: Path) -> Entity:
         raise ConfigurationError(f"{str(origin)!r}: entity 'parents' must be a list")
     return Entity(
         uid=_ref_from_json(raw.get("uid"), origin),
-        attributes={str(key): value for key, value in attributes.items()},
+        attributes={
+            str(key): _attribute_from_json(value, origin) for key, value in attributes.items()
+        },
         parents=tuple(_ref_from_json(parent, origin) for parent in parents),
     )
+
+
+_ENTITY_KEYS: Final = frozenset({"uid", "attrs", "attributes", "parents"})
+"""The keys an entity object may carry. Anything else is a typo, and is refused."""
+
+
+def _attribute_from_json(value: object, origin: Path) -> object:
+    """Read one attribute value, turning Cedar's entity escape into a real reference.
+
+    Cedar's entity JSON writes an entity-valued attribute as ``{"__entity": {"type", "id"}}``.
+    That is the only way a file can say "this resource requires *that role*", and every
+    relationship pattern needs it — ``principal in resource.required_role`` is a type error
+    against a string. It is read here, from a reviewed file, into an
+    :class:`~sentrykit.cedar.EntityRef`; the same key in *supplied* data is still refused at
+    the request boundary, which is where it is a forgery.
+
+    Raises:
+        ConfigurationError: If the escape is malformed, or is the extension form, which this
+            reader does not support.
+    """
+    if isinstance(value, list):
+        return [_attribute_from_json(item, origin) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if "__entity" in value:
+        if len(value) != 1:
+            raise ConfigurationError(
+                f"{str(origin)!r}: an '__entity' attribute must hold nothing else"
+            )
+        return _ref_from_json(value, origin)
+    if "__extn" in value:
+        raise ConfigurationError(
+            f"{str(origin)!r}: extension values ('__extn') are not supported in an entity file"
+        )
+    return {str(key): _attribute_from_json(item, origin) for key, item in value.items()}
 
 
 def _ref_from_json(raw: object, origin: Path) -> EntityRef:

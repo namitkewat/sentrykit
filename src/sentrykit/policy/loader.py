@@ -164,11 +164,12 @@ PATTERNS: Final[Mapping[str, PackPattern]] = {
         file="40-delegation.cedar",
         summary=(
             "A principal may act on behalf of its delegator, but only within the delegated "
-            "scope and only until the delegation lapses."
+            "scope, only while naming that delegator, and only until the delegation lapses."
         ),
         policy_ids=(
             "delegation-on-behalf-of",
             "delegation-outside-scope-forbidden",
+            "delegation-undeclared-forbidden",
             "delegation-expired-forbidden",
         ),
         requires=(
@@ -199,12 +200,12 @@ PATTERNS: Final[Mapping[str, PackPattern]] = {
         name="break-glass",
         file="60-break-glass.cedar",
         summary=(
-            "An emergency-only resource is refused outright unless the caller raises the "
-            "flag, and is then reachable only by a principal entitled to the emergency, "
-            "carrying a justification."
+            "An emergency-only resource is refused outright -- to every other permit as "
+            "well -- unless the principal is entitled to the emergency, raises the flag and "
+            "carries a justification."
         ),
         policy_ids=(
-            "emergency-resource-forbidden-without-flag",
+            "emergency-resource-forbidden-outside-break-glass",
             "break-the-glass",
         ),
         requires=(
@@ -220,9 +221,13 @@ PATTERNS: Final[Mapping[str, PackPattern]] = {
         file="70-separation-of-duties.cedar",
         summary=(
             "A conflicting role is refused the resource outright, and nobody approves what "
-            "they prepared themselves."
+            "they prepared themselves -- nor does an agent acting for whoever prepared it."
         ),
-        policy_ids=("sod-conflicting-role", "sod-same-actor-approval"),
+        policy_ids=(
+            "sod-conflicting-role",
+            "sod-same-actor-approval",
+            "sod-delegate-of-preparer-approval",
+        ),
         requires=("resource.conflicting_role", "resource.prepared_by"),
     ),
     "jit-elevation": PackPattern(
@@ -578,8 +583,12 @@ def link_template(
 
     principal_ref = EntityRef.parse(principal, default_type="User")
     resource_ref = EntityRef.parse(resource, default_type="Resource")
-    body = template.replace("?principal", str(principal_ref)).replace(
-        "?resource", str(resource_ref)
+    # The link is textual, so everything substituted into it is written as Cedar would have
+    # to read it back: an id as an escaped string literal, a type as a checked name. An id is
+    # free text and reaches here from a grant request, and an unescaped quote in one would
+    # end the literal and let the rest of the id be read as policy.
+    body = template.replace("?principal", _cedar_uid(principal_ref, "principal")).replace(
+        "?resource", _cedar_uid(resource_ref, "resource")
     )
     unfilled = sorted({f"?{slot}" for slot in _SLOT_RE.findall(body)})
     if unfilled:
@@ -588,7 +597,16 @@ def link_template(
             "linking; only ?principal and ?resource can be filled"
         )
 
-    policy = f'@id("{identifier}")\n{body.strip()}'
+    # One policy in, one policy out. A template holding two would get the ``@id`` on its
+    # first statement and the expiry on its last, so one of them would never expire.
+    statements = len(policy_annotations(body))
+    if statements != 1:
+        raise ConfigurationError(
+            f"the template linked as {identifier!r} holds {statements} policies; a template "
+            "must hold exactly one, because the link's id and expiry are written onto one"
+        )
+
+    policy = f'@id("{_cedar_string(identifier)}")\n{body.strip()}'
     if expires_at is not None:
         # Appended rather than woven in: Cedar accepts chained ``when`` clauses, so this is
         # safe even for a template that already carries one, and the expiry stays visibly the
@@ -602,6 +620,14 @@ def link_template(
         # runtime, and the guarded one fails closed if `now` is ever absent.
         condition = f"when {{ context has now && context.now <= {_epoch(expires_at)} }};"
         policy = f"{policy.rstrip().rstrip(';').rstrip()}\n{condition}"
+
+    # Checked on the finished text rather than trusted: whatever was substituted, what comes
+    # out is exactly one policy carrying exactly this id.
+    linked = policy_annotations(policy)
+    if len(linked) != 1 or linked[0].declared_id != identifier:
+        raise ConfigurationError(
+            f"the template linked as {identifier!r} did not produce a single policy with that id"
+        )
 
     return TemplateLink(
         link_id=identifier,
@@ -719,6 +745,49 @@ def _selected(names: Sequence[str]) -> tuple[PackPattern, ...]:
         )
     chosen = set(wanted)
     return tuple(pattern for name, pattern in PATTERNS.items() if name in chosen)
+
+
+_CEDAR_ESCAPES: Final = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\0": "\\0",
+}
+"""The characters Cedar gives a short escape. Any other control character is written
+``\\u{..}``."""
+
+_CEDAR_TYPE_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def _cedar_string(text: str) -> str:
+    """Escape ``text`` for the inside of a Cedar string literal."""
+    escaped: list[str] = []
+    for character in text:
+        short = _CEDAR_ESCAPES.get(character)
+        if short is not None:
+            escaped.append(short)
+        elif ord(character) < 0x20 or ord(character) == 0x7F:
+            escaped.append(f"\\u{{{ord(character):x}}}")
+        else:
+            escaped.append(character)
+    return "".join(escaped)
+
+
+def _cedar_uid(reference: EntityRef, slot: str) -> str:
+    """Render an entity reference as Cedar surface syntax that reads back as that entity.
+
+    Raises:
+        ConfigurationError: If the type is not a Cedar name. A type is an identifier and has
+            no escaped form, so one that is not a name cannot be written at all.
+    """
+    if not _CEDAR_TYPE_RE.fullmatch(reference.type):
+        raise ConfigurationError(
+            f"cannot link a template: the {slot}'s entity type {reference.type!r} is not a "
+            "Cedar name"
+        )
+    return f'{reference.type}::"{_cedar_string(reference.id)}"'
 
 
 def _with_origins(bundle: PolicyBundle, origins: Sequence[str]) -> tuple[PolicyProvenance, ...]:

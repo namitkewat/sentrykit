@@ -222,6 +222,10 @@ class CedarDecision:
         determining_policies: The policies that decided it, named by their ``@id``
             annotation where they declare one. Empty on a default deny — which is itself
             diagnostic: it means no policy matched at all.
+        determining_ids: The same policies by Cedar's generated id, in the same order. That
+            id is positional in the policy text, so unlike a declared ``@id`` — which Cedar
+            does not require to be unique — it names exactly one policy. It is what a
+            decision is joined to its policies by; the name above is what a reader sees.
         errors: Cedar parse or evaluation errors. Cedar folds these into the result instead
             of raising; a non-empty list is an *engine failure*, distinct from a policy
             denial, and is what ``fail_mode`` arbitrates.
@@ -236,6 +240,7 @@ class CedarDecision:
     errors: tuple[str, ...] = ()
     correlation_id: str | None = None
     policy_set_hash: str = ""
+    determining_ids: tuple[str, ...] = ()
 
     @property
     def failed(self) -> bool:
@@ -397,6 +402,7 @@ class PolicyEngine:
         decision = _DECISIONS.get(result.decision, "no-decision")
         errors = tuple(result.diagnostics.errors)
         determining = _determining_policies(result.diagnostics)
+        determining_ids = tuple(str(policy_id) for policy_id in result.diagnostics.reasons)
 
         if errors:
             # An engine failure, not a policy denial: the operator has a broken policy set or
@@ -431,6 +437,7 @@ class PolicyEngine:
             errors=errors,
             correlation_id=request.correlation_id,
             policy_set_hash=self._hash,
+            determining_ids=determining_ids,
         )
 
 

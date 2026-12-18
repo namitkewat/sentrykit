@@ -159,11 +159,31 @@ def test_a_delegated_identity_is_never_used_silently(govern: Install, log: Audit
     govern(*WORLD)
 
     # In scope and unexpired, but the caller never declared the delegation in the context. The
-    # delegation permit does not fire; RBAC still does, so this is an ordinary allow made on
-    # the agent's *own* entitlement and recorded without the on-behalf-of obligation.
-    with freeze_time(NOW), establish(delegated(expires=WITHIN)):
+    # delegation permit does not fire -- and the plain RBAC permit, which would otherwise let
+    # the agent through on its own role edge with nothing on the record to say it was acting
+    # for someone, is overruled. A principal that is a delegate names its delegator or stops.
+    with (
+        freeze_time(NOW),
+        establish(delegated(expires=WITHIN)),
+        pytest.raises(AuthzDenied) as refusal,
+    ):
         refund_order(order_id="o-9")
 
-    assert log.determining() == ("rbac-required-role",)
-    assert log.obligations() == ()
-    assert log.outcomes == [("decision", "allowed")]
+    assert refusal.value.determining_policies == ["delegation-undeclared-forbidden"]
+    assert log.outcomes == [("decision", "denied")]
+
+
+@pytest.mark.scenario
+def test_naming_someone_other_than_the_delegator_is_refused_too(
+    govern: Install, log: AuditLog
+) -> None:
+    govern(*WORLD)
+
+    with (
+        freeze_time(NOW),
+        establish(delegated(expires=WITHIN), on_behalf_of=EntityRef("User", "somebody-else")),
+        pytest.raises(AuthzDenied) as refusal,
+    ):
+        refund_order(order_id="o-9")
+
+    assert refusal.value.determining_policies == ["delegation-undeclared-forbidden"]

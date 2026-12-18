@@ -111,7 +111,7 @@ SEED = (
         action='Action::"vault.open"',
         outcome="denied",
         decision="deny",
-        determining=("emergency-resource-forbidden-without-flag",),
+        determining=("emergency-resource-forbidden-outside-break-glass",),
         reason="Denied by an explicit forbid policy",
     ),
     _record(
@@ -235,7 +235,7 @@ def test_the_report_ranks_actions_principals_policies_and_obligations(
     assert list(report.by_policy.items()) == [
         ("rbac-required-role", 2),
         ("break-the-glass", 1),
-        ("emergency-resource-forbidden-without-flag", 1),
+        ("emergency-resource-forbidden-outside-break-glass", 1),
     ]
     assert list(report.by_obligation.items()) == [
         ("notify:secops", 1),

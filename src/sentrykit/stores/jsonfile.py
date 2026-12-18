@@ -46,9 +46,11 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Final, NamedTuple, TypeAlias
+from typing import Final, NamedTuple, TypeAlias, TypeVar
 from uuid import uuid4
 
 from sentrykit.cedar import Entity, EntityRef
@@ -59,6 +61,8 @@ from sentrykit.stores.base import GrantRecord, GrantSpec
 from sentrykit.stores.memory import InMemoryGrantStore
 
 __all__ = ["JsonFileGrantStore"]
+
+_T = TypeVar("_T")
 
 FORMAT_VERSION: Final = 1
 """Version stamped into every document, and the only version this reader accepts.
@@ -523,7 +527,7 @@ class JsonFileGrantStore(InMemoryGrantStore):
                 os.fsync(handle.fileno())
             # ``Path.replace`` is ``os.replace``: atomic on Windows and POSIX alike, so a
             # reader sees either the whole previous document or the whole new one.
-            temp.replace(self._path)
+            _retrying(lambda: temp.replace(self._path))
         except OSError as exc:
             raise ConfigurationError(
                 f"grant store {self.name!r} cannot write {str(self._path)!r}: {exc}"
@@ -533,6 +537,31 @@ class JsonFileGrantStore(InMemoryGrantStore):
             temp.unlink(missing_ok=True)
 
         self._stamp = self._stat()
+
+
+_SHARING_RETRIES: Final = 40
+_SHARING_PAUSE: Final = 0.005
+
+
+def _retrying(operation: Callable[[], _T]) -> _T:
+    """Run ``operation``, waiting out the moment another process has the file open.
+
+    On Windows a file being replaced cannot be opened, and a file that is open cannot be
+    replaced: the reader or the writer that arrives second gets ``PermissionError``, for the
+    few microseconds the other one takes. Measured with three readers against one writer,
+    one read in four failed — a request refused, or a grant not made, for no reason anyone
+    could act on. The condition clears by itself, so it is waited out for a bounded time and
+    reported only if it does not.
+
+    Raises:
+        OSError: Whatever ``operation`` last raised, once the retries are spent.
+    """
+    for _ in range(_SHARING_RETRIES):
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(_SHARING_PAUSE)
+    return operation()
 
 
 def _read_document(path: Path, name: str) -> _Document:
@@ -557,7 +586,7 @@ def _read_document(path: Path, name: str) -> _Document:
         ConfigurationError: If the file exists and cannot be read, parsed, or understood.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        text = _retrying(lambda: path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return _Document((), ())
     except (OSError, UnicodeDecodeError) as exc:

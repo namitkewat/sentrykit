@@ -94,11 +94,14 @@ that is the layer sentrykit adds to the engine underneath it.
   statements, which means they can be reviewed, replayed and reasoned about. That is Cedar's
   strength and sentrykit inherits it; it composes with everything above, because the permit that
   resolves a chain is also the permit that can carry a ceiling.
-- **The record.** Every decision and every administrative mutation is written to an append-only
-  sink as a hash-chained record carrying the principal's effective attributes, the proposed and
-  processed arguments, the determining policies and a hash of the exact policy set. Sensitive
-  values are masked *before* the write, so the immutable store never holds the raw value and no
-  read-time redaction can be forgotten or bypassed.
+- **The record.** Every decision about a call and every administrative mutation is written to
+  an append-only sink as a hash-chained record carrying the principal's effective attributes,
+  the proposed and processed arguments, the determining policies and a hash of the exact
+  policy set. Sensitive values are masked *before* the write — including a marked field
+  inside a model or a dataclass argument — so the immutable store never holds the raw value
+  and no read-time redaction can be forgotten or bypassed. A record can always be built:
+  whatever the arguments were, they are rendered once into plain JSON, so an argument cannot
+  fail the record, be consumed by it, or make its hash disagree with what was written.
 
 ## Inherited assurance, and where it stops
 
@@ -126,9 +129,11 @@ not a missing feature — and each one names the layer that does cover it.
   of it. Confinement is the job of the runtime — containers, seccomp, a least-privilege database
   role — and authorization does not substitute for it.
 - **Without a durable WORM sink it detects tampering rather than preventing it.** The hash chain
-  makes an edited or deleted record *visible*: `verify_chain` reports the first break. It cannot
-  stop a writer with filesystem access from truncating the log, and a sufficiently determined
-  attacker who controls the process can rewrite the whole chain from a chosen point. Real
+  makes an edited record, a record deleted from the middle, and records deleted from the
+  *start* of a log visible: verification reports the first break. It cannot see records
+  removed from the *end* — nothing that remains says they were there — and it cannot stop a
+  writer with filesystem access from truncating the log, or a sufficiently determined
+  attacker who controls the process from rewriting the whole chain from a chosen point. Real
   immutability comes from the storage layer — S3 Object Lock, an Iceberg table on
   versioned object storage, an append-only log service — behind the same `AuditSink` protocol.
   Until you wire one up, treat the chain as an integrity check, not as a guarantee.
