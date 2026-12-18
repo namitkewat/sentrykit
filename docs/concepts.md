@@ -120,6 +120,9 @@ wildcard's constraint on that argument, bounds and default included, rather than
 | `deny` | Neither the value nor anything inside it may be one of these |
 | `pattern` | A regex the value must match in full |
 | `minimum` / `maximum` | Inclusive numeric bounds |
+| `max_length` | The longest a string may be |
+| `min_items` / `max_items` | How many items a collection may hold |
+| `each` | The value must be a collection, and every element must satisfy these nested rules |
 | `default` | Injected when the caller supplies none, or theirs was dropped |
 | `required` | The call cannot proceed without it |
 
@@ -161,12 +164,13 @@ A few deliberate sharp edges:
   pydantic model or a dataclass, recursively. That last part matters at a web boundary, where
   a JSON body reaches your route as a model rather than as a `dict`. So
   `deny=("prod",)` refuses `"prod"` and `["dev", "prod"]` alike, and wrapping a forbidden value
-  in a list is not a way past the rule. `allow`, `pattern` and the bounds do the opposite: they
-  compare the value as a whole, so a container is refused outright rather than checked
-  element-wise. The asymmetry is deliberate — reading a *denial* element-wise can only refuse
-  more, while reading a *permission* element-wise would have to decide what `allow=("eu","uk")`
-  means for `["eu"]` or for `[]`, and a wrong answer there grants something nobody granted.
-  There is no way to say "every element must be in this set" today.
+  in a list is not a way past the rule. `allow`, `pattern`, `max_length` and the bounds do the
+  opposite: they compare the value as a whole, so a container is refused outright rather than
+  checked element-wise. The asymmetry is deliberate — reading a *denial* element-wise can only
+  refuse more, while reading a *permission* element-wise would have to decide what
+  `allow=("eu","uk")` means for `["eu"]` or for `[]`, and a wrong answer there grants something
+  nobody granted. Saying "every element must be in this set" is therefore something a
+  constraint does explicitly, with `each` — see [Rules for a list](#rules-for-a-list).
 - A structure nested beyond a fixed depth, or one that refers to itself, is **refused** by a
   deny-set rather than searched. So is an object nothing can be read out of — one with no JSON
   form, no members and no equality of its own, such as an open file or an iterator. A value
@@ -176,6 +180,47 @@ A few deliberate sharp edges:
   `def issue_refund(amount: Decimal)`. The bound itself is written as an `int` or a `float`;
   `Decimal` compares against both exactly, so nothing is lost. A NaN satisfies no bound and is
   reported as not comparable, in either direction.
+
+### Rules for a list
+
+A list argument is governed by saying so. `each` holds a nested constraint that every element
+must satisfy, and `min_items` / `max_items` bound how many there are:
+
+```python
+regions = ArgumentConstraint(
+    max_items=3,
+    each=ArgumentConstraint(allow=("eu", "us")),
+    default=["eu"],
+)
+
+regions.check("regions", ["eu", "us"])        # None -- every element is permitted
+regions.check("regions", ["eu", "apac"]).reason
+# 'Element at index 1 is not acceptable: Value is not one of the permitted values'
+```
+
+- **One bad element rejects the whole argument**, under the rule `each`, and the default then
+  fills the gap exactly as it does for any other rejection. Elements are never filtered out
+  and the rest kept: that would hand the callable a list neither the caller nor the grant
+  wrote, and for an exclusion list — `exclude_regions` — dropping an entry *widens* what the
+  call does.
+- **The value has to be a collection** — a list, a tuple, a set or a frozenset. A string is one
+  value and is not read character by character; a mapping, an iterator and `None` are refused
+  under `each` too. A parameter declared `regions: list[str] | None = None` therefore needs a
+  default in the grant, because the signature's `None` answers to the same rule.
+- **An element is judged exactly as a lone value would be**, typed values included: `allow`,
+  `deny`, `pattern`, `max_length` and the bounds all work inside `each`, and so does another
+  `each`, for a list of lists, to three levels. `default` and `required` belong to the
+  argument and are refused on an element.
+- **The two vocabularies do not mix.** `allow`, `pattern`, `max_length` and the bounds are
+  about one value; `each` and the item limits are about a collection. A constraint carrying
+  both can be satisfied by nothing, and is refused when it is written.
+- `max_items` and `min_items` also count the keys of a mapping. `max_length` counts the
+  characters of a string, and the bytes of `bytes`. An empty collection satisfies `each`, so
+  pair it with `min_items=1` where an empty one must not pass.
+
+Under a ceiling, `each` and the limits intersect like every other rule: the smaller
+`max_items` and `max_length` and the larger `min_items` apply, and two `each` constraints
+intersect rule by rule.
 
 ### Two layers: the grant and the ceiling
 
@@ -207,10 +252,13 @@ store.grant(GrantSpec(principal=..., kind="constraint", subject="limit",
 # ConfigurationError: the constraint on argument 'limit' cannot be satisfied: ...
 ```
 
-Six checks: the pattern compiles, neither bound is NaN, `minimum` is not above `maximum`, an
-allow-set is not empty, every `allow` member satisfies the constraint's other rules, and a
-configured `default` satisfies the constraint. The last two delegate to the same `check()` the
-filter runs, so what a grant promises and what the filter enforces cannot drift apart.
+The checks: the pattern compiles, neither bound is NaN, `minimum` is not above `maximum`, an
+allow-set is not empty, no length or item limit is negative, `min_items` is not above
+`max_items`, a rule about one value is not combined with a rule about a collection, the
+constraint under `each` is itself coherent and carries no `default` or `required`, every
+`allow` member satisfies the constraint's other rules, and a configured `default` satisfies the
+constraint. The last two delegate to the same `check()` the filter runs, so what a grant
+promises and what the filter enforces cannot drift apart.
 
 The check is deliberately **not** a validator on the model itself. A store also *reads*
 constraints, and refusing at construction would make one bad row already on disk fail the load
