@@ -99,6 +99,9 @@ treats a mutation exactly like a decision — the admin surface is governed by t
 and belongs in the same query (architecture §5).
 """
 
+_ELEMENT_RULE: Final = "each"
+"""The key a described constraint nests its per-element rules under."""
+
 _VALUE_BEARING_RULES: Final[frozenset[str]] = frozenset({"allow", "deny", "pattern"})
 """The rules of a described constraint that hold values rather than describe a shape.
 
@@ -506,7 +509,12 @@ def _mask_described_rules(
     """
     masked: dict[str, object] = {}
     for rule, value in rules.items():
-        if rule not in _VALUE_BEARING_RULES:
+        if rule == _ELEMENT_RULE and isinstance(value, Mapping):
+            # The rules a list's elements are held to are described one level down, and they
+            # enumerate the same values. Left alone, a sensitive list argument's permitted
+            # members would be written in clear beside its masked value.
+            masked[rule] = _mask_described_rules(argument, value, masker, strategy)
+        elif rule not in _VALUE_BEARING_RULES:
             masked[rule] = value
         elif isinstance(value, list):
             masked[rule] = [masker.mask_value(argument, member, strategy) for member in value]

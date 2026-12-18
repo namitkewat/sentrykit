@@ -426,12 +426,24 @@ def _allowed(error: NoValidArguments) -> dict[str, object]:
     shown: dict[str, object] = {}
     for name, described in error.allowed.items():
         if name in error.sensitive and isinstance(described, Mapping):
-            shown[name] = {
-                rule: (REDACTED if rule in _VALUE_RULES else value)
-                for rule, value in described.items()
-            }
+            shown[name] = _without_values(described)
         else:
             shown[name] = described
+    return shown
+
+
+def _without_values(described: Mapping[str, object]) -> dict[str, object]:
+    """Redact the rules of one described constraint that hold values, at every level.
+
+    The rules a list's elements are held to are described under ``each``, and they hold
+    the same kind of value an allow-set at the top does, so they are read the same way.
+    """
+    shown: dict[str, object] = {}
+    for rule, value in described.items():
+        if rule == "each" and isinstance(value, Mapping):
+            shown[rule] = _without_values(value)
+        else:
+            shown[rule] = REDACTED if rule in _VALUE_RULES else value
     return shown
 
 

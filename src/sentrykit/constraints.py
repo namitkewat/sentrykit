@@ -34,7 +34,15 @@ from decimal import Decimal
 from itertools import chain
 from typing import Final, Literal, NamedTuple, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, SecretBytes, SecretStr, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretBytes,
+    SecretStr,
+    StrictInt,
+    ValidationError,
+)
 from pydantic_core import to_jsonable_python
 
 from sentrykit.errors import ConfigurationError
@@ -364,7 +372,66 @@ def _both_patterns(first: str | None, second: str | None) -> str | None:
     return f"(?=(?:{first})\\Z)(?=(?:{second})\\Z)(?s:.*)"
 
 
-Rule = Literal["allow-set", "deny-set", "pattern", "minimum", "maximum", "not-comparable"]
+_EACH_DEPTH_LIMIT: Final = 3
+"""How many levels of ``each`` a constraint may nest.
+
+Three reads a list of lists of lists, which is as far as a callable's signature plausibly
+goes and short enough for a reviewer to hold in their head. The limit is on the *constraint*,
+so it is a fault of the moment one is written: :meth:`ArgumentConstraint.inconsistencies`
+reports a deeper one, and :meth:`ArgumentConstraint.check` refuses any value nested far
+enough to reach the level past it rather than applying rules a store would have turned away.
+"""
+
+_COLLECTIONS: Final = (list, tuple, set, frozenset)
+"""The types ``each`` reads element by element.
+
+A closed list rather than "anything iterable", because the rule has to see every element to
+admit the value. A ``str`` and ``bytes`` are single values here as everywhere else in this
+module; a mapping has keys *and* values and no one reading of "each element"; an iterator
+would be consumed before the callable received it. Anything not on the list is refused.
+"""
+
+
+def _item_count(value: object) -> int | None:
+    """Count the items a collection or a mapping holds, or ``None`` if it is neither.
+
+    A mapping is counted by its keys, which is what its length is. A container whose
+    ``__len__`` raises is not counted: :meth:`ArgumentConstraint.check` promises not to
+    raise, and a size that cannot be read cannot be shown to be within a limit.
+    """
+    if not isinstance(value, _COLLECTIONS) and not isinstance(value, Mapping):
+        return None
+    try:
+        return len(value)
+    except Exception:
+        return None
+
+
+def _text_length(value: object, spelled: object) -> int | None:
+    """Measure a string-like value for ``max_length``, or ``None`` if it has no length.
+
+    ``bytes`` are measured as they arrived, in bytes, because that is the size the callable
+    receives. Everything else is measured in characters of the text a grant could have
+    spelled it as -- a ``str`` is itself, an enum member is its value, a ``UUID`` and a
+    ``Path`` are their text -- which is the same reading ``pattern`` matches against.
+    """
+    if isinstance(value, bytes | bytearray):
+        return len(value)
+    return len(spelled) if isinstance(spelled, str) else None
+
+
+Rule = Literal[
+    "allow-set",
+    "deny-set",
+    "max-length",
+    "pattern",
+    "minimum",
+    "maximum",
+    "min-items",
+    "max-items",
+    "each",
+    "not-comparable",
+]
 """Which kind of constraint a value violated."""
 
 
@@ -436,11 +503,31 @@ class ArgumentConstraint(BaseModel):
     deliberately different from *forbidding* everything, since the coarse Cedar gate has
     already decided the call itself is permitted.
 
+    The rules fall into two vocabularies, and a constraint uses one of them. ``allow``,
+    ``pattern``, ``max_length`` and the bounds are written about **one value** and reject a
+    container outright. ``each``, ``min_items`` and ``max_items`` are written about **a
+    collection** and reject anything else. Nothing is read element-wise unless the constraint
+    says ``each``, so a rule written about one value never silently becomes a rule about a
+    list of them. ``deny`` belongs to both: it reads the value and everything inside it.
+
+    ``each`` judges the collection as a whole: one element that fails its rules rejects the
+    entire argument, and the principal's default then fills the gap like any other rejection.
+    Offending elements are never filtered out and the rest kept. That would be a repair, and
+    a repair changes what the caller asked for in a direction nobody chose — a list is as
+    often an exclusion list as an inclusion list, and dropping an entry from
+    ``exclude_regions`` *widens* what the callable does. Reject-and-refill hands the callable
+    either the caller's own list, every element of it permitted, or the default the grant
+    wrote down; it never hands it a third list that neither of them proposed.
+
+    The constraint under ``each`` governs one element, so ``default`` and ``required`` mean
+    nothing on it and :meth:`inconsistencies` reports them. It may itself carry ``each`` for
+    a list of lists, to at most three levels in all.
+
     Attributes:
         allow: If set, the value must be one of these. The value is compared as a whole, so a
             container is rejected outright rather than read element-wise: admitting a list
             because each of its elements is permitted would *widen* a rule written about one
-            value.
+            value. Say ``each`` with an ``allow`` inside it to permit a list of these.
         deny: If set, neither the value nor anything inside it may be one of these. This is
             the one rule read element-wise, because denial is the fail-closed direction — a
             scalar never equals a container, so comparing whole values only would let a caller
@@ -452,6 +539,18 @@ class ArgumentConstraint(BaseModel):
             it at its own precision.
         maximum: If set, the upper bound (inclusive) for a numeric value, on the same terms as
             :attr:`minimum`.
+        max_length: If set, the longest a string may be. A ``str`` is counted in characters
+            and ``bytes`` in bytes; a typed value is counted as the text ``pattern`` would
+            match. Anything that is not a string is rejected as not comparable.
+        min_items: If set, the fewest items a collection may hold. Counts the elements of a
+            list, tuple, set or frozenset and the keys of a mapping; any other value is
+            rejected as not comparable.
+        max_items: If set, the most items a collection may hold, on the same terms as
+            :attr:`min_items`.
+        each: If set, the value must be a list, tuple, set or frozenset, and every element
+            must satisfy this nested constraint. One failing element rejects the whole
+            argument; an empty collection has no element to fail and is accepted, so pair it
+            with :attr:`min_items` where an empty one must not pass.
         default: Value to inject when the caller supplies none, or when theirs was dropped.
             Distinguished from "no default configured" by :attr:`has_default`, so a default
             of ``None`` is expressible.
@@ -469,6 +568,12 @@ class ArgumentConstraint(BaseModel):
     pattern: str | None = None
     minimum: int | float | None = None
     maximum: int | float | None = None
+    # Strict, because a count is an integer: ``true`` and ``"3"`` are not ways to spell one,
+    # and a lax field would read both as numbers in a reviewed ceiling.
+    max_length: StrictInt | None = None
+    min_items: StrictInt | None = None
+    max_items: StrictInt | None = None
+    each: ArgumentConstraint | None = None
     default: object | None = None
     required: bool = False
     policy: str | None = None
@@ -487,26 +592,37 @@ class ArgumentConstraint(BaseModel):
     def check(self, name: str, value: object) -> RejectedArgument | None:
         """Test one value against every rule in this constraint.
 
-        Rules are evaluated allow-set, deny-set, pattern, minimum, maximum, and the first
-        violation is returned: reporting one concrete reason is more actionable than a list,
-        and the order runs from the coarsest rule to the finest.
+        Rules are evaluated allow-set, deny-set, max-length, pattern, minimum, maximum,
+        min-items, max-items, each, and the first violation is returned: reporting one
+        concrete reason is more actionable than a list, and the order runs from the coarsest
+        rule to the finest. Membership comes first; then size before content, for a string
+        (its length, then its pattern — which also bounds what a regular expression is run
+        over) and again for a collection (how many items, then each of them).
 
-        The vocabulary is scalar-only but for one asymmetry: ``deny`` is read element-wise and
-        nothing else is. It walks a proposed container — a mapping's values and its keys, the
-        fields of a pydantic model or a dataclass, any other collection that is not a ``str``
-        or ``bytes``, and on through nesting as far as :data:`_DENY_DEPTH_LIMIT` — and rejects
-        the value if anything inside it is denied, if the container was too deep to finish
-        reading, or if it holds an object nothing can be read out of. Every other rule
-        compares the value as a whole and so rejects a container outright, ``allow`` as
-        ``allow-set`` and the pattern and the bounds as ``not-comparable``. That is deliberate
-        and not an oversight to tidy up: reading denial element-wise only ever *narrows* what
-        a principal may pass, while reading permission the same way would widen it.
+        The single-value rules are scalar-only but for one asymmetry: ``deny`` is read
+        element-wise and they are not. It walks a proposed container — a mapping's values and
+        its keys, the fields of a pydantic model or a dataclass, any other collection that is
+        not a ``str`` or ``bytes``, and on through nesting as far as
+        :data:`_DENY_DEPTH_LIMIT` — and rejects the value if anything inside it is denied, if
+        the container was too deep to finish reading, or if it holds an object nothing can be
+        read out of. ``allow``, ``pattern``, ``max_length`` and the bounds compare the value
+        as a whole and so reject a container outright, ``allow`` as ``allow-set`` and the
+        others as ``not-comparable``. That is deliberate and not an oversight to tidy up:
+        reading denial element-wise only ever *narrows* what a principal may pass, while
+        reading permission the same way would widen it.
+
+        Permission is read element-wise only where the constraint asks for it, with ``each``.
+        The value must then be a list, tuple, set or frozenset, and every element is checked
+        against the nested constraint exactly as a lone value would be. The first element
+        that fails rejects the whole argument under the rule ``each``, with a reason naming
+        that element's own rejection — and, for a list or a tuple, its index; a set has no
+        order to count in. No element is dropped to make the rest acceptable.
 
         Every rule reads a typed value as a grant could have spelled it. A grant is JSON and
         a validated argument is a Python object, so an ``Enum`` member is compared as its
         value, a ``UUID`` and a ``Path`` as their text, ``bytes`` as the text they encode —
         without which an allow-set over such a parameter refuses everything and a deny-set
-        over it refuses nothing.
+        over it refuses nothing. The elements under ``each`` are read the same way.
 
         Args:
             name: The parameter name, used to label a rejection.
@@ -516,6 +632,10 @@ class ArgumentConstraint(BaseModel):
             ``None`` if the value is acceptable, otherwise the rejection describing the first
             rule it violated. Never raises, whatever the proposal holds.
         """
+        return self._check(name, value, depth=0)
+
+    def _check(self, name: str, value: object, *, depth: int) -> RejectedArgument | None:
+        """Apply :meth:`check`, ``depth`` levels of ``each`` below the argument itself."""
         # The scalar rules read a typed value as a grant could have spelled it. For a value
         # already in JSON's vocabulary, and for a container, ``spelled`` is the value itself.
         spelled = _spelled(value)
@@ -559,6 +679,23 @@ class ArgumentConstraint(BaseModel):
                         "Value cannot be read against the denied values",
                         value,
                     )
+
+        if self.max_length is not None:
+            length = _text_length(value, spelled)
+            if length is None:
+                return self._reject(
+                    name,
+                    "not-comparable",
+                    "Value is not a string and cannot be compared against a maximum length",
+                    value,
+                )
+            if length > self.max_length:
+                return self._reject(
+                    name,
+                    "max-length",
+                    f"Value is longer than the maximum length of {self.max_length}",
+                    value,
+                )
 
         if self.pattern is not None:
             if not isinstance(spelled, str):
@@ -616,6 +753,78 @@ class ArgumentConstraint(BaseModel):
                     name, "maximum", f"Value is above the maximum of {self.maximum}", value
                 )
 
+        if self.min_items is not None or self.max_items is not None:
+            count = _item_count(spelled)
+            if count is None:
+                limit = "minimum" if self.min_items is not None else "maximum"
+                return self._reject(
+                    name,
+                    "not-comparable",
+                    f"Value is not a collection and cannot be compared against a {limit} "
+                    "number of items",
+                    value,
+                )
+            if self.min_items is not None and count < self.min_items:
+                return self._reject(
+                    name,
+                    "min-items",
+                    f"Value holds fewer than the minimum of {self.min_items} items",
+                    value,
+                )
+            if self.max_items is not None and count > self.max_items:
+                return self._reject(
+                    name,
+                    "max-items",
+                    f"Value holds more than the maximum of {self.max_items} items",
+                    value,
+                )
+
+        if self.each is not None:
+            return self._check_elements(name, value, spelled, self.each, depth)
+
+        return None
+
+    def _check_elements(
+        self,
+        name: str,
+        value: object,
+        spelled: object,
+        each: ArgumentConstraint,
+        depth: int,
+    ) -> RejectedArgument | None:
+        """Hold every element of a proposed collection to ``each``, and reject it whole.
+
+        The rejection carries the collection, not the element: it is the argument that is
+        refused, and the argument is what a default replaces. The reason ends with the
+        element's own reason so that whatever that sentence quotes -- a pattern, a bound --
+        sits where it always sits, at the end, for a reader that withholds it.
+        """
+        if not isinstance(spelled, _COLLECTIONS):
+            return self._reject(
+                name, "each", "Value is not a collection, so its elements cannot be checked", value
+            )
+        if depth >= _EACH_DEPTH_LIMIT:
+            # Fail closed on a constraint nested past what could have been reviewed. A store
+            # refuses one at the write, so this is the backstop for one built some other way.
+            return self._reject(
+                name,
+                "each",
+                "Value cannot be checked because its element rules nest too deep",
+                value,
+            )
+        ordered = isinstance(spelled, list | tuple)
+        try:
+            for index, element in enumerate(spelled):
+                found = each._check(name, element, depth=depth + 1)
+                if found is not None:
+                    which = f"Element at index {index}" if ordered else "An element"
+                    return self._reject(
+                        name, "each", f"{which} is not acceptable: {found.reason}", value
+                    )
+        except Exception:
+            # A collection whose iteration raises could not be read to the end, and this
+            # method promises not to raise. Fail closed, like every other unread value.
+            return self._reject(name, "each", "Value could not be read element by element", value)
         return None
 
     def intersected_with(self, other: ArgumentConstraint) -> ArgumentConstraint:
@@ -624,8 +833,10 @@ class ArgumentConstraint(BaseModel):
         The counterpart to :meth:`ConstraintSet.merged_with`, which *overrides*. Layering a
         ceiling declared in reviewed policy text over a principal's grant must never widen
         what they may pass, so every rule composes in the tightening direction: allow-sets
-        intersect, deny-sets union, bounds move inward, ``required`` is sticky, and two
-        patterns must both match in full.
+        intersect, deny-sets union, bounds and the length and item limits move inward,
+        ``required`` is sticky, and two patterns must both match in full. ``each`` composes
+        the same way one level down: where both sides govern the elements the two element
+        constraints intersect, and where only one does, its rule on them stands.
 
         ``default`` and ``policy`` come from the receiver where it has them. A ceiling
         declares no default -- a per-principal default is grant data, not reviewed logic --
@@ -646,9 +857,16 @@ class ArgumentConstraint(BaseModel):
             "pattern": _both_patterns(self.pattern, other.pattern),
             "minimum": _tighter(self.minimum, other.minimum, loosen=min),
             "maximum": _tighter(self.maximum, other.maximum, loosen=max),
+            "max_length": _tighter(self.max_length, other.max_length, loosen=max),
+            "min_items": _tighter(self.min_items, other.min_items, loosen=min),
+            "max_items": _tighter(self.max_items, other.max_items, loosen=max),
             "required": self.required or other.required,
             "policy": self.policy or other.policy,
         }
+        if self.each is None or other.each is None:
+            fields["each"] = self.each if self.each is not None else other.each
+        else:
+            fields["each"] = self.each.intersected_with(other.each)
         if self.allow is None or other.allow is None:
             fields["allow"] = self.allow if self.allow is not None else other.allow
         else:
@@ -676,14 +894,23 @@ class ArgumentConstraint(BaseModel):
         discovery to the moment the grant is written, and
         :meth:`~sentrykit.stores.base.GrantStore.grant` runs it there.
 
-        Four things are checked:
+        These things are checked:
 
         1. The ``pattern`` compiles.
-        2. ``minimum`` is not above ``maximum``.
-        3. Every ``allow`` member satisfies this constraint's other rules. A permitted value
+        2. ``minimum`` is not above ``maximum``, ``min_items`` is not above ``max_items``,
+           and no length or item limit is negative.
+        3. The rules agree on what kind of value they govern. A pattern, a length or a bound
+           is written about one value and ``each`` and the item limits about a collection,
+           so a constraint carrying both refuses everything; so does ``max_length`` beside a
+           numeric bound.
+        4. The constraint under ``each`` is itself coherent, carries no ``default`` and no
+           ``required`` -- an element is never refilled and never required, only the argument
+           is -- and nests no deeper than three levels.
+        5. Every ``allow`` member satisfies this constraint's other rules. A permitted value
            the pattern or the bounds reject is dead configuration: a reviewer reading the
-           allow-set believes it is reachable.
-        4. A configured ``default`` satisfies this constraint. Without this the way to defeat
+           allow-set believes it is reachable. This is also what reports ``allow`` beside
+           ``each``: a permitted single value is not a collection.
+        6. A configured ``default`` satisfies this constraint. Without this the way to defeat
            a constraint is to *stop proposing a value*, since an omitted argument is filled
            from the default rather than filtered.
 
@@ -691,11 +918,22 @@ class ArgumentConstraint(BaseModel):
         what the filter enforces at the call cannot drift apart.
 
         Returns:
-            One sentence per problem, or an empty tuple when the constraint is coherent. An
-            uncompilable pattern or inverted bounds short-circuit the value-level checks:
-            :meth:`check` rejects *everything* under either, so probing the allow-set and the
-            default would restate the same fault once per value.
+            One sentence per problem, or an empty tuple when the constraint is coherent. A
+            fault in the rules themselves -- the first four checks -- short-circuits the
+            value-level ones: :meth:`check` rejects nearly everything under such a fault, so
+            probing the allow-set and the default would restate it once per value.
         """
+        return self._inconsistencies(element=False)
+
+    def _each_levels(self) -> int:
+        """Count how many levels of ``each`` this constraint nests, itself included."""
+        levels, node = 0, self.each
+        while node is not None:
+            levels, node = levels + 1, node.each
+        return levels
+
+    def _inconsistencies(self, *, element: bool) -> tuple[str, ...]:
+        """Apply :meth:`inconsistencies`, to an argument's constraint or to one under ``each``."""
         structural: list[str] = []
         for bound, value in (("minimum", self.minimum), ("maximum", self.maximum)):
             if value is not None and value != value:
@@ -718,6 +956,7 @@ class ArgumentConstraint(BaseModel):
             # :meth:`intersected_with` is never re-checked, so narrowing two disjoint
             # allow-sets to none stays the fail-closed outcome it is meant to be.
             structural.append("an empty allow-set permits no value, so no value can satisfy it")
+        structural.extend(self._shape_inconsistencies(element=element))
         if structural:
             return tuple(structural)
 
@@ -729,7 +968,7 @@ class ArgumentConstraint(BaseModel):
                     f"permitted value {member!r} does not satisfy the constraint's own "
                     f"rules: {rejection.reason}"
                 )
-        if self.has_default:
+        if self.has_default and not element:
             rejection = self.check(_PROBE, self.default)
             if rejection is not None:
                 # The default *value* is deliberately absent from the message, for the same
@@ -741,13 +980,89 @@ class ArgumentConstraint(BaseModel):
                 )
         return tuple(problems)
 
+    def _shape_inconsistencies(self, *, element: bool) -> list[str]:
+        """Name the faults in the length, item and element rules. See :meth:`inconsistencies`."""
+        found: list[str] = []
+        limits = (
+            ("max_length", self.max_length, "length"),
+            ("min_items", self.min_items, "number of items"),
+            ("max_items", self.max_items, "number of items"),
+        )
+        for rule, limit, measure in limits:
+            if limit is not None and limit < 0:
+                found.append(f"{rule} is {limit}, and a {measure} cannot be negative")
+        if (
+            self.min_items is not None
+            and self.max_items is not None
+            and self.min_items > self.max_items
+        ):
+            found.append(
+                f"min_items {self.min_items} is above max_items {self.max_items}, "
+                "so no collection can satisfy both"
+            )
+
+        def present(*rules: str) -> str:
+            return ", ".join(rule for rule in rules if getattr(self, rule) is not None)
+
+        single = present("pattern", "max_length", "minimum", "maximum")
+        plural = present("min_items", "max_items", "each")
+        if single and plural:
+            found.append(
+                f"a rule about one value ({single}) is combined with a rule about a "
+                f"collection ({plural}), so no value can satisfy both"
+            )
+        bounds = present("minimum", "maximum")
+        if self.max_length is not None and bounds:
+            found.append(
+                f"max_length governs a string and {bounds} a number, so no value can satisfy both"
+            )
+
+        if element and self.has_default:
+            found.append(
+                "a default is set on an element rule, where it is never applied: "
+                "an element is not refilled, only the argument is"
+            )
+        if element and self.required:
+            found.append(
+                "required is set on an element rule, where it means nothing: "
+                "it is the argument that is required, not an element of it"
+            )
+        if self.each is not None:
+            # Counted once, from the argument's own constraint, which is also what bounds
+            # the recursion below: an element constraint is only reached through a parent
+            # that has already been found shallow enough.
+            levels = 0 if element else self._each_levels()
+            if levels > _EACH_DEPTH_LIMIT:
+                found.append(
+                    f"each is nested {levels} levels deep, and at most {_EACH_DEPTH_LIMIT} "
+                    "are applied"
+                )
+            else:
+                found.extend(
+                    f"each: {problem}" for problem in self.each._inconsistencies(element=True)
+                )
+        return found
+
     def describe(self) -> dict[str, object]:
         """Summarize the rules, for the "here is what you *may* pass" half of an error.
 
         Only the rules that were actually configured appear. The default *value* never does —
         a caller is told that one exists, not what it is, since a per-principal default can
         itself be sensitive (someone else's tenant id, say).
+
+        The constraint under ``each`` is described as its rules alone, nested under that key:
+        ``policy``, ``required`` and ``has_default`` are facts about the argument, and an
+        element has none of them.
         """
+        described = self._described_rules()
+        if self.policy is not None:
+            described["policy"] = self.policy
+        described["required"] = self.required
+        described["has_default"] = self.has_default
+        return described
+
+    def _described_rules(self) -> dict[str, object]:
+        """Render the configured rules, without the facts that belong to the argument."""
         described: dict[str, object] = {}
         if self.allow is not None:
             described["allow"] = list(self.allow)
@@ -759,10 +1074,14 @@ class ArgumentConstraint(BaseModel):
             described["minimum"] = self.minimum
         if self.maximum is not None:
             described["maximum"] = self.maximum
-        if self.policy is not None:
-            described["policy"] = self.policy
-        described["required"] = self.required
-        described["has_default"] = self.has_default
+        if self.max_length is not None:
+            described["max_length"] = self.max_length
+        if self.min_items is not None:
+            described["min_items"] = self.min_items
+        if self.max_items is not None:
+            described["max_items"] = self.max_items
+        if self.each is not None:
+            described["each"] = self.each._described_rules()
         return described
 
 
@@ -952,7 +1271,18 @@ class ConstraintSet(BaseModel):
         return {name: constraint.describe() for name, constraint in self.arguments.items()}
 
 
-CEILING_RULES: Final = ("allow", "deny", "pattern", "minimum", "maximum", "required")
+CEILING_RULES: Final = (
+    "allow",
+    "deny",
+    "pattern",
+    "minimum",
+    "maximum",
+    "max_length",
+    "min_items",
+    "max_items",
+    "each",
+    "required",
+)
 """The rules a policy-declared ceiling may set.
 
 ``default`` is absent on purpose. :meth:`ArgumentConstraint.describe` already withholds a
@@ -965,6 +1295,60 @@ carried the declaration; a self-reported provenance would be unverifiable.
 _BACKREFERENCE: Final = re.compile(r"\\[1-9]")
 """A numbered backreference, which cannot survive being composed with another pattern."""
 
+_ELEMENT_RULES: Final = tuple(rule for rule in CEILING_RULES if rule != "required")
+"""The rules a ceiling may set on the elements of a collection, under ``each``.
+
+Every rule but ``required``: it is the argument that a call cannot proceed without, and an
+element of it is never required on its own.
+"""
+
+
+def _declared_rules(rules: object, *, policy: str, name: str, element: bool) -> dict[str, object]:
+    """Read one declared object of rules into constraint fields, refusing unknown names.
+
+    Applied to the rules for an argument and again, through ``each``, to the rules for its
+    elements, so a name a ceiling may not set is refused at whatever depth it was written.
+
+    Args:
+        rules: The JSON value declared for the argument, or for its elements.
+        policy: Id of the policy that carried the declaration.
+        name: The argument the declaration is for.
+        element: Whether these are the rules under ``each`` rather than the argument's own.
+
+    Returns:
+        The fields to build an :class:`ArgumentConstraint` from.
+
+    Raises:
+        ConfigurationError: If ``rules`` is not a JSON object, or names a rule that may not
+            be set there.
+    """
+    where = f"the elements of argument {name!r}" if element else f"argument {name!r}"
+    if not isinstance(rules, dict):
+        raise ConfigurationError(
+            f"policy {policy!r} declares a ceiling for {where} that is not a JSON object of rules"
+        )
+    permitted = _ELEMENT_RULES if element else CEILING_RULES
+    fields: dict[str, object] = {}
+    for rule, value in rules.items():
+        if rule not in permitted:
+            raise ConfigurationError(
+                f"policy {policy!r} declares {rule!r} for {where}; "
+                f"{'an element rule' if element else 'a ceiling'} "
+                f"may set only {', '.join(permitted)}"
+                + (
+                    " -- a default is per-principal grant data, not reviewed logic"
+                    if rule == "default"
+                    else ""
+                )
+            )
+        if rule == "each":
+            fields[rule] = _declared_rules(value, policy=policy, name=name, element=True)
+        else:
+            # Sequences arrive from JSON as lists; the model wants tuples, and coercing here
+            # keeps a later error about the *rule* rather than about a container type.
+            fields[rule] = tuple(value) if isinstance(value, list) else value
+    return fields
+
 
 def parse_ceiling(declaration: str | None, *, policy: str) -> ConstraintSet:
     """Parse an argument ceiling declared in reviewed policy text.
@@ -972,6 +1356,11 @@ def parse_ceiling(declaration: str | None, *, policy: str) -> ConstraintSet:
     A ceiling is a compact JSON object mapping an argument name to the rules that bound it::
 
         {"limit": {"maximum": 100}, "region": {"allow": ["eu", "us"]}}
+
+    A collection argument is bounded through ``each``, whose value is another object of
+    rules, for its elements::
+
+        {"regions": {"max_items": 5, "each": {"allow": ["eu", "us"]}}}
 
     It reaches sentrykit as a Cedar annotation value, and Cedar type-checks annotation values
     not at all -- a policy carrying a nonsense one validates clean. Every check is therefore
@@ -1025,28 +1414,7 @@ def parse_ceiling(declaration: str | None, *, policy: str) -> ConstraintSet:
 
     arguments: dict[str, ArgumentConstraint] = {}
     for name, rules in parsed.items():
-        if not isinstance(rules, dict):
-            raise ConfigurationError(
-                f"policy {policy!r} declares a ceiling for argument {name!r} that is not a "
-                "JSON object of rules"
-            )
-        for rule in rules:
-            if rule not in CEILING_RULES:
-                raise ConfigurationError(
-                    f"policy {policy!r} declares {rule!r} for argument {name!r}; a ceiling "
-                    f"may set only {', '.join(CEILING_RULES)}"
-                    + (
-                        " -- a default is per-principal grant data, not reviewed logic"
-                        if rule == "default"
-                        else ""
-                    )
-                )
-        # Sequences arrive from JSON as lists; the model wants tuples, and coercing here
-        # keeps the error below about the *rule* rather than about a container type.
-        fields: dict[str, object] = {
-            rule: tuple(value) if isinstance(value, list) else value
-            for rule, value in rules.items()
-        }
+        fields = _declared_rules(rules, policy=policy, name=name, element=False)
         try:
             constraint = ArgumentConstraint.model_validate({**fields, "policy": policy})
         except ValidationError as exc:
@@ -1054,12 +1422,17 @@ def parse_ceiling(declaration: str | None, *, policy: str) -> ConstraintSet:
                 f"policy {policy!r} declares a ceiling for argument {name!r} that does not "
                 f"type-check: {exc.errors()[0]['msg']}"
             ) from exc
-        if constraint.pattern is not None and _BACKREFERENCE.search(constraint.pattern):
-            raise ConfigurationError(
-                f"policy {policy!r} declares a pattern carrying a backreference for argument "
-                f"{name!r}; a ceiling's pattern is composed with the principal's own, which "
-                "renumbers its groups"
-            )
+        governed: ArgumentConstraint | None = constraint
+        while governed is not None:
+            # The element patterns too: ``each`` intersects with a grant's ``each``, and
+            # the patterns inside compose exactly as the argument's own do.
+            if governed.pattern is not None and _BACKREFERENCE.search(governed.pattern):
+                raise ConfigurationError(
+                    f"policy {policy!r} declares a pattern carrying a backreference for "
+                    f"argument {name!r}; a ceiling's pattern is composed with the "
+                    "principal's own, which renumbers its groups"
+                )
+            governed = governed.each
         problems = constraint.inconsistencies()
         if problems:
             raise ConfigurationError(
