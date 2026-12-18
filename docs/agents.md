@@ -12,7 +12,7 @@ pip install "sentrykit[mcp]"            # MCP tool servers
 pip install "sentrykit[pydantic-ai]"    # Pydantic-AI agents
 ```
 
-!!! note "`sentrykit[mcp]` installs `mcp>=2,<3`, and nothing else"
+!!! note "`sentrykit[mcp]` installs `mcp>=2.2,<3`, and nothing else"
     The extra, the `sentrykit.integrations.mcp` module and the `mcp://` DSN all name that one
     distribution. Two names you may meet elsewhere are not it: mcp 2.0 renamed its own
     ergonomic server class `mcp.server.fastmcp.FastMCP` → `mcp.server.mcpserver.MCPServer`, so
@@ -67,6 +67,14 @@ Both call the **same** decision, through one framework-free module
 > authorization gate.**
 
 Both halves are load-bearing, and both are asserted in the same test.
+
+The guarantee is about the *gate*, asked before any argument exists, and that sets its edges:
+
+- A tool whose `resource=` is a function of its arguments is **always listed**. Which resource
+  a call is about is not known until the call names one, so the dispatch decides it.
+- A tool that would be refused only for its *arguments* is listed, for the same reason.
+- An unauthenticated caller is shown no governed tool. Tools you did not protect are not
+  sentrykit's to hide or to refuse, on either path.
 
 **A manifest is not a call, and is not recorded as one.** Deciding whether to show a tool asks
 "would this be refused" about a call nobody has proposed, so it writes nothing to the audit
@@ -139,7 +147,9 @@ This is the one sharp edge, and it is worth stating plainly rather than discover
 `mcp`'s `Tool.run` wraps anything a tool body raises in a `ToolError`, which the server turns
 into a result with **no structured content**. A `SentrykitError` raised by `@protect` therefore
 never reaches a middleware, and a plain `@server.tool()` over `@protect` would return the
-opaque string `"Error executing tool …"` with no `_authz` envelope at all.
+string `"Error executing tool …"` followed by the error's own message, with no `_authz`
+envelope at all. That message names the action and resource that were refused and nothing
+about which policy refused them.
 
 `governed_tool` fixes that by carrying the refusal out inside an `MCPError`, which is the one
 exception mcp re-raises. It also applies the argument re-declaration described below. Use it
@@ -149,22 +159,35 @@ for every protected tool.
 
 `read_header` looks in two places, in order:
 
-1. **`ctx.meta`** — the `_meta` object on the request params. Both `Client.call_tool` and
-   `Client.list_tools` accept `meta=`, and it is the only carrier that exists on *every*
-   transport, including stdio and in-memory. This is what makes the example server and the
-   whole test suite drivable without a socket.
-2. **The transport request's headers**, when the transport has one. Absent on stdio.
+1. **The transport request's headers**, when the transport has one. Where there is a
+   transport, it answers and `_meta` is not consulted: a header is what an authenticating
+   gateway sets, and `_meta` is part of the message body, which the client writes.
+2. **`ctx.meta`** — the `_meta` object on the request params — on a transport with no request
+   of its own: stdio and in-memory. Both `Client.call_tool` and `Client.list_tools` accept
+   `meta=`, which is what makes the example server and the whole test suite drivable without
+   a socket.
 
-Either is enough for an example, a smoke test, or a server behind a gateway that has already
-authenticated the caller — and nowhere near enough for anything else. A real deployment passes
-`identify=`, typically reaching for `mcp.server.mcpserver.authenticated_principal`, which
-resolves the OAuth `(client, issuer, subject)` identity from the ambient access token.
+The header is enough for a server behind a gateway that has already authenticated the caller
+and overwrites it. `_meta` is enough for an example or a smoke test, and for nothing else:
+whoever writes the request names the caller. A real deployment passes `identify=`, typically
+reaching for `mcp.server.mcpserver.authenticated_principal`, which resolves the OAuth
+`(client, issuer, subject)` identity from the ambient access token.
 
 ```python
 from mcp.server.mcpserver import authenticated_principal
 
 provider = MCPProvider(identify=authenticated_principal, grants=store)
 ```
+
+That function returns **one string** binding all three parts — `["client-id",null,"alice"]` —
+and that whole string is the principal id. Grants have to be keyed by it; a store that knows
+the caller only as `alice` finds nobody and every call fails closed. Either key your grants
+that way, or pass your own `identify` that maps the authenticated identity to the id your
+store uses.
+
+There is no default provider. Wiring a server or an agent with no provider passed and none
+installed is a `ConfigurationError`, because the only provider that could be built from
+nothing takes the caller's identity from the request itself.
 
 A provider built with no `identify` logs one `WARNING` when it is constructed, naming itself
 and the key its fallback ends at. Both shipped agent examples emit it on startup, because both
@@ -173,9 +196,9 @@ wiring-time line, not a per-request one.
 
 ### Manifest caching
 
-A `tools/list` result carries `cacheScope: "private"` and `ttlMs: 0` by default, so a
-per-principal manifest is not cached across callers. A server that sets `cache_hints=` must not
-widen the `tools/list` scope.
+A filtered `tools/list` result always carries `cacheScope: "private"` and `ttlMs: 0`, so a
+per-principal manifest is not cached across callers — including on a server whose own
+`cache_hints=` ask for something wider, which the filter overrides.
 
 ## Pydantic-AI agents
 
@@ -508,7 +531,10 @@ that one corpus, and against a Holm family-wise correction across them this does
 adjusted, it is 0.117. Quote both numbers wherever you quote either. The fields are worth
 keeping on what the comparison *is* — the same narrowing reported two ways, so the reporting is
 the only variable — rather than on the margin. Where the return type leaves no room for them the
-adapters carry them out of band instead, and the two channels measured the same.
+adapters carry them out of band instead, and the two channels measured the same. That covers a
+list or a string, a tool whose declared return type spells out its keys — a `TypedDict`, a
+`dict[str, int]` — and a tool that calls another protected callable, whose own envelope does
+not mention what the inner call narrowed.
 
 The result that needs no such caveat is the one about refusing: a tool that refuses an
 out-of-range argument and hands back the permitted range served the user real data in **0 of

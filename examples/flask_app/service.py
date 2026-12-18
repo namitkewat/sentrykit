@@ -28,10 +28,11 @@ Run the whole flow table with ``pixi run -e web run-flask``.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 from examples import desk
-from sentrykit import current_principal, protect
+from sentrykit import EntityRef, current_principal, protect
 
 EXPORT_REGION: Final = "eu"
 """Which region an export covers.
@@ -135,7 +136,16 @@ def search_orders(region: str, limit: int, status: str = "open") -> dict[str, ob
     }
 
 
-@protect(action='Action::"orders.read"', resource='Order::"ord-0003"')
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    """The resource a read is decided against: the order the call asked for.
+
+    Not a fixed order. Authorizing ``Order::"ord-0003"`` and then reading whichever id the
+    caller sent would check one order and serve another.
+    """
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
 def read_order(order_id: str) -> dict[str, object]:
     """Read one order.
 

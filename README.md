@@ -54,7 +54,7 @@ them, and adds the layer above that decision: which arguments the call may carry
 defaults to supply when the caller omits them, and a record of both. If you already run a
 policy engine, that argument layer is the part you would otherwise assemble yourself.
 
-> **Status: 0.1.0, the first release — everything below works.** `@protect`, ambient context,
+> **Status: 0.1.x, pre-1.0 — everything below works.** `@protect`, ambient context,
 > the Cedar gate, argument filtering, policy-declared **argument ceilings**, default
 > injection, **constraint validation at the write**, signature validation and the `_authz`
 > envelope; the three pluggable stores with entry-point discovery; masking and the
@@ -241,7 +241,12 @@ envelope a success carries, trimmed by `verbosity`:
 {
   "detail": "The policy denied action Action::\"orders.search\".",
   "error": "AuthzDenied",
-  "_authz": {"decision": "deny", "action": "Action::\"orders.search\"", "resource": "Tool::\"orders\""}
+  "_authz": {
+    "decision": "deny",
+    "reason": "The policy denied action Action::\"orders.search\".",
+    "action": "Action::\"orders.search\"",
+    "resource": "Tool::\"orders\""
+  }
 }
 ```
 
@@ -375,8 +380,9 @@ Obligations that are not masking instructions — `notify:secops` — ride along
 the envelope for your application to discharge.
 
 Tampering is detectable, not preventable: each record's hash covers its predecessor's, so
-`verify_chain` catches both an edited record and a deleted one. Preventing the rewrite is the
-storage layer's job.
+verification catches an edited record, one deleted from the middle, and records deleted from
+the start of a log. Records removed from the *end* leave nothing behind to notice, and
+preventing a rewrite is the storage layer's job.
 
 ## A policy pack ships with it
 
@@ -439,7 +445,7 @@ arguments, not from `argv`. An operator entitled only to `oncall` who asks for `
 stores `oncall`, and the audit log says so. `--policy` is required on both, with no default:
 the shipped pack ships no permit for the admin actions, so defaulting to it would turn "you
 named no policy source" into "you are not entitled". An allowed mutation leaves two records,
-the decision and the mutation; a refused one leaves the refusal and an untouched store.
+the decision and the mutation; one that policy refuses leaves the refusal and an untouched store.
 
 `audit-report` makes audit-first literal: the yearly report is a query. It aggregates by
 **outcome** rather than allow/deny, because allow/deny folds six materially different refusals
@@ -482,8 +488,8 @@ The user docs cover [policies and grants](https://namitkewat.github.io/sentrykit
 [audit and masking](https://namitkewat.github.io/sentrykit/audit.html), and [writing a plugin](https://namitkewat.github.io/sentrykit/plugins.html).
 
 `pixi run docs` builds them into HTML, a PDF, and `llms.txt` / `llms-full.txt` — the four
-documentation artifacts every release attaches. There is no hosted site: the documentation
-travels with the release it describes, so a reader always has the version they installed.
+documentation artifacts every release attaches. The [hosted site](https://namitkewat.github.io/sentrykit/)
+tracks `main`; the artifacts attached to a release are the documentation for that version.
 
 ## Security
 

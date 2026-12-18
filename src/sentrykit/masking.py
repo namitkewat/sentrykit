@@ -40,6 +40,7 @@ import functools
 import hashlib
 import hmac
 import math
+import os
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -75,6 +76,7 @@ __all__ = [
     "TokenVault",
     "TokenizeStrategy",
     "sensitive_fields",
+    "sensitive_paths",
 ]
 
 MaskStrategyName = Literal["redact", "partial", "hmac", "tokenize"]
@@ -419,6 +421,42 @@ def sensitive_fields(model: type[BaseModel]) -> dict[str, MaskStrategyName | Non
     return declared
 
 
+def sensitive_paths(model: type[BaseModel]) -> frozenset[str]:
+    """Name every sensitive place in a callable's arguments, nested ones included.
+
+    The static counterpart of the walk :meth:`Masker.render` makes over values: a top-level
+    argument marked :class:`Sensitive` is its own name, and a marked field inside a model or
+    a dataclass argument is its dotted path, ``card.number``. Used where there is no value to
+    walk — a refusal body is built from an exception, and has to know which locations to
+    hide before it has seen anything else.
+
+    Args:
+        model: The generated argument model.
+
+    Returns:
+        The names and dotted paths. List positions do not appear: ``cards[].number`` in a
+        record is ``cards.number`` here.
+    """
+    found: set[str] = set(sensitive_fields(model))
+
+    def walk(kind: type, prefix: str, depth: int) -> None:
+        if depth > RECORD_DEPTH_LIMIT:
+            return
+        markers, hints = _structure_of(kind)
+        for name in markers:
+            found.add(f"{prefix}.{name}")
+        for name, annotation in hints.items():
+            inner = _structured_type(annotation)
+            if inner is not None and inner is not kind:
+                walk(inner, f"{prefix}.{name}", depth + 1)
+
+    for name, info in model.model_fields.items():
+        inner = _structured_type(info.annotation)
+        if inner is not None:
+            walk(inner, name, 0)
+    return frozenset(found)
+
+
 class Masker:
     """Applies the masking policy for one decision.
 
@@ -656,6 +694,9 @@ class Masker:
         if isinstance(value, Iterator):
             return type_marker(value)
         try:
+            if isinstance(value, os.PathLike):
+                # Any path, not only the concrete ones a serializer happens to know about.
+                return self._walk(os.fspath(value), path, depth + 1, None, force, found)
             spelled = to_jsonable_python(value)
         except Exception:
             return type_marker(value)

@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 
 from sentrykit import __version__
 from sentrykit.audit import AuthzAuditRecord, ChainVerdict, verify_chain
-from sentrykit.cedar import EntityRef, format_policies, validate_policies
+from sentrykit.cedar import EntityRef, PolicyEngine, format_policies, validate_policies
 from sentrykit.config import ENV_PREFIX, get_settings
 from sentrykit.context import action_key, establish
 from sentrykit.decorator import protect
@@ -741,7 +741,15 @@ def _validate_policies(args: argparse.Namespace) -> int:
     validated = schema_path is not None
     passed = False
     if schema_path is not None:
-        outcome = validate_policies(combined, schema_path.read_text(encoding="utf-8"))
+        schema_text = schema_path.read_text(encoding="utf-8")
+        try:
+            # The same parse a deployment makes. The validator below accepts a schema in
+            # Cedar's JSON form; the engine does not, so without this a directory could pass
+            # here and refuse to load.
+            PolicyEngine("", schema=schema_text)
+        except ConfigurationError as exc:
+            file_errors.append(f"{schema_path.name}: {exc}")
+        outcome = validate_policies(combined, schema_text)
         passed = outcome.passed
         for policy_id, messages in sorted(outcome.grouped().items()):
             if policy_id == PARSE_SENTINEL:

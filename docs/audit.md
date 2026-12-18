@@ -51,10 +51,10 @@ record = sink.records[-1]
 | Identity | `record_id`, `sequence`, `timestamp`, `invocation_id`, `kind` | `invocation_id` is shared with the Cedar result, the `_authz` envelope and the operational logs, so the three cross-reference by id and never by copying payloads. |
 | Principal | `principal` (a `PrincipalSnapshot`: uid, roles, parents, attributes, constraints) | A **snapshot**, not a reference. Roles get revoked and attributes get corrected; a record that merely pointed at a principal would silently start describing a different one. |
 | Request | `action`, `resource`, `callable_name`, `channel`, `environment` | |
-| Outcome | `decision`, `outcome`, `reason` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `validation-failed`, `arguments-rejected`, `engine-error`. All are denials to the caller and completely different events to an auditor. |
+| Outcome | `decision`, `outcome`, `reason` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, and `engine-error` for a refusal because a policy could not be evaluated. All are denials to the caller and completely different events to an auditor. |
 | Arguments | `proposed`, `processed`, `rejected`, `defaults_applied`, `signature_defaults` | What was asked for, what the policy decided and passed, what it refused and why. A narrowed call is recorded as completely as a refused one, because "it ran, with these arguments rather than those" is a different fact from "it ran". `signature_defaults` names the governed parameters the *callable's* own default filled — policy checked that value and accepted it, and `processed` does not carry it, so the two sources stay distinguishable. |
 | Policy | `obligations`, `determining_policies`, `provenance`, `policy_set_hash`, `engine_errors` | `policy_set_hash` pins the logic so a decision replays; `provenance` says which source and which artifact each determining policy came from. |
-| Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write` | The first three are what `verify_chain` reads. The last is what the chain cannot tell you: how many records were built and then refused by the sink before this one landed. |
+| Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write` | `verify_chain` recomputes `record_hash` over the whole record, then checks `prev_hash` and `sequence` against the record before. `masked` says which fields were masked and how. The last is what the chain cannot tell you: how many records were built and then refused by the sink before this one landed. |
 
 For the call above:
 
@@ -394,9 +394,9 @@ exclusive.
 | denied | 3 |
 ```
 
-`allow`/`deny` is the wrong axis for a report. It folds six materially different refusals —
-`denied`, `no-valid-arguments`, `default-unavailable`, `validation-failed`,
-`arguments-rejected`, `engine-error` — into one bucket, and both admin mutations (`granted`,
+`allow`/`deny` is the wrong axis for a report. It folds seven materially different refusals —
+`denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`,
+`validation-failed`, `arguments-rejected`, `engine-error` — into one bucket, and both admin mutations (`granted`,
 `revoked`) into the other. An auditor asking "how often did a call fail validation" could
 never get that back out. Mutations get their own section for the same reason.
 
@@ -445,7 +445,8 @@ A grant is as auditable as the call it later permits, so `AuditTrail.record_muta
 one record per change, with `kind="mutation"` and `outcome` of `granted` or `revoked`. The
 `sentrykit grant` and `sentrykit revoke` commands go through the governed path, so an allowed
 mutation leaves **two** records — the decision that permitted it, then the mutation itself —
-and a refused one leaves the refusal alone. See [policies](policies.md#administering-grants).
+and a refused one leaves the refusal alone. A command run as an operator the grant store has
+never heard of is stopped before any decision is made, and leaves no record. See [policies](policies.md#administering-grants).
 
 ## When the sink is down
 

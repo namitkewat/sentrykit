@@ -62,6 +62,7 @@ can mean anything.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import uuid
@@ -82,10 +83,13 @@ from sentrykit.errors import (
     NoValidArguments,
     ReservedKey,
     SentrykitError,
+    SignatureDefaultRejected,
     UnrepresentableValue,
     ValidationFailed,
 )
+from sentrykit.masking import REDACTED, Masker, withhold_pattern
 from sentrykit.stores.base import ContextProvider, GrantStore
+from sentrykit.stores.memory import DEFAULT_PRINCIPAL_TYPE
 
 __all__ = [
     "DEFAULT_PRINCIPAL_HEADER",
@@ -149,7 +153,7 @@ NARROWED_HEADER: Final = "x-sentrykit-narrowed"
 Emitted **only when something was narrowed**, which is the same discipline
 :meth:`~sentrykit.envelope.AuthzEnvelope.as_dict` applies to the ``narrowed`` field: the
 exceptional outcome is the one worth a line, and two headers on every ordinary response is a
-cost paid by every caller to say "nothing happened". See ADR-029.
+cost paid by every caller to say "nothing happened".
 """
 
 NARROWED_ARGUMENTS_HEADER: Final = "x-sentrykit-narrowed-arguments"
@@ -175,7 +179,7 @@ def narrowing_headers(narrowed: bool, arguments: Sequence[str]) -> dict[str, str
     sentence of prose, it can exceed 300 characters, and one of its two forms contains an em
     dash, which is not spellable in an HTTP field value without encoding. A header is for a
     fact a machine acts on; the prose belongs in the body or in
-    :func:`~sentrykit.envelope.last_envelope`. ADR-029 records that decision and its cost.
+    :func:`~sentrykit.envelope.last_envelope`.
 
     Args:
         narrowed: Whether anything was narrowed while serving this response.
@@ -213,6 +217,10 @@ STATUS_BY_ERROR: Final[Mapping[type[BaseException], int]] = {
     ArgumentRejected: 400,
     NoValidArguments: 400,
     DefaultUnavailable: 400,
+    # No value of theirs survived and the callable's own default is refused too. Still their
+    # fix -- proposing a value the rule accepts makes the call go through -- and without an
+    # entry here it rendered as a 500, which sends them to look for a fault that is not there.
+    SignatureDefaultRejected: 400,
     # Well-formed request, arguments that do not satisfy the callable's model.
     ValidationFailed: 422,
     # Ours, not theirs.
@@ -295,7 +303,14 @@ def reason_for(error: Exception) -> str:
             # The reason and never the path: a path is built from the caller's own keys.
             return f"The request contained a value that cannot be evaluated: {error.reason}."
         case ArgumentRejected():
-            return f"Argument {error.name!r} was rejected: {error.reason}"
+            return (
+                f"Argument {error.name!r} was rejected: {_shown(error, error.name, error.reason)}"
+            )
+        case SignatureDefaultRejected():
+            return (
+                f"Argument {error.name!r} has no value that may be used: "
+                f"{_shown(error, error.name, error.reason)}"
+            )
         case NoValidArguments():
             return "Every supplied argument was rejected by policy."
         case DefaultUnavailable():
@@ -353,8 +368,11 @@ def error_envelope(error: Exception, *, verbosity: Verbosity) -> dict[str, objec
                     envelope["trace"] = {"engine_errors": list(error.engine_errors)}
         case NoContext():
             envelope["action"] = error.action
-        case ArgumentRejected():
-            rejection: dict[str, object] = {"name": error.name, "reason": error.reason}
+        case ArgumentRejected() | SignatureDefaultRejected():
+            rejection: dict[str, object] = {
+                "name": error.name,
+                "reason": _shown(error, error.name, error.reason),
+            }
             if error.policy is not None:
                 rejection["policy"] = error.policy
             envelope["rejected"] = [rejection]
@@ -362,22 +380,64 @@ def error_envelope(error: Exception, *, verbosity: Verbosity) -> dict[str, objec
             # ``rejected`` is already the value-free ``as_detail()`` rendering, so it is safe
             # at ``summary``. ``allowed`` describes what this principal *may* pass, which is
             # the caller's own entitlement but still a shape worth withholding by default.
-            envelope["rejected"] = [dict(item) for item in error.rejected]
+            envelope["rejected"] = [
+                {**item, "reason": _shown(error, str(item.get("name")), str(item.get("reason")))}
+                if "reason" in item
+                else dict(item)
+                for item in error.rejected
+            ]
             if with_values:
-                envelope["allowed"] = dict(error.allowed)
+                envelope["allowed"] = _allowed(error)
         case DefaultUnavailable():
             envelope["rejected"] = [
                 {"name": error.name, "reason": "No policy default is configured."}
             ]
         case ValidationFailed():
-            envelope["errors"] = [_validation_error(item, with_values) for item in error.errors]
+            envelope["errors"] = [
+                _validation_error(item, with_values, error.sensitive) for item in error.errors
+            ]
         case _:
             pass
 
     return envelope
 
 
-def _validation_error(item: Mapping[str, object], with_values: bool) -> dict[str, object]:
+_VALUE_RULES: Final = ("allow", "deny", "pattern")
+"""The rules of a described constraint that hold values, as opposed to bounds and flags."""
+
+
+def _shown(error: SentrykitError, name: str, reason: str) -> str:
+    """Return a rejection's reason as it may be shown, given what the call marked sensitive.
+
+    A reason quotes the pattern a value failed. For a sensitive argument that pattern can
+    embed the very value it fences off, so it is withheld — the same rule the audit record
+    applies, for the same reason.
+    """
+    return withhold_pattern(reason) if name in error.sensitive else reason
+
+
+def _allowed(error: NoValidArguments) -> dict[str, object]:
+    """Render what the principal may pass, hiding the values of a sensitive argument's rules.
+
+    An allow-set for a sensitive argument is a list of sensitive values: the other accounts,
+    the other tenants. The caller is still told the argument is constrained, and how it is
+    bounded — a bound identifies nobody — but not what the permitted values are.
+    """
+    shown: dict[str, object] = {}
+    for name, described in error.allowed.items():
+        if name in error.sensitive and isinstance(described, Mapping):
+            shown[name] = {
+                rule: (REDACTED if rule in _VALUE_RULES else value)
+                for rule, value in described.items()
+            }
+        else:
+            shown[name] = described
+    return shown
+
+
+def _validation_error(
+    item: Mapping[str, object], with_values: bool, sensitive: frozenset[str] = frozenset()
+) -> dict[str, object]:
     """Render one pydantic field error, dropping the rejected input below ``verbose``.
 
     Pydantic's ``input`` key holds the caller's own value. Echoing it back is harmless in
@@ -387,14 +447,36 @@ def _validation_error(item: Mapping[str, object], with_values: bool) -> dict[str
     Args:
         item: One entry from :attr:`~sentrykit.errors.ValidationFailed.errors`.
         with_values: Whether ``verbosity`` is ``verbose`` or above.
+        sensitive: The arguments the refused call marked sensitive. An error located in one
+            of them has its input redacted even where values are otherwise shown.
 
     Returns:
         The field error, with ``input`` present only when values are allowed.
     """
     rendered = {key: value for key, value in item.items() if key != "input" and key != "url"}
     if with_values and "input" in item:
-        rendered["input"] = item["input"]
+        location = item.get("loc")
+        # A location is a path of field names and list positions. The positions are dropped,
+        # so ``("cards", 0, "number")`` is ``cards.number`` -- the spelling a marked field
+        # inside a model is recorded under -- and an error anywhere at or below a sensitive
+        # name is redacted.
+        names = (
+            [str(part) for part in location if not isinstance(part, int)]
+            if isinstance(location, tuple | list)
+            else []
+        )
+        prefixes = {".".join(names[: end + 1]) for end in range(len(names))}
+        if prefixes & sensitive:
+            rendered["input"] = REDACTED
+        else:
+            # Rendered, not passed through: the input is whatever the caller sent, and a NaN
+            # or an object in it would make the refusal itself fail to serialize.
+            rendered["input"] = _RENDERER.render("input", item["input"])[0]
     return rendered
+
+
+_RENDERER: Final = Masker(default="redact")
+"""Renders a caller's value into plain JSON for a refusal body. Masks nothing by itself."""
 
 
 def error_payload(error: Exception, *, settings: Settings | None = None) -> dict[str, object]:
@@ -417,15 +499,27 @@ def error_payload(error: Exception, *, settings: Settings | None = None) -> dict
     Returns:
         A JSON-ready mapping.
     """
-    effective = settings or settings_for(action_of(error))
+    # Explicit settings win. Otherwise the verbosity the *decision* ran under, which the
+    # governor stamps on every refusal it raises: an argument error names no action, so
+    # resolving the settings again from the error alone lost a per-action ``verbosity="off"``
+    # and ignored a governor built with its own settings entirely. Only a refusal raised
+    # before any decision -- no principal -- still has to be resolved from the action it names.
+    stamped = getattr(error, "verbosity", None)
+    verbosity: Verbosity = (
+        settings.verbosity
+        if settings is not None
+        else stamped
+        if stamped is not None
+        else settings_for(action_of(error)).verbosity
+    )
     status = status_for(error)
-    if effective.verbosity == "off":
+    if verbosity == "off":
         return {"detail": STATUS_PHRASES.get(status, "Error")}
     body: dict[str, object] = {
         "detail": reason_for(error),
         "error": type(error).__name__,
     }
-    envelope = error_envelope(error, verbosity=effective.verbosity)
+    envelope = error_envelope(error, verbosity=verbosity)
     if envelope is not None:
         body["_authz"] = envelope
     return body
@@ -486,6 +580,13 @@ class BaseContextProvider(Generic[RequestT]):
         request_id_header: str = DEFAULT_REQUEST_ID_HEADER,
         channel: Channel = "http",
     ) -> None:
+        if identify is not None and inspect.iscoroutinefunction(identify):
+            # Establishing context is synchronous, so a coroutine here was never awaited: the
+            # "identity" was the coroutine object itself, and every request failed.
+            raise ConfigurationError(
+                f"{type(self).__name__} was given an async identify=; it must be an ordinary "
+                "function, because the principal is established before the request is handled"
+            )
         self._identify = identify
         self._grants = grants
         self._environment = environment
@@ -661,6 +762,13 @@ class BaseContextProvider(Generic[RequestT]):
                 "grant store is configured; pass grants= to the provider, grant_store= to "
                 "install(), or have identify= return a Principal"
             )
+        if isinstance(identity, str):
+            # Wrapped, never parsed. A string identity is a principal *id* -- a username, an
+            # email, a token's subject -- and those come from the caller. Parsed as a Cedar
+            # uid, an id of ``Role::"admin"`` named the role itself, and Cedar's ``in`` is
+            # reflexive: the caller became a member of the role by being called it. An app
+            # that means another entity type returns an ``EntityRef``.
+            identity = EntityRef(DEFAULT_PRINCIPAL_TYPE, identity)
         principal = store.get_principal(identity)
         if principal is None:
             _LOGGER.info(

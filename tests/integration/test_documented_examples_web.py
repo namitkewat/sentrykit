@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import logging
 import re
 from collections.abc import Callable, Iterator
@@ -144,6 +145,44 @@ def test_verbosity_off_returns_the_status_phrase_the_page_shows(client: TestClie
 
     assert response.status_code == 403
     assert response.json() == {"detail": "Forbidden"}
+
+
+@pytest.mark.integration
+def test_the_signature_default_refusal_is_exactly_what_the_page_prints() -> None:
+    """`docs/web-frameworks.md` — a governed parameter's Python default answers to the ceiling.
+
+    Read from the page rather than transcribed: this body was once printed from the
+    exception's message, went stale when the refusal got a status and a body of its own, and
+    nothing noticed.
+    """
+    from sentrykit.cedar import EntityRef
+    from sentrykit.config import Settings
+    from sentrykit.context import Principal
+    from sentrykit.engine import ArgumentSpec, Governor
+    from sentrykit.errors import SignatureDefaultRejected
+    from sentrykit.integrations.base import error_payload, status_for
+    from sentrykit.stores.base import PolicyBundle
+
+    ceiling = json.dumps(json.dumps({"limit": {"maximum": 100}}))
+    bundle = PolicyBundle.from_text(
+        f'@id("orders-search-ceiling") @constraints({ceiling}) '
+        "permit (principal, action, resource);"
+    )
+
+    def search_orders(region: str = "us", limit: int = 1000) -> dict[str, object]:
+        return {}
+
+    with pytest.raises(SignatureDefaultRejected) as refused:
+        Governor(bundle.engine(), Settings(), bundle=bundle).plan(
+            ArgumentSpec.from_callable(search_orders),
+            principal=Principal(id="alice"),
+            action=EntityRef("Action", "orders.search"),
+            proposed={"region": "eu", "limit": 500},
+        )
+
+    assert status_for(refused.value) == 400
+    printed = json.loads(fenced_block(PAGE, '{"detail": "Argument'))
+    assert error_payload(refused.value) == printed
 
 
 # --- the three `curl` recipes ----------------------------------------------------------------

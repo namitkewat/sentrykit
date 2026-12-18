@@ -58,8 +58,8 @@ validate and enforce nothing; a name one slip from either is refused at load.
 
 An attribute that refers to another entity is written with Cedar's `__entity` form, as
 `required_role` is above — that is what lets a policy test `principal in
-resource.required_role`. An entity object may carry `uid`, `attrs` and `parents` and nothing
-else: a misspelled key is refused at load rather than read as an entity with no parents.
+resource.required_role`. An entity object may carry `uid`, `attrs` (or its long spelling `attributes`) and `parents`,
+and nothing else: a misspelled key is refused at load rather than read as an entity with no parents.
 
 Principals never belong here. They arrive per request, materialized from a grant store, so
 one principal's snapshot can never leak into another's decision.
@@ -667,7 +667,10 @@ to the surface that hands out authority.
 ### Two records, or one
 
 An allowed mutation writes **two** audit records — the decision that permitted it, then the
-mutation itself — and a refused one writes **one**, the refusal, leaving the store untouched.
+mutation itself — and one that policy refuses writes **one**, the refusal, leaving the store
+untouched. A command run with no operator, or as one the grant store has never heard of, is
+stopped before policy is asked and writes none: there is no principal to make a decision
+about.
 `sentrykit grants` mutates nothing, is ungoverned, and writes none.
 
 ### Bootstrapping the first operator

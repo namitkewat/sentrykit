@@ -126,8 +126,9 @@ def list_orders() -> dict[str, object]:
     return search_orders(**proposed)
 ```
 
-`protect_app` registers three things: a `before_request` hook that establishes, a
-`teardown_request` hook that releases, and the error handlers. Flask runs them in the order
+`protect_app` registers four things: a `before_request` hook that establishes, an
+`after_request` hook that adds the narrowing headers, a `teardown_request` hook that releases,
+and the error handlers. Flask runs them in the order
 `before_request → view → errorhandler → teardown_request`, so a refusal is rendered while the
 principal is still ambient and released immediately afterwards.
 
@@ -152,7 +153,7 @@ The `identify` callback receives the framework's request and returns one of:
 
 | Return value | Meaning |
 | --- | --- |
-| `str` | A principal id, read as `User::"<id>"` and resolved through `GrantStore.get_principal`. |
+| `str` | A principal id, read as `User::"<id>"` and resolved through `GrantStore.get_principal`. The whole string is the id: it is never parsed as a Cedar uid, so a username of `Role::"admin"` is a user with an odd name, not the role. |
 | `EntityRef` | The same, with the entity type named explicitly. |
 | `Principal` | Used as-is. The escape hatch for an app with no grant store. |
 | `None` | Unauthenticated. Nothing is established, and every protected call in the request fails closed. |
@@ -170,7 +171,16 @@ it reads a header instead — `x-sentrykit-principal` by default, or `?header=x-
 an example app or a service behind a gateway that has already authenticated the caller, and
 nothing else.
 
-So a provider built with no `identify` says so, once, when it is constructed:
+That header-reading provider is something you choose, never something you arrive at. Wiring
+an application with no provider passed and none installed is a `ConfigurationError`: the
+alternative would be to fall back to trusting a header, and an application that wired its
+real `identify` one line too late would be served by that instead.
+
+`identify` is an ordinary function, not a coroutine — the principal is established before the
+request is handled — and it may refuse the request itself: on FastAPI, an `HTTPException`
+raised from it is answered with that status rather than a 500.
+
+A provider built with no `identify` says so, once, when it is constructed:
 
 ```text
 WARNING sentrykit.integrations: FastAPIProvider was built without identify=, so its own
@@ -202,6 +212,12 @@ FastAPIProvider(
 )
 ```
 
+Whatever an `environment` callback returns, a policy can read — so it has to come from
+something the caller cannot set. The header above is only safe behind a gateway that
+overwrites it; read straight from a client it lets anyone claim `strong`. The same goes for
+`request_id`, which is the caller's `X-Request-ID` when they send one: it is a label for
+tracing, and a policy must never decide anything on it.
+
 ## Refusals
 
 Most rejected arguments never reach a status code. Under the default `arg_handling="lenient"`
@@ -213,8 +229,8 @@ Every sentrykit error maps to one status, identically on both frameworks:
 
 | Error | Status |
 | --- | --- |
-| `AuthzDenied`, `NoContext` | **403** |
-| `ArgumentRejected` (only under `arg_handling="strict"`), `NoValidArguments`, `DefaultUnavailable` | **400** |
+| `AuthzDenied`, `NoContext`, `ReservedKey` | **403** |
+| `ArgumentRejected`, `NoValidArguments`, `DefaultUnavailable`, `SignatureDefaultRejected`, `UnrepresentableValue` | **400** |
 | `ValidationFailed` | **422** |
 | `ConfigurationError`, `AuditUnavailable`, any other `SentrykitError` | **500** |
 
@@ -237,19 +253,59 @@ The body is:
 }
 ```
 
-`verbosity` trims `_authz` exactly as it trims the success envelope:
+`verbosity` trims a refusal the way it trims the success envelope, and it is the verbosity
+the *decision* ran under — a per-action override and a governor built with its own settings
+both reach the refusal body:
 
 | Verbosity | Refusal body |
 | --- | --- |
 | `off` | `{"detail": "Forbidden"}` — the status phrase and nothing else. No `error`, no `_authz`. |
-| `summary` | The decision, the reason, the action and resource, and the *names* and reasons of rejected arguments. No values. |
-| `verbose` | Adds the offending values, the `allowed` set a caller needs in order to retry, and the input pydantic rejected. |
+| `summary` | The decision, the reason, the action and resource, and the *names* and reasons of rejected arguments, with the grant or policy each rule came from. No values. |
+| `verbose` | Adds the `allowed` set a caller needs in order to retry, and the input pydantic rejected. |
 | `debug` | Adds `determining_policies` and the Cedar engine errors behind a refusal. |
+
+`redaction` applies here too. For an argument marked `Sensitive`, the rejected input and the
+values of its allow-set, deny-set and pattern are shown as `[redacted]`, and the pattern is
+left out of the reason; bounds are still shown.
 
 Refusal bodies are built **from the exception**, never from ambient state. A sync route runs in
 a worker thread whose context copy is discarded on return, so `last_envelope()` is simply empty
 by the time a handler runs — and every sentrykit error already carries the structured detail
 the envelope needs.
+
+## Protecting a route directly
+
+`@protect` goes **under** the route decorator, so the framework registers the protected
+function:
+
+```python
+@app.get("/orders/{order_id}")
+@protect(action="orders.read",
+         resource=lambda arguments: EntityRef("Order", arguments["order_id"]))
+def read_order(order_id: str, request: Request, db: Session = Depends(get_db)) -> dict: ...
+```
+
+The other way round, the framework registers the *unprotected* function and the route runs
+with no authorization at all — nothing can warn you, because `@protect` is handed a function
+that works.
+
+Three things about that example:
+
+- **The resource is the one the call names.** `resource=` takes a function of the arguments.
+  A fixed resource on a route that takes an id authorizes the fixed one and then serves
+  whichever id the caller sent. The function returns an `EntityRef`, where the type is written
+  by you and the id comes from the call; text is refused, because a uid assembled from what
+  the caller sent would let the caller pick the type.
+- **What the framework injects is not an argument.** `request` and `db` are passed through to
+  your function and appear nowhere else — not in `context.args`, not in the audit record, not
+  in the envelope. That is recognised for any parameter annotated with a Starlette, FastAPI,
+  Flask or Werkzeug type, and for FastAPI's `Depends`, `Security`, `Header` and `Cookie`.
+  Mark your own with `Annotated[T, Injected]`. Query, path and body parameters are the
+  caller's proposal and are governed as usual.
+- **FastAPI fills in defaults before your function is called**, so sentrykit sees every
+  parameter as supplied. A policy default therefore only applies to a parameter the framework
+  hands over as `None`; declare the parameter `T | None = None` where you want policy, rather
+  than the signature, to supply the value.
 
 ## Protected callables that are not routes
 
@@ -318,10 +374,12 @@ install(policy_source="file://./policies", grant_store="memory://", context_prov
 A third-party framework adapter publishes into the same group and is reachable the same way —
 see [Plugins & extensions](plugins.md).
 
-!!! note "Flask resolves its provider at wiring time"
-    Flask hooks are registered as bound methods, so `protect_app` / `protect_blueprint` resolve
-    the default provider when you call them: `install(context_provider=...)` must come first.
-    The FastAPI middleware resolves per request and has no such ordering constraint.
+!!! note "`protect_app` resolves its provider when you call it"
+    On both frameworks `protect_app` (and Flask's `protect_blueprint`) settle which provider
+    they wire at the moment they are called, so `install(context_provider=...)` must come
+    first — or pass `provider=` yourself. Calling it with neither is an error rather than a
+    silent default. Only FastAPI's `SentrykitMiddleware` and `context_dependency()`, added by
+    hand with no provider, look the installed one up on each request.
 
 ## Runnable examples
 
@@ -481,12 +539,17 @@ own business, so Python answers for it and the policy layer never sees it.
 That is a rule about which default you want to win, not a rule you have to get right for the
 bound to hold. **A governed parameter's Python default answers to the same constraint as a
 policy default.** Write `search_orders(region: str = "us", limit: int = 1000)` under a ceiling
-of `limit: {maximum: 100}` and the call is refused — `SignatureDefaultRejected`, naming `limit`
-and saying the refusing rule came from reviewed policy text:
+of `limit: {maximum: 100}` and a call asking for 500 is refused with a 400 —
+`SignatureDefaultRejected`, naming `limit`, the rule, and the reviewed policy that set it:
 
 ```json
-{"detail": "argument 'limit' has no value that may be used: nothing the caller supplied survived, no policy default applies, and the callable's own default is refused by a reviewed argument ceiling (Value is above the maximum of 100)",
- "error": "SignatureDefaultRejected"}
+{"detail": "Argument 'limit' has no value that may be used: Value is above the maximum of 100",
+ "error": "SignatureDefaultRejected",
+ "_authz": {"decision": "deny",
+            "reason": "Argument 'limit' has no value that may be used: Value is above the maximum of 100",
+            "rejected": [{"name": "limit",
+                          "reason": "Value is above the maximum of 100",
+                          "policy": "orders-search-ceiling"}]}}
 ```
 
 Had that default been `10` instead, the call would run on it, and the envelope would name the

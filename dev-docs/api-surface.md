@@ -18,7 +18,7 @@ that nobody spells is still public, because the function that returns it is.
 
 ---
 
-## `sentrykit` — the top-level surface (77 names)
+## `sentrykit` — the top-level surface (80 names)
 
 This is the import people write. Everything in it is **public**.
 
@@ -35,6 +35,7 @@ This is the import people write. Everything in it is **public**.
 | `get_governor` / `current_governor` / `set_governor` / `use_governor` | public | Process-default lifecycle: fetch, peek, replace, scope. Tests and multi-tenant hosts need all four. |
 | `Plan` | public | A decided-but-not-performed invocation — the seam for anyone who wants the decision without the call. |
 | `ArgumentSpec` | public | How the engine describes a protected callable's arguments; part of the `Governor` signature. |
+| `Injected` | public | The marker for a parameter a framework supplies rather than the caller proposes (`Annotated[Session, Injected]`). Without a public name there is no way to keep an application's own dependency out of policy and the audit record. |
 
 ### Context
 
@@ -82,6 +83,7 @@ This is the import people write. Everything in it is **public**.
 | `ArgumentRejected` | public | Strict mode: a supplied argument violated its constraint. |
 | `NoValidArguments` | public | Every supplied argument was rejected — distinct from a denial, and reported differently. |
 | `DefaultUnavailable` | public | A required argument was dropped and policy supplies no default. |
+| `SignatureDefaultRejected` | public | Nothing the caller supplied survived and the callable's own default is refused by the same rule. Separate from `DefaultUnavailable` because there *is* a default; it is the caller's to fix and is answered 400. |
 | `ValidationFailed` | public | The final argument dict failed the callable's pydantic model. |
 | `NoContext` | public | No resolvable principal. The fail-closed refusal. |
 | `ReservedKey` | public | Supplied data spelled one of Cedar's reserved `__` escape keys. Distinct from `AuthzDenied` because it is not a policy verdict — the request was refused before the policy set was consulted. |
@@ -89,7 +91,8 @@ This is the import people write. Everything in it is **public**.
 | `AuditUnavailable` | public | The sink refused a write on an allow path, so the call is refused. |
 | `ConfigurationError` | public | Misconfiguration: bad DSN, missing backend, unusable settings. |
 
-Six of these are one exception each for the six refusal outcomes the audit trail classifies.
+Six of these are the exceptions behind the seven refusal outcomes the audit trail classifies;
+`AuthzDenied` is two of them, a policy that said no and an engine that could not evaluate.
 Collapsing any of them would make a caller re-parse a message to learn something the type
 already says.
 

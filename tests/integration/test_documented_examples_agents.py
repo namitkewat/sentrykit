@@ -1211,7 +1211,7 @@ def test_the_standalone_fastmcp_project_is_never_imported() -> None:
     """Pins the module docstring's note and `docs/agents.md`'s admonition.
 
     Both places say the extra names one distribution, so it is worth being sure once:
-    `sentrykit[mcp]` installs `mcp>=2,<3`, and the separately published `fastmcp` project —
+    `sentrykit[mcp]` installs `mcp>=2.2,<3`, and the separately published `fastmcp` project —
     which is in this environment as somebody else's transitive dependency, and does not import
     against mcp 2.0 — is never reached for. The two are easy to conflate by name alone, and
     only the declared requirement settles which one a host actually gets.

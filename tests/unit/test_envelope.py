@@ -295,25 +295,26 @@ def test_a_refilled_narrowing_vouches_for_the_result() -> None:
 
 
 @pytest.mark.unit
-def test_a_narrowing_with_no_replacement_refuses_to_vouch_for_it() -> None:
-    """The callable's own signature default landed in the slot and no constraint saw it.
+def test_a_narrowing_with_no_replacement_says_whose_value_ran() -> None:
+    """The callable's own signature default landed in the slot, checked and accepted.
 
-    Claiming the result is "valid" there would be exactly the overclaim the envelope exists
-    to prevent, so the wording says "served" and marks that part unverified.
+    The result is within policy either way — a signature default the rule refuses stops the
+    call — so the sentence does not call it unverified. It does say the value was the
+    application's own rather than one the policy chose, which "adjusted" alone would hide.
     """
     guidance = narrowing_guidance(["limit"], unsupplied=["limit"])
 
     assert "This result was served" in guidance
-    assert "valid" not in guidance
-    assert "unverified" in guidance
+    assert "unverified" not in guidance
     assert "no replacement" in guidance
+    assert "checked against the same rule and satisfies it" in guidance
 
 
 @pytest.mark.unit
 def test_a_mixed_narrowing_separates_what_policy_supplied_from_what_it_did_not() -> None:
     guidance = narrowing_guidance(["region", "limit"], unsupplied=["limit"])
 
-    assert "unverified" in guidance
+    assert "for limit the policy supplied no replacement" in guidance
     assert "region did come from this principal's own entitlement." in guidance
 
 

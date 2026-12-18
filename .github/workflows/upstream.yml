@@ -80,3 +80,17 @@ jobs:
       # checks is one. On the schedule a red run notifies the maintainer and blocks nobody; on
       # a dependency-touching pull request, blocking is the correct behaviour.
       - run: pixi run -e all check
+
+      # The same freshly resolved set, asked a different question: does any of it carry a
+      # published vulnerability? It lives here rather than in `ci.yml` because an advisory is
+      # not an event in this repository either -- it appears against code that has not
+      # changed, so it has to be looked for on the schedule, and a commit should not go red
+      # for something that was disclosed while it was in review.
+      #
+      # The versions come from the environment the gate just ran in, not from `pyproject.toml`:
+      # what is audited is what was tested. `--no-deps` because that list is already the whole
+      # resolved set, and `--disable-pip` so the audit resolves nothing of its own.
+      - name: Audit the resolved dependencies for known vulnerabilities
+        run: |
+          pixi run -e all python -m pip freeze --exclude-editable > "$RUNNER_TEMP/resolved.txt"
+          pipx run "pip-audit>=2.9,<3"             --requirement "$RUNNER_TEMP/resolved.txt"             --no-deps --disable-pip --progress-spinner off

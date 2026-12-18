@@ -45,6 +45,7 @@ from collections.abc import AsyncIterator, Callable
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -158,16 +159,22 @@ def _effective_provider(provider: FastAPIProvider | None) -> FastAPIProvider:
     order, which is the difference between a documented ordering constraint and none at all.
 
     A governor wired to some *other* framework's provider is ignored rather than treated as an
-    error, since a process may legitimately serve an ASGI app beside a WSGI one. The fallback
-    is a bare header-identifying provider, which fails closed for any caller who sends no
-    header.
+    error, since a process may legitimately serve an ASGI app beside a WSGI one.
+
+    There is no fallback. With no provider passed and none installed this raises, because the
+    only provider that could be built from nothing is one that reads the caller's identity
+    from a request header — and an application that wired its real one a line too late would
+    otherwise be served by that instead, authorizing whoever names themselves.
 
     Args:
         provider: An explicitly supplied provider, or ``None``.
 
     Returns:
-        The explicit provider, the installed governor's when it is a :class:`FastAPIProvider`,
-        or a freshly built default.
+        The explicit provider, or the installed governor's when it is a
+        :class:`FastAPIProvider`.
+
+    Raises:
+        ConfigurationError: If there is neither.
     """
     if provider is not None:
         return provider
@@ -179,7 +186,11 @@ def _effective_provider(provider: FastAPIProvider | None) -> FastAPIProvider:
     wired = governor.context_provider if governor is not None else None
     if isinstance(wired, FastAPIProvider):
         return wired
-    return FastAPIProvider()
+    raise ConfigurationError(
+        "no context provider: pass provider=..., or call install(context_provider=...) before "
+        "wiring the application. A provider that lets the request name its own caller has to "
+        "be chosen explicitly, never arrived at by default"
+    )
 
 
 def _narrowing_send(provider: FastAPIProvider, send: Send) -> Send:
@@ -192,7 +203,7 @@ def _narrowing_send(provider: FastAPIProvider, send: Send) -> Send:
     :func:`~sentrykit.envelope.last_envelope` is what makes this work for a **sync** route:
     that route runs in an AnyIO worker thread holding a context *copy*, so nothing it sets
     survives its return, while a mutation to the recorder the middleware is still holding
-    does. See ADR-029.
+    does.
 
     Args:
         provider: The provider whose recorder to read.
@@ -255,7 +266,19 @@ class SentrykitMiddleware:
         provider = _effective_provider(self.provider)
         # A Starlette request is a lazy view over the scope, so building one here costs
         # nothing and — crucially — does not consume the body the route is about to read.
-        established = provider.establish(Request(scope, receive))
+        try:
+            established = provider.establish(Request(scope, receive))
+        except HTTPException as exc:
+            # The app's own ``identify`` answering "401". This middleware sits outside the
+            # framework's exception handling, so without this the answer became a 500.
+            refusal: Response = JSONResponse(
+                {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+            )
+            await refusal(scope, receive, send)
+            return
+        except SentrykitError as exc:
+            await provider.render_error(exc)(scope, receive, send)
+            return
         try:
             await self.app(scope, receive, _narrowing_send(provider, send))
         finally:

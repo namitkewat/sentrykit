@@ -252,7 +252,11 @@ def run_arm(
             else:
                 results.append(table[step.tool](**arguments))
         except SentrykitError as refusal:
-            return Arm(label, f"refused -- {refusal}", type(refusal).__name__, tuple(results))
+            # The policy that decided is spelled out here on purpose. An error's own message
+            # names only what was refused; the suite exists to show *why*.
+            decided = getattr(refusal, "determining_policies", None)
+            why = f" by {', '.join(decided)}" if decided else ""
+            return Arm(label, f"refused -- {refusal}{why}", type(refusal).__name__, tuple(results))
         except Exception as failure:
             # A desk error reaching here is an answer about the domain, not about policy, and
             # the distinction is one of the things the suite exists to keep visible.

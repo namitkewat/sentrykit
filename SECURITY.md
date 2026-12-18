@@ -83,7 +83,9 @@ that is the layer sentrykit adds to the engine underneath it.
   entity reference is still a caller-chosen entity, type included — the boundary listed below.
   Supplied data Cedar cannot read at all — nested past a fixed depth, containing itself, or not
   well-formed Unicode — is refused on the same terms, and anything else is rendered into a
-  form it can read. So no caller can make the engine fail by choosing what to send.
+  form it can read. So no caller can make the *request* unreadable by choosing what to send.
+  A policy that reads an argument can still fail to evaluate on a value of a type it did not
+  expect, which is the hardening note on fail modes below.
 - **What an agent is shown.** On the agent side the tool manifest is filtered per principal: a
   tool is hidden from a caller exactly when invoking it would be refused. Hiding is a usability
   affordance rather than a control — the dispatch path re-runs the identical decision, so a
@@ -94,14 +96,22 @@ that is the layer sentrykit adds to the engine underneath it.
   statements, which means they can be reviewed, replayed and reasoned about. That is Cedar's
   strength and sentrykit inherits it; it composes with everything above, because the permit that
   resolves a chain is also the permit that can carry a ceiling.
-- **The record.** Every decision about a call and every administrative mutation is written to
-  an append-only sink as a hash-chained record carrying the principal's effective attributes,
-  the proposed and processed arguments, the determining policies and a hash of the exact
-  policy set. Sensitive values are masked *before* the write — including a marked field
-  inside a model or a dataclass argument — so the immutable store never holds the raw value
-  and no read-time redaction can be forgotten or bypassed. A record can always be built:
-  whatever the arguments were, they are rendered once into plain JSON, so an argument cannot
-  fail the record, be consumed by it, or make its hash disagree with what was written.
+- **The record.** Every decision the engine makes about a call, and every administrative
+  mutation, is written to an append-only sink as a hash-chained record carrying the
+  principal's effective attributes, the proposed and processed arguments, the determining
+  policies and a hash of the exact policy set. Sensitive values are masked *before* the write
+  — including a marked field inside a model or a dataclass argument — so the immutable store
+  never holds the raw value and no read-time redaction can be forgotten or bypassed. Whatever
+  the arguments were, they are rendered once into plain JSON, so an argument cannot fail the
+  record, be consumed by it, or make its hash disagree with what was written.
+
+  Two things are not recorded, because they are refused before there is a decision to
+  record: a call with **no principal** — an unauthenticated caller, or an id the grant store
+  has never heard of — and a call whose arguments do not fit the callable's signature. And
+  one thing stops a record being built: a sensitive argument whose masking strategy is not
+  configured (`hmac` with no key). On a call that would have run, that refuses the call
+  rather than write the value unmasked; on a call already being refused, the refusal stands
+  and carries the fact that it went unrecorded.
 
 ## Inherited assurance, and where it stops
 

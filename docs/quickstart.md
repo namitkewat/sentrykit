@@ -184,9 +184,10 @@ false, so an ordinary allow stays terse.
 `guidance` is one sentence, and its opening is conditional. When every narrowed argument was
 refilled from this principal's own entitlement it says the result is **valid**. When one was
 not — the argument was dropped and your callable's own signature default filled the slot — it
-says the result was **served** and marks that part **unverified**, because no constraint ever saw
-the value that landed there. The distinction is worth reading: it is the only place sentrykit
-tells you that a parameter escaped the layer that was supposed to govern it.
+says the result was **served** and names that argument. The default was held to the same
+constraint and satisfies it; a call whose signature default the rule refuses does not run at
+all. So the result is within policy either way, and what the sentence tells you is whose
+value ran: the policy's, or your own code's.
 
 None of the three carries an argument value or a policy id, so all three are present at every
 verbosity above `off`.

@@ -37,8 +37,15 @@ dependencies = [
 [project.optional-dependencies]
 fastapi = ["fastapi>=0.110", "starlette>=0.37"]
 flask = ["flask>=3.0"]
-mcp = ["mcp>=2,<3"]
-pydantic-ai = ["pydantic-ai"]
+# Both agent extras are bounded on both sides. The floors are the first releases with no
+# published advisory against them when this was last audited (`upstream.yml` runs that audit
+# weekly, against the newest release each range admits); the ceilings are the next major. An
+# unbounded extra installs whatever is newest, including a major version nothing here has
+# ever met, and a floor that admits a release with a known vulnerability is a floor
+# somebody's resolver will land on. The locked development matrix in `pixi.toml` still pins
+# older releases than these floors; the note beside its agent dependencies says why.
+mcp = ["mcp>=2.2,<3"]
+pydantic-ai = ["pydantic-ai>=2.44,<3"]
 web = ["sentrykit[fastapi,flask]"]
 agents = ["sentrykit[mcp,pydantic-ai]"]
 all = ["sentrykit[web,agents]"]
@@ -68,12 +75,13 @@ flask = "sentrykit.integrations.flask:FlaskProvider"
 mcp = "sentrykit.integrations.mcp:MCPProvider"
 pydantic-ai = "sentrykit.integrations.pydantic_ai:PydanticAIProvider"
 
-# The documentation ships as release assets -- HTML, PDF, llms.txt and llms-full.txt --
-# rather than as a hosted site, so that a reader always has the version they installed.
-# Documentation therefore points at the releases page, which is where those assets are.
+# The documentation is published as a site that tracks `main`, and also ships with every
+# release as assets -- HTML, PDF, llms.txt and llms-full.txt -- for a reader who wants the
+# version they installed. The link points at the site, which is where someone arriving from
+# the package index expects to land.
 [project.urls]
 Homepage = "https://github.com/namitkewat/sentrykit"
-Documentation = "https://github.com/namitkewat/sentrykit/releases"
+Documentation = "https://namitkewat.github.io/sentrykit/"
 Source = "https://github.com/namitkewat/sentrykit"
 Changelog = "https://github.com/namitkewat/sentrykit/blob/main/CHANGELOG.md"
 

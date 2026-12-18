@@ -417,8 +417,9 @@ async def _nested_records(client: Client, sink: InMemoryAuditSink) -> None:
         sink: The sink the server was wired with.
     """
     print("\n--- one dispatch of brief_orders, two audit records ---")
-    # Marked, because a ``tools/list`` probe decides every tool too and so writes records of
-    # its own. Only what this one dispatch appended is printed.
+    # Marked, because the earlier dispatches in this run wrote records of their own. Only
+    # what this one dispatch appended is printed. (Listing tools writes none: a manifest is
+    # not a call.)
     mark = len(sink.records)
     await client.call_tool("brief_orders", {}, meta={PRINCIPAL_KEY: "alice"})
     for record in sink.records[mark:]:

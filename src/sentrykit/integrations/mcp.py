@@ -112,8 +112,8 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Final
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from typing import Any, Final, get_args, get_origin, get_type_hints
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
@@ -122,7 +122,13 @@ from mcp.types import CallToolResult, TextContent
 
 from sentrykit.context import Channel
 from sentrykit.decorator import protect, protected_meta
-from sentrykit.envelope import current_recorder, last_envelope, narrowing_guidance
+from sentrykit.envelope import (
+    ENVELOPE_KEY,
+    EnvelopeRecorder,
+    current_recorder,
+    last_envelope,
+    narrowing_guidance,
+)
 from sentrykit.errors import ConfigurationError, SentrykitError
 from sentrykit.integrations.base import (
     DEFAULT_PRINCIPAL_HEADER,
@@ -188,7 +194,8 @@ class MCPProvider(BaseContextProvider["ServerRequestContext[Any, Any]"]):
     Either is enough for an example, a smoke test, or a server behind a gateway that has
     already authenticated the caller, and nowhere near enough for anything else. A real
     deployment passes ``identify=``, typically reaching for
-    :func:`mcp.server.mcpserver.authenticated_principal`, which resolves the OAuth
+    :func:`mcp.server.mcpserver.authenticated_principal` (which returns one string binding
+    all three parts, so grants are keyed by that string), which resolves the OAuth
     ``(client, issuer, subject)`` identity from the ambient access token.
     """
 
@@ -277,7 +284,7 @@ class MCPProvider(BaseContextProvider["ServerRequestContext[Any, Any]"]):
         )
 
     def read_header(self, request: ServerRequestContext[Any, Any], name: str) -> str | None:
-        """Read one value from the request's ``_meta``, falling back to transport headers.
+        """Read one value from the transport's headers, or from ``_meta`` where there are none.
 
         Args:
             request: The MCP request context.
@@ -289,16 +296,18 @@ class MCPProvider(BaseContextProvider["ServerRequestContext[Any, Any]"]):
         Returns:
             The value, or ``None`` when neither carrier has it.
         """
-        meta = getattr(request, "meta", None)
-        if isinstance(meta, Mapping):
-            carried = _as_header_value(meta.get(name))
-            if carried is not None:
-                return carried
         # ``ctx.request`` is ``None`` on stdio and on the in-memory transport, and the
         # transport's own request object on HTTP. Reached through ``getattr`` rather than an
         # import so this module stays independent of which transport mcp was built against.
         headers = getattr(getattr(request, "request", None), "headers", None)
-        return _read_case_insensitively(headers, name) if headers is not None else None
+        if headers is not None:
+            # Where there is a transport, it answers and ``_meta`` is not consulted. A header
+            # is what an authenticating gateway sets; ``_meta`` is part of the message body,
+            # which the client writes. Read the other way round, a client could name a
+            # different caller than the gateway had just authenticated.
+            return _read_case_insensitively(headers, name)
+        meta = getattr(request, "meta", None)
+        return _as_header_value(meta.get(name)) if isinstance(meta, Mapping) else None
 
     def render_error(self, error: Exception) -> CallToolResult:
         """Render a sentrykit refusal as a failed tool result carrying the ``_authz`` envelope.
@@ -397,8 +406,12 @@ def _effective_provider(provider: MCPProvider | None) -> MCPProvider:
         provider: An explicitly supplied provider, or ``None``.
 
     Returns:
-        The explicit provider, the installed governor's when it is a :class:`MCPProvider`,
-        or a freshly built default.
+        The explicit provider, or the installed governor's when it is a
+        :class:`MCPProvider`.
+
+    Raises:
+        ConfigurationError: If there is neither. A provider built from nothing would take
+            the caller's identity from the client's own ``_meta``, so it is never the default.
     """
     if provider is not None:
         return provider
@@ -411,7 +424,11 @@ def _effective_provider(provider: MCPProvider | None) -> MCPProvider:
     wired = governor.context_provider if governor is not None else None
     if isinstance(wired, MCPProvider):
         return wired
-    return MCPProvider(channel="agent")
+    raise ConfigurationError(
+        "no context provider: pass provider=..., or call install(context_provider=...) before "
+        "wiring the application. A provider that lets the request name its own caller has to "
+        "be chosen explicitly, never arrived at by default"
+    )
 
 
 def registered_tools(server: MCPServer) -> dict[str, Callable[..., object]]:
@@ -509,13 +526,14 @@ def _translating(shim: Callable[..., Any]) -> Callable[..., Any]:
     Returns:
         The translating wrapper, ready to register with ``server.tool()``.
     """
+    carries = _carries_envelope(shim)
     translator: Callable[..., Any]
     if inspect.iscoroutinefunction(shim):
 
         async def async_translator(**proposed: object) -> object:
             """Await the shim, converting a refusal into one mcp will let out of the body."""
             try:
-                return await shim(**proposed)
+                return _fitting(await shim(**proposed), carries)
             except SentrykitError as exc:
                 raise _ToolRefusal(exc) from exc
 
@@ -525,7 +543,7 @@ def _translating(shim: Callable[..., Any]) -> Callable[..., Any]:
         def sync_translator(**proposed: object) -> object:
             """Call the shim, converting a refusal into one mcp will let out of the body."""
             try:
-                return shim(**proposed)
+                return _fitting(shim(**proposed), carries)
             except SentrykitError as exc:
                 raise _ToolRefusal(exc) from exc
 
@@ -537,6 +555,63 @@ def _translating(shim: Callable[..., Any]) -> Callable[..., Any]:
     # callable's required parameters, and it has to survive the copy.
     translator.__signature__ = inspect.signature(shim)  # type: ignore[attr-defined]
     return translator
+
+
+def _carries_envelope(fn: Callable[..., Any]) -> bool:
+    """Whether a tool's declared return type has room for an ``_authz`` key.
+
+    mcp validates a tool's result against its return annotation *after* the tool has run. A
+    tool declared ``-> dict[str, int]`` whose result had an envelope added to it failed that
+    validation — on every call, after its side effect had already happened, which reads to a
+    model as "try again". A ``TypedDict`` passed validation and silently lost the key.
+
+    Returns:
+        True for an unannotated return and for an open mapping (``dict``, ``dict[str, Any]``,
+        ``dict[str, object]``); false for anything whose shape is spelled out.
+    """
+    target: Callable[..., Any] = fn
+    while hasattr(target, "__wrapped__"):
+        target = target.__wrapped__
+    try:
+        annotation = get_type_hints(target).get("return", Any)
+    except Exception:
+        return False
+    if annotation is Any or annotation is object or annotation is dict or annotation is Mapping:
+        return True
+    if get_origin(annotation) in (dict, Mapping, MutableMapping):
+        arguments = get_args(annotation)
+        return len(arguments) == 2 and arguments[1] in (Any, object)
+    return False
+
+
+def _fitting(result: object, carries: bool) -> object:
+    """Take the envelope back out of a result whose declared type cannot hold it.
+
+    The report is not lost: the recorder is told the result no longer speaks for itself, so
+    the middleware carries the narrowing out of band instead, as it does for a list or a
+    string.
+    """
+    if carries or not isinstance(result, MutableMapping) or ENVELOPE_KEY not in result:
+        return result
+    plain = {key: value for key, value in result.items() if key != ENVELOPE_KEY}
+    recorder = current_recorder()
+    if recorder is not None:
+        recorder.last_was_in_band = False
+    return plain
+
+
+def _reported_in_band(recorder: EnvelopeRecorder, arguments: Sequence[str]) -> bool:
+    """Whether the result already carries everything that was narrowed while producing it.
+
+    A tool can call other protected callables. The envelope inside its result describes *its
+    own* decision; an argument narrowed in one of the calls it made is on the recorder and
+    nowhere in the result. Only when the in-band envelope names every narrowed argument is
+    there nothing left to say out of band.
+    """
+    if not recorder.last_was_in_band:
+        return False
+    shown = recorder.envelope.narrowed_arguments if recorder.envelope is not None else ()
+    return set(arguments) <= set(shown)
 
 
 def governed_tool(
@@ -819,7 +894,7 @@ def _report_narrowing(provider: MCPProvider, result: HandlerResult) -> HandlerRe
     if not narrowed or not isinstance(result, dict):
         return result
     recorder = current_recorder()
-    if recorder is not None and recorder.last_was_in_band:
+    if recorder is not None and _reported_in_band(recorder, arguments):
         # The tool returned a mapping and the envelope is already inside it, where the model
         # reads it. Annotating again would say the same thing twice in two places.
         return result
