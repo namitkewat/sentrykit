@@ -7,6 +7,18 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+### Security
+
+- **A masking obligation on a permit now holds when the call is refused after the gate.** A
+  permit carrying `@obligations("redact:account")` let the call through the gate; if the
+  argument layer then refused it — nothing the caller sent survived, or a required argument
+  had no default — the refusal's audit record read its obligations from the forbid policies,
+  found none, and wrote the proposed and rejected values in clear. Affects 0.1.2 and earlier
+  for any deployment that masks by obligation rather than with `Sensitive`.
+- **A narrowed call's envelope no longer shows a sensitive argument's pattern.** The audit
+  record and a refusal body withheld it; the envelope of a call that was narrowed and went
+  ahead quoted it in the rejection's reason, at every verbosity including `summary`.
+
 ## [0.1.2] - 2026-12-19
 
 A security and correctness release. It is the result of reading the whole library against

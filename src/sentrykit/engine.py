@@ -62,7 +62,13 @@ from sentrykit.errors import (
     UnrepresentableValue,
     ValidationFailed,
 )
-from sentrykit.masking import Masker, MaskStrategyName, sensitive_fields, sensitive_paths
+from sentrykit.masking import (
+    Masker,
+    MaskStrategyName,
+    sensitive_fields,
+    sensitive_paths,
+    withhold_pattern,
+)
 from sentrykit.registry import (
     Configured,
     build_audit_sink,
@@ -670,6 +676,20 @@ class Plan:
         processed: Mapping[str, object] = self.processed
         rejected = self.rejected
         defaults_applied: Mapping[str, object] = self.defaults_applied
+        if self.settings.redaction and rejected and self.settings.verbosity == "summary":
+            # ``summary`` carries no values, but it does carry each rejection's reason, and a
+            # reason quotes the pattern. For a sensitive argument that pattern can embed the
+            # very value it fences off, so it is withheld -- as the audit record and a
+            # refusal body already do. Paid for only when something was rejected.
+            hidden = _ENVELOPE_MASKER.plan(
+                declared=sensitive_fields(self.spec.model), obligations=self.obligations
+            )
+            rejected = tuple(
+                item.model_copy(update={"reason": withhold_pattern(item.reason)})
+                if item.name in hidden
+                else item
+                for item in rejected
+            )
         if self.settings.redaction and self.settings.verbosity in ("verbose", "debug"):
             # Only the two verbosities that carry values at all, so the default ``summary``
             # never pays for introspecting the argument model.
@@ -693,6 +713,13 @@ class Plan:
             rejected = tuple(
                 item.model_copy(update={"value": redacted({item.name: item.value})[item.name]})
                 if item.value is not None
+                else item
+                for item in rejected
+            )
+            # And the pattern a sensitive argument's rejection quotes, for the reason above.
+            rejected = tuple(
+                item.model_copy(update={"reason": withhold_pattern(item.reason)})
+                if item.name in named
                 else item
                 for item in rejected
             )
@@ -1559,7 +1586,12 @@ class Governor:
                     allowed=False,
                     reason=str(error),
                     rejected=rejected,
-                    obligations=self._obligations(decision, allowed=False),
+                    # Read off the policies that decided the *gate*, which is not the same
+                    # question as whether the call ran. A permit can carry a masking
+                    # obligation and the argument layer can still refuse the call; selecting
+                    # the forbids there found none, and the values the reviewed policy said
+                    # to mask were written to the log in clear.
+                    obligations=self._obligations(decision, allowed=decision.allowed),
                     declared_sensitive=self._declared_sensitive(spec),
                     argument_types=self._argument_types(spec),
                     argument=getattr(error, "name", None),

@@ -167,3 +167,60 @@ def test_a_nan_that_reaches_the_callable_as_proposed_is_not_reported_as_narrowed
     )
 
     assert "reading" not in plan.envelope().narrowed_arguments
+
+
+# --- the same rule on a call that went ahead narrowed ----------------------------------------
+
+
+@pytest.mark.parametrize("verbosity", ["summary", "verbose", "debug"])
+def test_a_narrowed_calls_envelope_withholds_a_sensitive_arguments_pattern(verbosity: str) -> None:
+    # A refusal body withholds it; the envelope of a call that was narrowed and continued
+    # reports the same rejection and has to say no more.
+    principal = Principal(
+        id="u",
+        constraints={
+            "desk.act": ConstraintSet(
+                arguments={
+                    "account": ArgumentConstraint(
+                        pattern="ACC-SECRETSHAPE-.*", default="ACC-SECRETSHAPE-1"
+                    )
+                }
+            )
+        },
+    )
+    governor = Governor(PolicyEngine(PERMIT_ALL), Settings(verbosity=verbosity))  # type: ignore[arg-type]
+
+    plan = governor.plan(
+        ArgumentSpec.from_callable(lookup),
+        principal=principal,
+        action=ACTION,
+        proposed={"account": "ACC-MINE", "pin": 7},
+    )
+
+    envelope = plan.envelope()
+    assert envelope is not None
+    assert "account" in envelope.narrowed_arguments
+    assert "SECRETSHAPE" not in json.dumps(envelope.as_dict(), default=str)
+
+
+def test_a_narrowed_calls_envelope_keeps_the_pattern_of_an_argument_nobody_marked() -> None:
+    principal = Principal(
+        id="u",
+        constraints={
+            "desk.act": ConstraintSet(
+                arguments={"region": ArgumentConstraint(pattern="eu-.*", default="eu-west")}
+            )
+        },
+    )
+    governor = Governor(PolicyEngine(PERMIT_ALL), Settings(verbosity="verbose"))
+
+    plan = governor.plan(
+        ArgumentSpec.from_callable(search),
+        principal=principal,
+        action=ACTION,
+        proposed={"region": "us-east", "limit": 5},
+    )
+
+    envelope = plan.envelope()
+    assert envelope is not None
+    assert "eu-.*" in json.dumps(envelope.as_dict(), default=str)
