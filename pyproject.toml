@@ -42,8 +42,8 @@ flask = ["flask>=3.0"]
 # weekly, against the newest release each range admits); the ceilings are the next major. An
 # unbounded extra installs whatever is newest, including a major version nothing here has
 # ever met, and a floor that admits a release with a known vulnerability is a floor
-# somebody's resolver will land on. The locked development matrix in `pixi.toml` still pins
-# older releases than these floors; the note beside its agent dependencies says why.
+# somebody's resolver will land on. The development environments in `pixi.toml` use the same
+# ranges.
 mcp = ["mcp>=2.2,<3"]
 pydantic-ai = ["pydantic-ai>=2.44,<3"]
 web = ["sentrykit[fastapi,flask]"]
