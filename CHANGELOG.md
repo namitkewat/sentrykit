@@ -7,6 +7,82 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+## [0.1.2] - 2026-12-19
+
+A security and correctness release. It is the result of reading the whole library against
+what it claims — the enforcement core, the audit record and stores, the four framework
+boundaries, the shipped policy pack and the documentation — and fixing what did not hold,
+each fix with a test that fails on 0.1.1. No new capability is the point of it. Upgrade.
+
+Several fixes change behaviour, because the behaviour was the defect. They are listed first.
+
+### Upgrading from 0.1.1
+
+**Wiring that used to work and now raises at startup**
+
+- `protect_app`, `protect_server`, the Flask hooks and the Pydantic-AI adapters no longer
+  build a provider when none is passed and none is installed. Pass `provider=`, or call
+  `install(context_provider=...)` first.
+- `configure` and `override_action` refuse a setting name that does not exist and a value
+  that is not valid for it.
+- A policy carrying a look-alike annotation (`@constraint`, `@Constraints`, `@obligation`), a
+  ceiling naming a key twice, a template holding more than one policy, or an `entities.json`
+  entry with a key other than `uid`, `attrs` or `parents` is refused at load.
+- An `async def identify` is refused when the provider is built.
+
+**Calls that used to be allowed and are now refused**
+
+- A value a deny-set names is refused however it is spelled: `"5"` for a denied `5`, a value
+  inside a pydantic model or dataclass argument, an `Enum` member, a `UUID`.
+- Under `fail_mode="open"`, a call is allowed only when a permit matched cleanly. A permit
+  whose condition could not be evaluated refuses, and so does a request Cedar could not decide.
+- With the shipped pack: an emergency-only resource stays forbidden unless the principal holds
+  the emergency role, raised the flag and gave a justification; a delegated principal must
+  name its delegator on every call; and an entitlement, delegation or elevation with an
+  expiry is refused when the request carries no clock.
+- A value Cedar cannot read — an integer outside 64 bits, nesting past its limit — is
+  rendered exactly or refused with the new `UnrepresentableValue`. Under `fail_mode="open"`
+  such a request used to be allowed.
+
+**Who the caller is**
+
+- A string returned by `identify=` is the id of a `User`, whole, and is never parsed as a
+  Cedar uid. Return an `EntityRef` or a `Principal` to name another entity type.
+- The MCP provider reads the transport's headers and consults `_meta` only where there are
+  none.
+
+**What policy, the record and the caller see**
+
+- Parameters a web framework supplies — `Request`, `Depends(...)`, `Header()`, `Cookie()` —
+  and a method's `self` are no longer proposed arguments: not in `context.args`, not
+  constrainable, not in the audit record.
+- `context.args` and the record's `proposed` carry values coerced to the callable's declared
+  types, and a model or dataclass argument reaches policy as a record.
+- A mapping result comes back as a copy carrying `_authz`; the callable's own object is not
+  modified.
+- `str(AuthzDenied)` no longer contains policy ids or engine errors; read
+  `determining_policies` and `engine_errors`.
+- `SignatureDefaultRejected` and `UnrepresentableValue` are answered 400, where they were 500.
+  Refusal bodies honour per-action `verbosity` and `redaction`.
+- `redaction` now does what it was documented to do: sensitive arguments appear as
+  `[redacted]` in `verbose` and `debug` envelopes.
+
+**The audit log**
+
+- `JsonlAuditSink` takes an OS lock on a sidecar `<log>.lock`, so several processes can share
+  one log. `verify()` requires the log to begin at its first record; a file with its head
+  removed no longer verifies.
+- Tool-manifest filtering writes no records. A refusal caused by an engine failure is
+  recorded with the outcome `engine-error`.
+- The break-glass forbid in the pack is renamed
+  `emergency-resource-forbidden-outside-break-glass`. On Windows, `policy_set_hash` changes
+  for a policy directory with mixed-case file names.
+
+**Dependencies**
+
+- `sentrykit[mcp]` installs `mcp>=2.2,<3` and `sentrykit[pydantic-ai]` installs
+  `pydantic-ai>=2.44,<3`, which raises the minimum `pydantic-ai` to the 2.x line.
+
 ### Security
 
 - **A rule now decides about the value the callable receives.** The argument filter ran on the

@@ -37,6 +37,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import Final, NamedTuple
 
+from sentrykit import __version__
+
 #: The documentation site. The Pages workflow exports `DOCS_BASE_URL`; a release build
 #: has no such step and falls back, exactly as `docs/conf.py` does, so both builds name
 #: the same address and the two published copies of this file stay identical.
@@ -437,7 +439,11 @@ def main() -> int:
     """
     contents = read_pages()
     titles = {name: title_of(text) or name for name, text in contents.items()}
-    version = metadata.version("sentrykit")
+    # Read from the package, as `docs/conf.py` does, and not from the installed distribution's
+    # metadata. An editable install records the version it had when it was installed, so after
+    # a version bump the metadata is one release behind until something reinstalls -- and these
+    # two files would then name a different version from the HTML and PDF built beside them.
+    version = __version__
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     written: list[tuple[Path, int]] = []
