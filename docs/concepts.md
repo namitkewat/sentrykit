@@ -70,6 +70,13 @@ between the two checks. If something did — a validator that alters a value eac
 or a policy default that validates into something its own rule refuses — the call is refused
 with `ArgumentRejected` rather than run, under either `arg_handling`.
 
+Where a policy that permitted the call declares a [budget](policies.md#budgets), one more
+thing happens after step 4 and before the callable runs: the call is **counted**. It comes
+last so that what is counted is what will happen — a call some other step refuses spends
+nothing, and an argument that was narrowed is summed at the value it was narrowed to. A call
+the budget has no room for is refused with `BudgetExceeded`. A policy set that declares no
+budget skips this entirely.
+
 `Governor.plan()` performs steps 1–4 and `Governor.invoke()` performs 5–6. They are separate
 so a decision can be reached *without* performing the side effect — which is what tool-manifest
 filtering needs in order to decide whether a model should even be shown a tool.
@@ -306,6 +313,7 @@ the call may happen, and the argument layer decides what it may carry.
 | `DefaultUnavailable` | A required argument has neither a supplied value nor a default. |
 | `SignatureDefaultRejected` | Nothing the caller supplied for a governed argument survived, no policy default applies, and the callable's own default is refused by the rule too. |
 | `ValidationFailed` | The final argument set failed the callable's model. Carries pydantic's structured errors. |
+| `BudgetExceeded` | A policy permitted the call, its arguments were decided, and a [budget](policies.md#budgets) the permit declares has no room left for it. Carries `retry_after_seconds`, and nothing about what was spent. |
 | `ReservedKey` | Supplied data spelled one of Cedar's reserved `__` keys. Refused under either fail mode. |
 | `UnrepresentableValue` | Supplied data has no form Cedar can read: nested too deeply, containing itself, or not well-formed Unicode. Refused under either fail mode. |
 | `AuditUnavailable` | The audit sink refused a record for a call that was being allowed. Under `fail_mode="closed"` the call is refused. |
@@ -355,6 +363,12 @@ The last row has one exception. An [argument ceiling](policies.md#argument-ceili
 through the permit that declares it, so a ceiling whose permit failed to evaluate does not
 apply — the call would proceed on some other permit without the bound. A governor whose
 policy set declares any ceiling therefore refuses an engine failure under either fail mode.
+
+A [budget](policies.md#budgets) binds the same way and gets the same answer: a governor
+whose policy set declares any budget refuses a failed evaluation under either fail mode. A
+*counter store* that cannot be reached is a different failure — the policies evaluated, and
+the count could not be consulted — and `fail_mode` does arbitrate that one: `closed` refuses
+the call, and `open` lets it through with the budget recorded as not charged.
 
 `fail_mode="open"` exists to tolerate *operator* error — a policy that will not evaluate
 should not take an application down with it. It is not a tolerance for caller input, which is

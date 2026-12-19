@@ -144,10 +144,11 @@ class FastAPIProvider(BaseContextProvider[Request]):
 
         Returns:
             The response, at the status
-            :func:`~sentrykit.integrations.base.status_for` maps the error to.
+            :func:`~sentrykit.integrations.base.status_for` maps the error to. A refusal over
+            a budget is a 429 carrying ``Retry-After``.
         """
         status, body = self.error_response(error)
-        return JSONResponse(body, status_code=status)
+        return JSONResponse(body, status_code=status, headers=self.error_headers(error) or None)
 
 
 def _effective_provider(provider: FastAPIProvider | None) -> FastAPIProvider:

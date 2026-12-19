@@ -54,9 +54,10 @@ a time-boxed grant is a rule and a piece of data at the same time.
 
 ## Starters are copied, never loaded
 
-Two things the pack cannot ship as policy, because each has to name something only the host
-knows: a permit for the admin actions names the host's admin role, and an argument ceiling
-names the arguments of the host's callables. They ship as *starters* instead — complete,
+Three things the pack cannot ship as policy, because each has to name something only the host
+knows: a permit for the admin actions names the host's admin role, an argument ceiling names
+the arguments of the host's callables, and a budget names the host's own actions and the
+argument it sums. They ship as *starters* instead — complete,
 valid, commented Cedar files under ``pack/starters/`` that a host copies into its own
 reviewed directory and edits. :data:`STARTERS` lists them and :func:`pack_starter` reads one;
 no policy source ever loads one, and every name a host must replace is a placeholder that
@@ -402,6 +403,15 @@ STARTERS: Final[Mapping[str, PackStarter]] = {
             "may pass, which a principal's grant can only narrow."
         ),
         policy_ids=("search-ceiling", "write-ceiling"),
+    ),
+    "budgets": PackStarter(
+        name="budgets",
+        file=f"budgets{STARTER_SUFFIX}",
+        summary=(
+            "Budgets for a write-like and a search-like action: how much of an argument, "
+            "or how many calls, may be spent in a window."
+        ),
+        policy_ids=("write-daily-budget", "search-rate-budget"),
     ),
 }
 """Every shipped starter, keyed by name.

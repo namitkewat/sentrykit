@@ -280,6 +280,7 @@ override_action("tool.search_orders", arg_handling="strict")
 | `audit_unauthenticated` | bool | Record a call refused for having no principal at all |
 | `audit_unauthenticated_limit` | a whole number of at least 1, or unset | The most such records written per action in any sixty seconds, per process; the rest are counted on the next record — see [limiting those records](audit.md#limiting-records-of-calls-with-no-principal) |
 | `audit_completion` | `off` / `failures` / `all` | Write a second record saying whether an allowed call returned or raised — see [whether the call ran to the end](audit.md#whether-the-call-ran-to-the-end) |
+| `counter_store` | a DSN such as `sqlite://./var/sentrykit.db`, or unset | Where [declared budgets](policies.md#budgets) are counted. Unset by default, and required once a policy declares a budget — see [the counter store](plugins.md#the-counter-store) |
 
 ## Skip step 1 entirely
 

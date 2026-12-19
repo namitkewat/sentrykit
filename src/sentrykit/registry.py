@@ -2,8 +2,9 @@
 
 Four pieces, everywhere: a `Protocol` contract, a name-keyed registry, an in-process
 ``register_*`` decorator, and ``importlib.metadata`` entry-point discovery — the same set
-for policy sources, grant stores, audit sinks and framework context providers. Adding
-a sink and adding a framework are the same shape of task, and the core imports neither.
+for policy sources, grant stores, audit sinks, counter stores and framework context
+providers. Adding a sink and adding a framework are the same shape of task, and the core
+imports neither.
 
 **Built-ins register through the decorator a third party would use.** They are not special-
 cased anywhere; ``jsonl`` reaches the registry by exactly the path ``sentrykit-splunk`` would.
@@ -38,6 +39,7 @@ from sentrykit.errors import ConfigurationError
 from sentrykit.stores.base import (
     AuditSink,
     ContextProvider,
+    CounterStore,
     GrantStore,
     PolicySource,
 )
@@ -53,12 +55,14 @@ __all__ = [
     "available",
     "build_audit_sink",
     "build_context_provider",
+    "build_counter_store",
     "build_grant_store",
     "build_policy_source",
     "clear_registry",
     "parse_dsn",
     "register_audit_sink",
     "register_context_provider",
+    "register_counter_store",
     "register_grant_store",
     "register_policy_source",
     "registrations",
@@ -66,13 +70,15 @@ __all__ = [
     "resolve",
 ]
 
-PluginKind = Literal["policy_source", "grant_store", "audit_sink", "context_provider"]
-"""The four extension points."""
+PluginKind = Literal[
+    "policy_source", "grant_store", "audit_sink", "context_provider", "counter_store"
+]
+"""The five extension points."""
 
 Configured: TypeAlias = "str | object | Sequence[str | object]"
 """How a backend can be named: a DSN, a built backend, or a sequence mixing the two.
 
-Deliberately not narrowed to each Protocol. The four ``build_*`` functions share one
+Deliberately not narrowed to each Protocol. The ``build_*`` functions share one
 normalization path, and a caller who passes something that satisfies no contract gets a
 :class:`~sentrykit.errors.ConfigurationError` naming the protocol it failed — which is a
 better error than a type checker's, and the only one available to a host wiring itself from a
@@ -84,6 +90,7 @@ ENTRY_POINT_GROUPS: Final[Mapping[PluginKind, str]] = {
     "grant_store": "sentrykit.grant_stores",
     "audit_sink": "sentrykit.audit_sinks",
     "context_provider": "sentrykit.context_providers",
+    "counter_store": "sentrykit.counter_stores",
 }
 """Entry-point group per kind. A third-party package publishes into one of these."""
 
@@ -276,10 +283,18 @@ def register_context_provider(name: str) -> Callable[[type[T]], type[T]]:
     return _register("context_provider", name)
 
 
-def _register(kind: PluginKind, name: str) -> Callable[[type[T]], type[T]]:
-    """Build the decorator the four public ``register_*`` functions return.
+def register_counter_store(name: str) -> Callable[[type[T]], type[T]]:
+    """Register a :class:`~sentrykit.stores.base.CounterStore` under a DSN scheme.
 
-    One implementation for all four kinds, because adding a sink and adding a framework are
+    See :func:`register_policy_source` for the contract.
+    """
+    return _register("counter_store", name)
+
+
+def _register(kind: PluginKind, name: str) -> Callable[[type[T]], type[T]]:
+    """Build the decorator the public ``register_*`` functions return.
+
+    One implementation for every kind, because adding a sink and adding a framework are
     meant to be the same task -- if the registration paths diverged, they would not be.
 
     Args:
@@ -499,7 +514,7 @@ def build_audit_sink(dsn: Configured | None) -> AuditSink | None:
 
 
 def build_context_provider(dsn: Configured | None) -> ContextProvider | None:
-    """Build a framework context provider. Phases 3 and 4 supply the implementations.
+    """Build a framework context provider.
 
     Args:
         dsn: One DSN, several, or ``None``.
@@ -523,6 +538,34 @@ def build_context_provider(dsn: Configured | None) -> ContextProvider | None:
         )
     resolved = _resolve("context_provider", addresses[0], ContextProvider, "ContextProvider")
     return cast("ContextProvider", resolved)
+
+
+def build_counter_store(dsn: Configured | None) -> CounterStore | None:
+    """Build the counter store budgets are charged against.
+
+    Args:
+        dsn: One DSN (``"sqlite://./var/counters.db"``), an already-built store, or ``None``.
+
+    Returns:
+        The store, or ``None`` when none was configured.
+
+    Raises:
+        ConfigurationError: If a scheme is unknown, a backend rejects its DSN, or more than
+            one store was given.
+    """
+    addresses = _addresses(dsn)
+    if not addresses:
+        return None
+    if len(addresses) > 1:
+        # No composite, on purpose. A call is charged against every budget that applies or
+        # against none, and that cannot be promised across two stores: the first would have
+        # been spent by the time the second said no.
+        raise ConfigurationError(
+            f"only one counter store can be configured, but {len(addresses)} were given: "
+            f"{', '.join(str(address) for address in addresses)}"
+        )
+    resolved = _resolve("counter_store", addresses[0], CounterStore, "CounterStore")
+    return cast("CounterStore", resolved)
 
 
 def discovered(kind: PluginKind) -> Iterable[RegisteredPlugin]:

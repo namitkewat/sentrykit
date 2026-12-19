@@ -915,3 +915,69 @@ def test_every_line_the_cli_prints_is_ascii() -> None:
                 offenders.append((inner.lineno, inner.value))
 
     assert offenders == []
+
+
+# --- a policy set that declares a budget ---------------------------------------------------
+
+BUDGETED = """
+@id("search-rate")
+@budget("{\\"limit\\": 20, \\"per\\": \\"minute\\"}")
+permit (principal, action == Action::"orders.search", resource);
+"""
+"""A permit with a budget, beside the admin policy: the set the service would load."""
+
+
+def test_an_admin_command_over_a_budgeted_policy_set_needs_a_counter_store(
+    store: InMemoryGrantStore,
+    sink: InMemoryAuditSink,
+    policy_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SENTRYKIT_COUNTER_STORE", raising=False)
+    (policy_dir / "budgets.cedar").write_text(BUDGETED, encoding="utf-8")
+
+    code = main(admin_argv(policy_dir, "grant", str(ANA), "--role", "oncall"))
+
+    assert code == EXIT_FAILED
+    assert "no counter store is wired" in capsys.readouterr().err
+    assert store.grants_for(ANA) == ()
+    assert sink.records == ()
+
+
+def test_an_admin_command_takes_the_counter_store_as_an_option(
+    store: InMemoryGrantStore,
+    sink: InMemoryAuditSink,
+    policy_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SENTRYKIT_COUNTER_STORE", raising=False)
+    (policy_dir / "budgets.cedar").write_text(BUDGETED, encoding="utf-8")
+
+    code = main(
+        admin_argv(policy_dir, "grant", str(ANA), "--role", "oncall", "--counters", "memory://")
+    )
+
+    out = capsys.readouterr().out
+    assert code == EXIT_OK, out
+    assert [(record.spec.kind, record.spec.subject) for record in store.grants_for(ANA)] == [
+        ("role", "oncall")
+    ]
+    assert kinds(sink.records) == [("decision", "allowed"), ("mutation", "granted")]
+
+
+def test_an_admin_command_reads_the_counter_store_from_the_environment(
+    store: InMemoryGrantStore,
+    sink: InMemoryAuditSink,
+    policy_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SENTRYKIT_COUNTER_STORE", "memory://")
+    (policy_dir / "budgets.cedar").write_text(BUDGETED, encoding="utf-8")
+
+    code = main(admin_argv(policy_dir, "grant", str(ANA), "--role", "oncall"))
+
+    assert code == EXIT_OK, capsys.readouterr().out
+    assert len(store.grants_for(ANA)) == 1

@@ -71,6 +71,10 @@ jsonl = "sentrykit.stores.jsonl:JsonlAuditSink"
 memory = "sentrykit.stores.memory:InMemoryAuditSink"
 sqlite = "sentrykit.stores.sqlite:SqliteAuditSink"
 
+[project.entry-points."sentrykit.counter_stores"]
+memory = "sentrykit.stores.memory:InMemoryCounterStore"
+sqlite = "sentrykit.stores.sqlite:SqliteCounterStore"
+
 [project.entry-points."sentrykit.context_providers"]
 fastapi = "sentrykit.integrations.fastapi:FastAPIProvider"
 flask = "sentrykit.integrations.flask:FlaskProvider"

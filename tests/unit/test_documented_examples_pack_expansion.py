@@ -426,7 +426,9 @@ def test_the_channel_table_names_what_an_agent_boundary_establishes(
 def test_the_starter_table_lists_exactly_the_starters_that_ship(page: str) -> None:
     for name in STARTERS:
         assert says(page, f"| `{name}` |"), name
-    rows = re.findall(r"^\| `([a-z-]+)` \| (?:Who may|A ceiling)", PAGE.read_text("utf-8"), re.M)
+    rows = re.findall(
+        r"^\| `([a-z-]+)` \| (?:Who may|A ceiling|How much)", PAGE.read_text("utf-8"), re.M
+    )
     assert rows == list(STARTERS)
 
 

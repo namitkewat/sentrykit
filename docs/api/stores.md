@@ -1,7 +1,7 @@
 # Stores
 
-Three contracts — policy source, grant store, audit sink — and the reference backends that
-implement them. A third-party backend registers through the same entry-point groups and is
+Four contracts — policy source, grant store, audit sink, counter store — and the reference
+backends that implement them. A third-party backend registers through the same entry-point groups and is
 indistinguishable from the ones below; see [plugins](../plugins.md).
 
 ## `sentrykit.stores`

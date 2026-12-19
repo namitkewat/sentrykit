@@ -56,9 +56,10 @@ record = sink.records[-1]
 | Identity | `record_id`, `sequence`, `timestamp`, `invocation_id`, `kind`, `detail` | `invocation_id` is shared with the Cedar result, the `_authz` envelope and the operational logs, so the three cross-reference by id and never by copying payloads. `kind` is `decision`, `mutation`, or `completion` for the [second record](#whether-the-call-ran-to-the-end) of a call that was allowed. `detail` is `full` unless the action was configured to keep a [compact](#how-much-a-record-keeps) record. |
 | Principal | `principal` (a `PrincipalSnapshot`: uid, roles, parents, attributes, constraints) | A **snapshot**, not a reference. Roles get revoked and attributes get corrected; a record that merely pointed at a principal would silently start describing a different one. |
 | Request | `action`, `resource`, `callable_name`, `channel`, `environment` | |
-| Outcome | `decision`, `outcome`, `reason`, `error_type`, `duration_ms` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, `engine-error` for a refusal because a policy could not be evaluated, and `unauthenticated` for a call refused because it had no principal, written only [where you ask for it](#a-call-with-no-principal). All are denials to the caller and completely different events to an auditor. `error_type` and `duration_ms` belong to a [completion record](#whether-the-call-ran-to-the-end), whose outcome is `completed` or `raised`, and are absent from every other record. |
+| Outcome | `decision`, `outcome`, `reason`, `error_type`, `duration_ms` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, `budget-exceeded` for a call that was permitted and over a [declared budget](#budgets), `engine-error` for a refusal because a policy could not be evaluated, and `unauthenticated` for a call refused because it had no principal, written only [where you ask for it](#a-call-with-no-principal). All are denials to the caller and completely different events to an auditor. `error_type` and `duration_ms` belong to a [completion record](#whether-the-call-ran-to-the-end), whose outcome is `completed` or `raised`, and are absent from every other record. |
 | Arguments | `proposed`, `processed`, `rejected`, `defaults_applied`, `signature_defaults` | What was asked for, what the policy decided and passed, what it refused and why. A narrowed call is recorded as completely as a refused one, because "it ran, with these arguments rather than those" is a different fact from "it ran". `signature_defaults` names the governed parameters the *callable's* own default filled — policy checked that value and accepted it, and `processed` does not carry it, so the two sources stay distinguishable. |
 | Policy | `obligations`, `determining_policies`, `provenance`, `policy_set_hash`, `engine_errors` | `policy_set_hash` pins the logic so a decision replays; `provenance` says which source and which artifact each determining policy came from. |
+| Budgets | `budgets` | What the call spent from each [declared budget](#budgets) it was counted against, or which budget had no room for it. Absent from a record whose call met no budget. |
 | Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write`, `skipped_since_last_write`, `limited_since_last_write` | `verify_chain` recomputes `record_hash` over the whole record, then checks `prev_hash` and `sequence` against the record before. `masked` says which fields were masked and how. The last three are what the chain cannot tell you: how many records were built and then refused by the sink before this one landed, how many decisions were [left out on purpose](#a-skipped-decision-is-admitted), and how many records of a call with no principal a [limit](#limiting-records-of-calls-with-no-principal) left unwritten. |
 
 For the call above:
@@ -123,6 +124,56 @@ determining policies and no protected callable, so nothing declares which of its
 sensitive, and an `attribute` grant's value and the constraint it carries reach the sink as
 written. Keep that in mind when choosing who can read the audit store, and do not carry a
 secret in a principal's attributes.
+
+### Budgets
+
+A call that a [budget](policies.md#budgets) applies to carries a `budgets` field: one small
+mapping per budget, every value text. For three refunds against a limit of 500 a day — 300,
+200, and a third that does not fit:
+
+```python
+record.outcome, record.budgets
+# ('allowed', ({'policy': 'refunds-daily', 'status': 'charged', 'limit': '500',
+#               'window': '86400', 'window_start': '1797638400', 'scope': 'principal',
+#               'of': 'amount', 'charged': '300', 'used': '300'},))
+# ('allowed', ({'policy': 'refunds-daily', 'status': 'charged', 'limit': '500',
+#               'window': '86400', 'window_start': '1797638400', 'scope': 'principal',
+#               'of': 'amount', 'charged': '200', 'used': '500'},))
+# ('budget-exceeded', ({'policy': 'refunds-daily', 'status': 'exhausted', 'limit': '500',
+#                       'window': '86400', 'window_start': '1797638400',
+#                       'scope': 'principal', 'of': 'amount', 'used': '500'},))
+```
+
+| Key | Holds |
+| --- | --- |
+| `policy` | The id of the policy that declares the budget, which is what the count is kept under. |
+| `status` | `charged` on a call that was allowed. `exhausted` on a `budget-exceeded` refusal, which lists only the budgets with no room. `not-charged` where the counter store failed and the call went ahead under `fail_mode="open"`; the failure itself is in `engine_errors`. |
+| `charged` | What this call spent: `1` for a budget that counts calls, the argument's value for one that sums. Present only when `status` is `charged`. |
+| `used` | The window's usage: after this call when it was charged, as it stood when it was refused. Absent when the store could not say. |
+| `limit`, `window`, `window_start` | The limit, the window's length in seconds, and the second the window began, since the epoch. |
+| `scope`, `of` | Whose budget it is, `principal` or `everyone`, and the argument it sums. `of` is absent from a budget that counts calls. |
+
+Numbers are written as text so that a usage is read back as the digits that were summed and
+never re-rounded by a JSON reader.
+
+The only argument value in the field is the amount charged. Where the argument a budget sums
+is [sensitive](#masking-runs-before-the-write) — marked `Sensitive`, or named by a masking
+obligation — `charged` is masked exactly as the argument is, so the two digests are the same
+digest, and `used` is masked with it: a usage is a running sum of amounts, and the difference
+between two records is one of them. The limit, the window and the policy id stay readable.
+
+The field follows the rule the other optional fields follow. A record whose call met no
+budget has no `budgets` key at all, in the line the sink writes and in what `record_hash`
+covers, so a log written by a deployment with no budget is the log it always was and one
+written before the field existed still verifies. Where the field is present it is inside the
+hash: changing a charge, stripping the field, or adding one to a record that had none breaks
+verification.
+
+A refused call spends nothing, so a `budget-exceeded` record says what the window held and
+not what was asked for; the amount that was refused is in `proposed`. Under
+`audit_scope="exceptions"` an allowed call that was charged cleanly is left out like any
+other clean allow — the count is still in the counter store — while a refusal, and a call
+whose budget could not be charged, are written.
 
 ### What a record holds when an argument is not JSON
 
@@ -776,9 +827,10 @@ exclusive.
 | denied | 3 |
 ```
 
-`allow`/`deny` is the wrong axis for a report. It folds eight materially different refusals —
+`allow`/`deny` is the wrong axis for a report. It folds nine materially different refusals —
 `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`,
-`validation-failed`, `arguments-rejected`, `engine-error`, `unauthenticated` — into one bucket,
+`validation-failed`, `arguments-rejected`, `budget-exceeded`, `engine-error`, `unauthenticated` —
+into one bucket,
 and both admin mutations (`granted`, `revoked`) into the other. An auditor asking "how often did a call fail validation" could
 never get that back out. Mutations get their own section for the same reason.
 

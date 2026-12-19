@@ -1,8 +1,9 @@
 # Plugins & extensions
 
 Everything sentrykit talks to on the outside is a plugin: where policies come from, where
-grants live, where audit records go, and how a framework establishes context. All four use
-the same four pieces, so *add a sink* and *add a framework* are the same shape of task.
+grants live, where audit records go, where budgets are counted, and how a framework
+establishes context. All five use the same four pieces, so *add a sink* and *add a framework*
+are the same shape of task.
 
 1. A `Protocol` contract in `sentrykit.stores.base`.
 2. A name, which doubles as a DSN scheme.
@@ -13,14 +14,18 @@ The built-in backends use exactly this path. There is no privileged import for t
 there were, "built-in and third-party are indistinguishable to the core" would be a slogan
 rather than a property.
 
-## The four extension points
+## The five extension points
 
 | Kind | Protocol | Entry-point group | Ships with |
 | --- | --- | --- | --- |
 | Policy source | `PolicySource` | `sentrykit.policy_sources` | `file`, `pack` |
 | Grant store | `GrantStore` | `sentrykit.grant_stores` | `jsonfile`, `memory`, `sqlite` |
 | Audit sink | `AuditSink` | `sentrykit.audit_sinks` | `jsonl`, `memory`, `sqlite` |
+| Counter store | `CounterStore` | `sentrykit.counter_stores` | `memory`, `sqlite` |
 | Context provider | `ContextProvider` | `sentrykit.context_providers` | `fastapi`, `flask`, `mcp`, `pydantic-ai` |
+
+A counter store is needed only where a policy declares a [budget](policies.md#budgets), and
+it is required there. See [The counter store](#the-counter-store).
 
 ## Addressing a backend: the DSN
 
@@ -38,8 +43,8 @@ The scheme selects the backend; everything after it is that backend's business.
 "jsonl://./var/audit.jsonl?fsync=true"   # durable append-only log
 "jsonl://./var/audit.jsonl?rotate=64MB"  # ... cut into segments, one chain across them
 "jsonfile://./var/grants.json"           # durable grant store, shared across processes
-"sqlite://./var/sentrykit.db"            # audit sink or grant store, for several workers
-"memory://"                              # in-process grant store
+"sqlite://./var/sentrykit.db"            # audit sink, grant store or counter store, for several workers
+"memory://"                              # in-process grant store, audit sink or counter store
 "memory://tenant-a"                      # ... with a namespace, for routed composites
 ```
 
@@ -89,6 +94,7 @@ assert sink.records          # the test still holds the reference
 | `PolicySource` | **Union.** Policies are concatenated in a fixed order and declared ids are namespaced `<source>/<id>`. There is deliberately **no source precedence** — an override is a Cedar `forbid`, and forbid always wins, so ordering cannot change a decision. |
 | `GrantStore` | **Merge by precedence** (earlier stores win per field; roles and parents union) *or* **route by namespace** when every member declares one. |
 | `AuditSink` | **Fan out.** `?on_error=primary-durable` (default) requires the first sink to succeed and logs the rest's failures; `?on_error=all-or-nothing` reports any failure. |
+| `CounterStore` | **They do not.** Exactly one is wired, as for a context provider: a call is charged against every budget that applies or against none, and that cannot be promised across two stores. A list is a `ConfigurationError`. |
 
 ## The JSONL audit sink
 
@@ -214,10 +220,91 @@ from the **end** leave nothing behind, with or without rotation, which is why
 [the last record's hash](audit.md#what-the-chain-detects-and-the-one-thing-it-cannot) belongs
 outside the log too.
 
+## The counter store
+
+A [budget](policies.md#budgets) is declared in a policy file and counted in a counter store.
+It is the one store a decision *writes*: one small update for each call a budget applies to.
+
+```python
+install(policy_source="file://./policies", counters="sqlite://./var/sentrykit.db")
+```
+
+`counters=` takes a DSN or a built instance, and defaults to the `counter_store` setting,
+`SENTRYKIT_COUNTER_STORE`. Nothing else is assumed. A policy set that declares a budget with
+no counter store wired is a `ConfigurationError` when the governor is built, because the only
+store that could be made from nothing lives in one process, and a deployment with four
+workers would then allow every budget four times.
+
+| DSN | Counts | For |
+| --- | --- | --- |
+| `memory://` | in this process, until it exits | A test, an example, a service that is one process. **Each worker process holds its own**, so behind a server that runs several it multiplies every budget by the number of workers. |
+| `sqlite://path` | in a SQLite database on local disk | Several worker processes on one host. Options are `synchronous=full` or `normal` and `timeout=`, as for the [other SQLite backends](#the-sqlite-backends), and the file may be the one the audit sink and the grant store use. |
+
+Instances that share no disk — containers behind a load balancer, serverless functions —
+need a counter store the host supplies, over whatever they do share. The contract is two
+methods:
+
+```python
+from collections.abc import Sequence
+from datetime import datetime
+from decimal import Decimal
+
+from sentrykit.budgets import BudgetCharge, ChargeResult, spend
+
+
+class OurCounterStore:
+    name = "ours"
+
+    @classmethod
+    def from_dsn(cls, dsn) -> "OurCounterStore": ...
+
+    def charge(self, charges: Sequence[BudgetCharge], *, now: datetime) -> ChargeResult:
+        """Spend every charge, or none of them."""
+
+    def usage(self, charges: Sequence[BudgetCharge]) -> tuple[Decimal, ...]:
+        """Read each window's usage, changing nothing."""
+```
+
+A `BudgetCharge` is everything a store needs and nothing it has to work out: `key` (the id of
+the declaring policy), `subject` (a principal's uid, or `*` for a shared budget),
+`window_start` and `window_seconds`, `limit` and `amount`. A store keeps one number for each
+`(key, subject, window_start)`. The engine has already decided which budgets apply, which
+window the call falls in and how much it spends.
+
+What a store owes is **atomicity**. `charge` applies a line only if that window's usage plus
+the amount does not exceed the limit, applies all the lines only if every one can be applied,
+and does the reading, the comparing and the writing as one step no other charge can
+interleave with — across every process sharing the store. Two calls racing for the last unit
+of a budget must not both be told it was theirs. It returns `ChargeResult(charged, usage)`:
+whether the lines were applied, and each window's usage, including this call when they were
+and as it stood when they were not.
+
+Three smaller rules:
+
+- **Add with `spend`.** Usage is a decimal number, and `sentrykit.budgets.spend` is the exact
+  sum every backend makes. Keep the number as text or as a decimal type, never as a binary
+  float.
+- **Drop a window once it is over.** A window has ended when `window_start + window_seconds`
+  is at or before `now`. Nothing reads it again.
+- **Raise when the store cannot be read or written, whatever the exception.** The engine
+  treats anything raised as an engine failure, which
+  [`fail_mode`](policies.md#when-the-counter-store-fails) arbitrates. A failure must never be
+  reported as "no room", and a usage that cannot be read must never be reported as zero. The
+  shipped stores raise `CounterUnavailable`.
+
+Register it like any other backend, under the `sentrykit.counter_stores` entry-point group or
+with `register_counter_store` from `sentrykit.registry`:
+
+```toml
+[project.entry-points."sentrykit.counter_stores"]
+ours = "ourpackage.counters:OurCounterStore"
+```
+
 ## The SQLite backends
 
-`sqlite://` names two backends, an audit sink and a grant store, built on the standard
-library's `sqlite3` and nothing else. They are for **several worker processes on one host**,
+`sqlite://` names three backends, an audit sink, a grant store and a
+[counter store](#the-counter-store), built on the standard library's `sqlite3` and nothing
+else. What follows is about the first two. They are for **several worker processes on one host**,
 which is where the file backends stop: `jsonl://` coordinates its writers with an advisory
 lock beside the log, and `jsonfile://` replaces a whole document, so two processes granting at
 the same moment can lose one of the grants.
@@ -237,8 +324,8 @@ drive path. That is not SQLAlchemy's convention, in which three slashes mean a r
 
 | Option | On | Meaning |
 | --- | --- | --- |
-| `synchronous=full` or `normal` | sink | Whether a commit is forced to disk before the write is acknowledged. `full` is the default. |
-| `timeout=10` | both | Seconds a write waits for another writer before it fails. |
+| `synchronous=full` or `normal` | sink, counter store | Whether a commit is forced to disk before the write is acknowledged. `full` is the default. |
+| `timeout=10` | all three | Seconds a write waits for another writer before it fails. |
 | `name=`, `namespace=` | store | As for `jsonfile://`: a name for provenance, a namespace for a routed composite. |
 
 **The database orders the chain.** The sink's `exclusive()` is `BEGIN IMMEDIATE` followed by
@@ -255,6 +342,11 @@ does, so expiry, revocation and the checks a grant must pass at the write are th
 in all three. Grants are held in memory in each process and re-read when a change counter in
 the database moves, which costs a decision one single-row read when nothing has changed. A
 row changed by hand moves the counter too, so a running process sees it.
+
+**A budget charge is one transaction.** The counter store takes the write lock, reads the
+usage of every budget the call is counted against, and writes all of them or none before it
+commits. However many workers charge at once, a budget of `M` admits `M` and refuses the
+rest. Windows that have ended are deleted in the same transaction.
 
 **Durability.** A record is committed before `write()` returns, and under the default
 `synchronous=full` the commit is forced to disk first, so an acknowledged record survives a
@@ -386,6 +478,7 @@ from sentrykit import available
 available("audit_sink")     # ('jsonl', 'memory', 'sqlite')
 available("grant_store")    # ('jsonfile', 'memory', 'sqlite')
 available("policy_source")  # ('file', 'pack')
+available("counter_store")  # ('memory', 'sqlite')
 ```
 
 An unknown scheme raises `ConfigurationError` naming what *is* available, and every built
@@ -412,6 +505,10 @@ you start the process, not when an auditor runs a report.
   [argument ceiling](policies.md#argument-ceilings) a policy declares and raises
   `ConfigurationError` on a malformed one, so a source that builds its bundle that way fails at
   load rather than serving a bound that silently enforces nothing.
+- **A counter store is handed finished charges.** Which budgets apply, which window a call
+  falls in and how much it spends are settled before `charge` is called, so a store holds no
+  policy. What it must supply is the atomic step, described under
+  [The counter store](#the-counter-store).
 - **A grant store returns materialized principals.** Expired and revoked grants are excluded
   by the store, so the decision path never reasons about grant lifecycles.
 - **A grant store refuses what it could not honour.** `grant()` raises `ConfigurationError` on

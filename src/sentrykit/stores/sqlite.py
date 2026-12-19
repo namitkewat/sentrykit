@@ -1,7 +1,9 @@
-"""SQLite backends: an audit sink whose database orders the chain, and a grant store.
+"""SQLite backends: an audit sink whose database orders the chain, a grant store, and a
+counter store.
 
-Both are built on the standard library's :mod:`sqlite3` and nothing else, and both exist for
-the deployment the file-backed stores stop short of: **several worker processes on one host**.
+All are built on the standard library's :mod:`sqlite3` and nothing else, and all exist for
+the deployment the file-backed and in-memory stores stop short of: **several worker processes
+on one host**.
 :class:`~sentrykit.stores.jsonl.JsonlAuditSink` coordinates its writers with an advisory lock
 beside the log, and :class:`~sentrykit.stores.jsonfile.JsonFileGrantStore` replaces a whole
 document and can lose one of two concurrent grants. Here the database does the ordering:
@@ -32,11 +34,16 @@ document and can lose one of two concurrent grants. Here the database does the o
 * **Nothing torn to repair.** An append interrupted by a crash is rolled back by SQLite's
   journal the next time the file is opened, so there is no half-written record to set aside.
 
-One database file may hold both the audit table and the grant tables; each object creates
-only its own tables, and ``PRAGMA user_version`` versions the file as a whole. While it is
-open in write-ahead mode the database is three files — the one named, plus ``-wal`` and
-``-shm`` beside it — so it is copied with SQLite's backup command, or after every writer has
-closed it, never by copying the named file alone.
+The counter store rests on the first of those points alone. A budget charge is a read, a
+comparison and a write, and :meth:`SqliteCounterStore.charge` makes all three inside one
+``BEGIN IMMEDIATE`` transaction, so two workers racing for the last unit of a budget are
+ordered by the database and exactly one of them is told it has room.
+
+One database file may hold the audit table, the grant tables and the counter table; each
+object creates only its own tables, and ``PRAGMA user_version`` versions the file as a whole.
+While it is open in write-ahead mode the database is three files — the one named, plus
+``-wal`` and ``-shm`` beside it — so it is copied with SQLite's backup command, or after every
+writer has closed it, never by copying the named file alone.
 
 Two limits, stated here because they are easy to assume away. This is a **local file**: the
 locking that orders writers is the operating system's, and it is not reliable on a network
@@ -57,6 +64,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Final, Literal, NamedTuple, TypeVar
 
@@ -67,10 +75,11 @@ from sentrykit.audit import (
     canonical_json,
     verify_chain,
 )
+from sentrykit.budgets import BudgetCharge, ChargeResult, decimal_text, spend
 from sentrykit.cedar import Entity, EntityRef
 from sentrykit.context import Principal
-from sentrykit.errors import AuditUnavailable, ConfigurationError
-from sentrykit.registry import DSN
+from sentrykit.errors import AuditUnavailable, ConfigurationError, CounterUnavailable
+from sentrykit.registry import DSN, register_counter_store
 from sentrykit.stores.base import AuditWindow, GrantRecord, GrantSpec
 
 # The two decoders the JSON grant store reads its document with. Imported rather than
@@ -78,7 +87,13 @@ from sentrykit.stores.base import AuditWindow, GrantRecord, GrantSpec
 from sentrykit.stores.jsonfile import _decode_entities, _decode_grants
 from sentrykit.stores.memory import InMemoryGrantStore, check_grant
 
-__all__ = ["SCHEMA_VERSION", "SqliteAuditSink", "SqliteGrantStore", "Synchronous"]
+__all__ = [
+    "SCHEMA_VERSION",
+    "SqliteAuditSink",
+    "SqliteCounterStore",
+    "SqliteGrantStore",
+    "Synchronous",
+]
 
 _LOGGER: Final = logging.getLogger("sentrykit.stores.sqlite")
 
@@ -1510,3 +1525,284 @@ def _revision(connection: sqlite3.Connection) -> int | None:
     """
     row = connection.execute("SELECT revision FROM grant_changes WHERE id = 1").fetchone()
     return int(row[0]) if row is not None and isinstance(row[0], int) else None
+
+
+# --- the counter store --------------------------------------------------------------------
+
+_COUNTER_SCHEMA: Final[Mapping[str, str]] = {
+    "budget_counters": """
+        CREATE TABLE budget_counters (
+            budget TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            window_start INTEGER NOT NULL,
+            window_end INTEGER NOT NULL,
+            used TEXT NOT NULL,
+            PRIMARY KEY (budget, subject, window_start)
+        ) WITHOUT ROWID
+    """,
+    "budget_counters_by_end": """
+        CREATE INDEX budget_counters_by_end ON budget_counters (window_end)
+    """,
+}
+"""The counter table: one row per budget, per subject, per window.
+
+``used`` is text. A usage is a decimal number, SQLite's own numbers are binary floating
+point, and a sum kept in one would drift; the digits are stored as written and added in
+Python.
+"""
+
+_COUNTER_READ: Final = (
+    "SELECT used FROM budget_counters WHERE budget = ? AND subject = ? AND window_start = ?"
+)
+
+_COUNTER_WRITE: Final = """
+    INSERT INTO budget_counters (budget, subject, window_start, window_end, used)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (budget, subject, window_start) DO UPDATE SET used = excluded.used
+"""
+
+_COUNTER_PRUNE: Final = "DELETE FROM budget_counters WHERE window_end <= ?"
+
+
+@register_counter_store("sqlite")
+class SqliteCounterStore:
+    """Budget usage in a SQLite table, shared by every worker process on one host.
+
+    A charge is one transaction. :meth:`charge` takes the database's write lock, reads the
+    usage of every budget the call is counted against, and writes all of them or none before
+    it commits — so however many workers charge at once, a budget of ``M`` admits ``M`` and
+    refuses the rest. The windows that have ended are deleted in the same transaction, so the
+    table holds the windows still open and nothing older.
+
+    A charge is durable when :meth:`charge` returns. With ``synchronous="normal"`` the last
+    few commits can be lost to a power cut, which for a counter means spending that was
+    allowed and is no longer counted.
+
+    This is a local file, on the terms the other SQLite backends state: its locking is the
+    operating system's and is not reliable on a network filesystem, and a store built before
+    a ``fork`` refuses to charge in the child, so each worker builds its own. Instances that
+    share no disk need a counter store the host supplies.
+
+    Args:
+        path: The database file. Parent directories are created if they are missing. It may
+            be the file an audit sink or a grant store uses.
+        name: Short name for this store, used in error reporting.
+        synchronous: ``"full"`` forces every commit to disk before the charge is
+            acknowledged. ``"normal"`` leaves that to the operating system.
+        timeout: Seconds a charge waits for another writer before it fails.
+
+    Raises:
+        ConfigurationError: If the file cannot be opened, is not a SQLite database, or is at
+            a later schema version than this sentrykit reads.
+
+    Example:
+        ```python
+        install(policy_source="file://./policies", counters="sqlite://./var/sentrykit.db")
+        ```
+    """
+
+    __slots__ = ("_closed", "_connection", "_lock", "_name", "_owner", "_path", "_timeout")
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        name: str = "sqlite",
+        synchronous: Synchronous = "full",
+        timeout: float = _DEFAULT_TIMEOUT,
+    ) -> None:
+        self._name = name
+        self._path = _database_path(path, f"counter store {name!r}")
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._closed = False
+        self._connection = _open(
+            self._path,
+            owner=f"counter store {name!r}",
+            timeout=timeout,
+            synchronous=synchronous,
+            schema=_COUNTER_SCHEMA,
+        ).connection
+        self._owner = os.getpid()
+
+    @classmethod
+    def from_dsn(cls, dsn: DSN) -> SqliteCounterStore:
+        """Build from ``sqlite://<path>?synchronous=normal&timeout=10``.
+
+        The path is read as every file-backed DSN here reads it: what comes after
+        ``sqlite://`` is the path as the operating system would read it.
+
+        Args:
+            dsn: The parsed address.
+
+        Returns:
+            The store.
+
+        Raises:
+            ConfigurationError: If the DSN names no file, or an option is not one it takes.
+        """
+        if not dsn.target.strip():
+            raise ConfigurationError(f"{dsn.raw!r} names no database file")
+        return cls(
+            dsn.target,
+            name=dsn.option("name") or dsn.scheme,
+            synchronous=_synchronous_option(dsn),
+            timeout=_timeout_option(dsn),
+        )
+
+    @property
+    def name(self) -> str:
+        """Short name for this store, used in error reporting."""
+        return self._name
+
+    @property
+    def path(self) -> Path:
+        """The database file this store counts in."""
+        return self._path
+
+    def charge(self, charges: Sequence[BudgetCharge], *, now: datetime) -> ChargeResult:
+        """Spend every charge, or none of them, in one transaction.
+
+        Args:
+            charges: The budgets one call is counted against.
+            now: The moment the call was decided at. Windows that ended at or before it are
+                deleted when the charge is applied.
+
+        Returns:
+            Whether the charges were applied, and each window's usage: including this call
+            when they were, as it stood when they were not.
+
+        Raises:
+            CounterUnavailable: If the store is closed or was opened in another process, if
+                another writer held the database past the timeout, or if the database could
+                not be read or written. Nothing was spent.
+        """
+        moment = (now if now.tzinfo is not None else now.replace(tzinfo=UTC)).timestamp()
+        with self._lock:
+            connection = self._usable()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                # Worked out before anything is written, so a charge that does not fit
+                # leaves the table as it was. Two charges against one counter add up.
+                pending: dict[tuple[str, str, int], tuple[Decimal, int]] = {}
+                found: list[Decimal] = []
+                fits = True
+                for charge in charges:
+                    key = (_text(charge.key), _text(charge.subject), charge.window_start)
+                    stored = self._stored(connection, key)
+                    found.append(stored)
+                    held = pending.get(key)
+                    total = spend(held[0] if held is not None else stored, charge.amount)
+                    fits = fits and total <= charge.limit
+                    pending[key] = (total, charge.window_end)
+                if not fits:
+                    _rollback(connection)
+                    return ChargeResult(False, tuple(found))
+                for (budget, subject, start), (total, end) in pending.items():
+                    connection.execute(
+                        _COUNTER_WRITE, (budget, subject, start, end, decimal_text(total))
+                    )
+                connection.execute(_COUNTER_PRUNE, (moment,))
+                connection.execute("COMMIT")
+            except (sqlite3.Error, OverflowError) as exc:
+                _rollback(connection)
+                raise CounterUnavailable(self._name, str(exc) or repr(exc)) from exc
+            except BaseException:
+                _rollback(connection)
+                raise
+            return ChargeResult(
+                True,
+                tuple(
+                    pending[(_text(charge.key), _text(charge.subject), charge.window_start)][0]
+                    for charge in charges
+                ),
+            )
+
+    def usage(self, charges: Sequence[BudgetCharge]) -> tuple[Decimal, ...]:
+        """Read each window's current usage, changing nothing.
+
+        Args:
+            charges: The budgets to read.
+
+        Returns:
+            One number per charge, in order; zero for a window nothing has been spent in.
+
+        Raises:
+            CounterUnavailable: If the store is closed or was opened in another process, or
+                the database could not be read.
+        """
+        with self._lock:
+            connection = self._usable()
+            try:
+                return tuple(
+                    self._stored(
+                        connection,
+                        (_text(charge.key), _text(charge.subject), charge.window_start),
+                    )
+                    for charge in charges
+                )
+            except (sqlite3.Error, OverflowError) as exc:
+                raise CounterUnavailable(self._name, str(exc) or repr(exc)) from exc
+
+    def close(self) -> None:
+        """Release the connection. Idempotent."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if os.getpid() != self._owner:
+                # Inherited across a fork. The connection is the parent's to close.
+                return
+            try:
+                _rollback(self._connection)
+                self._connection.close()
+            except sqlite3.Error as exc:  # pragma: no cover - closing rarely fails
+                _LOGGER.warning(
+                    "Counter store failed to close cleanly",
+                    extra={"store": self._name, "path": str(self._path), "error": str(exc)},
+                )
+
+    def __enter__(self) -> SqliteCounterStore:
+        """Return the store, so it can be used as a context manager."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Close the store on the way out of the block."""
+        self.close()
+
+    def _usable(self) -> sqlite3.Connection:
+        """Return the connection, refusing one that is closed or belongs to another process.
+
+        Raises:
+            CounterUnavailable: If the store cannot be used from here.
+        """
+        if self._closed:
+            raise CounterUnavailable(self._name, f"the store over {str(self._path)!r} is closed")
+        if os.getpid() != self._owner:
+            raise CounterUnavailable(
+                self._name,
+                f"the store over {str(self._path)!r} was opened in another process; a SQLite "
+                "connection cannot follow a fork, so each worker builds its own store",
+            )
+        return self._connection
+
+    def _stored(self, connection: sqlite3.Connection, key: tuple[str, str, int]) -> Decimal:
+        """Read one window's usage, zero where the table holds no row for it.
+
+        Raises:
+            CounterUnavailable: If the row holds something that is not a number. A count
+                that cannot be read is not treated as zero: that would hand the budget back.
+        """
+        row = connection.execute(_COUNTER_READ, key).fetchone()
+        if row is None:
+            return Decimal(0)
+        try:
+            used = Decimal(str(row[0]))
+        except InvalidOperation:
+            used = Decimal("NaN")
+        if not used.is_finite() or used < 0:
+            raise CounterUnavailable(
+                self._name,
+                f"{str(self._path)!r} holds a usage for budget {key[0]!r} that is not a number",
+            )
+        return used

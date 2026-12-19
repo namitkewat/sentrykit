@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 
 from sentrykit import __version__
 from sentrykit.audit import AuthzAuditRecord, ChainVerdict, verify_chain
+from sentrykit.budgets import Budget, decimal_text
 from sentrykit.cedar import (
     ActionScope,
     EntityRef,
@@ -157,7 +158,7 @@ class AuditReport:
     log-reading.
 
     Aggregated by **outcome** rather than by decision, because ``allow``/``deny`` collapses
-    eight materially different refusals (and both admin mutations) into two buckets, and an
+    nine materially different refusals (and both admin mutations) into two buckets, and an
     auditor asking "how often did a call fail validation" cannot get that back out again.
 
     Attributes:
@@ -844,13 +845,19 @@ def _validate_policies(args: argparse.Namespace) -> int:
         unbound_grants, grant_warnings = _unbound_grants(held, protected)
     unbound: list[str] = []
     unbound_warnings: list[str] = []
+    unbound_budgets: list[str] = []
+    budget_warnings: list[str] = []
     compared = bool(applications) and ceiling_error is None and not unparseable
     if compared:
         try:
             unbound, unbound_warnings = _unbound_ceilings(combined, protected)
+            unbound_budgets, budget_warnings = _unbound_budgets(combined, protected)
         except ConfigurationError:
             # The text does not parse, which is reported below in Cedar's own words.
             compared = False
+    # What the directory meters, said back in words: a budget is a number in an annotation,
+    # and a reviewer should not have to read escaped JSON to learn what it is.
+    budgets = _declared_budgets(combined) if ceiling_error is None and not unparseable else ()
     policy_errors: dict[str, list[str]] = {}
     validated = schema_path is not None
     passed = False
@@ -882,12 +889,15 @@ def _validate_policies(args: argparse.Namespace) -> int:
         )
     if store_name is not None:
         lines.append(f"  store:    {store_name} ({len(held)} active constraint grant(s))")
+    lines += [f"  budget:   {policy_id}: {budget.describe()}" for policy_id, budget in budgets]
     lines += [f"  error: the policy set does not parse: {message}" for message in file_errors]
     if ceiling_error is not None:
         lines.append(f"  error: {ceiling_error}")
     lines += [f"  error: {name} does not parse" for name in unparseable]
     lines += [f"  error: {message}" for message in unbound]
     lines += [f"  warning: {message}" for message in unbound_warnings]
+    lines += [f"  error: {message}" for message in unbound_budgets]
+    lines += [f"  warning: {message}" for message in budget_warnings]
     lines += [f"  error: {message}" for message in unbound_grants]
     lines += [f"  warning: {message}" for message in grant_warnings]
     lines += [
@@ -909,7 +919,12 @@ def _validate_policies(args: argparse.Namespace) -> int:
     if ceiling_error is not None:
         # A declaration that will not load is a refusal at wiring time, so it fails the
         # command whether or not a schema was there to type-check the rest.
-        what = "an argument ceiling" if "ceiling" in ceiling_error else "a policy annotation"
+        if "ceiling" in ceiling_error:
+            what = "an argument ceiling"
+        elif "budget" in ceiling_error and "carries @" not in ceiling_error:
+            what = "a budget"
+        else:
+            what = "a policy annotation"
         lines.append(f"  validation: failed - {what} does not load")
         exit_code = EXIT_FAILED
     elif unparseable or file_errors:
@@ -948,6 +963,16 @@ def _validate_policies(args: argparse.Namespace) -> int:
     elif applications:
         lines.append("  arguments:  not compared - the policy set does not load")
 
+    metered = [policy_id for policy_id, budget in budgets if budget.of is not None]
+    if unbound_budgets:
+        lines.append(
+            f"  budgets:    failed - {len(unbound_budgets)} budget argument(s) no protected "
+            "callable accepts"
+        )
+        exit_code = EXIT_FAILED
+    elif compared and metered:
+        lines.append("  budgets:    passed - every budget argument is one a callable accepts")
+
     if unbound_grants:
         lines.append(
             f"  grants:     failed - {len(unbound_grants)} constraint grant argument(s) no "
@@ -972,6 +997,23 @@ def _validate_policies(args: argparse.Namespace) -> int:
             "unbound_grant_arguments": unbound_grants,
             "grant_warnings": grant_warnings,
         }
+    # Present only where a policy declares a budget, for the same reason.
+    about_budgets: dict[str, object] = {}
+    if budgets:
+        about_budgets = {
+            "budgets": [
+                {
+                    "policy": policy_id,
+                    "limit": decimal_text(budget.limit),
+                    "per": budget.per,
+                    "of": budget.of,
+                    "scope": budget.scope,
+                }
+                for policy_id, budget in budgets
+            ],
+            "unbound_budget_arguments": unbound_budgets,
+            "budget_warnings": budget_warnings,
+        }
     _emit(
         {
             "directory": str(directory),
@@ -991,6 +1033,7 @@ def _validate_policies(args: argparse.Namespace) -> int:
             "application_warnings": unbound_warnings,
             "exit_code": exit_code,
             **about_grants,
+            **about_budgets,
         },
         as_json=as_json,
         lines=lines,
@@ -1102,55 +1145,161 @@ def _unbound_ceilings(policies: str, metas: Sequence[ProtectedMeta]) -> tuple[li
     for entry in PolicyBundle.from_text(policies).provenance:
         if entry.ceiling is None:
             continue
-        scope = scopes.get(entry.cedar_id, ActionScope())
-        named = ", ".join(str(action) for action in scope.actions)
-        candidates = list(metas)
-        if scope.kind != "open":
-            candidates = [meta for meta in metas if meta.action in scope.actions]
-        if scope.kind == "exact" and not candidates:
-            warnings.append(
-                f"policy {entry.policy_id!r} declares a ceiling for {named}, which no "
-                "callable in the application is protected as"
-            )
+        found, noted = _unbound(
+            entry.policy_id,
+            scopes.get(entry.cedar_id, ActionScope()),
+            tuple(entry.ceiling.arguments),
+            metas,
+            _CEILING_WORDS,
+        )
+        errors += found
+        warnings += noted
+    return errors, warnings
+
+
+def _unbound_budgets(policies: str, metas: Sequence[ProtectedMeta]) -> tuple[list[str], list[str]]:
+    """Find every budget that sums an argument no protected callable has a parameter for.
+
+    The mistake a ceiling can make, with a worse consequence. A ceiling on ``amuont`` bounds
+    nothing and lets every call through; a budget ``of`` ``amuont`` cannot be counted, so
+    every call its policy permits is refused. Either way a reviewer read the file and saw a
+    rule that is not the one in force, and the names are compared with the signatures by the
+    one rule: see :func:`_unbound_ceilings` for which callables a policy's head reaches.
+
+    A budget that counts calls names no argument and has nothing to compare.
+
+    Args:
+        policies: The concatenated policy text, which must load.
+        metas: What the application's callables are protected as.
+
+    Returns:
+        The errors, each a budget whose argument no callable accepts, and the warnings.
+    """
+    scopes = {entry.cedar_id: entry.action_scope for entry in policy_annotations(policies)}
+    errors: list[str] = []
+    warnings: list[str] = []
+    for entry in PolicyBundle.from_text(policies).provenance:
+        if entry.budget is None:
             continue
-        for argument in entry.ceiling.arguments:
-            if any(_accepts(meta, argument) for meta in candidates):
-                continue
-            if scope.kind == "listed":
-                elsewhere = any(_accepts(meta, argument) for meta in metas)
-                if candidates and elsewhere:
-                    warnings.append(
-                        f"policy {entry.policy_id!r}: the ceiling names {argument!r}, which "
-                        f"only a callable protected as an action other than {named} accepts"
-                    )
-                    continue
-                if not candidates:
-                    # Nothing here is protected as a named action. It may be a group, whose
-                    # members the entity graph knows and this does not: a name some callable
-                    # has is plausible, and one nobody has is worth a line and no more.
-                    if not elsewhere:
-                        warnings.append(
-                            f"policy {entry.policy_id!r}: the ceiling names {argument!r}, "
-                            "which no protected callable has a parameter for; no callable "
-                            f"is protected as {named} itself"
-                        )
-                    continue
-            supplied = [meta for meta in candidates if argument in meta.spec.injected]
-            if supplied:
-                # The parameter exists, and the caller never proposes it: the framework
-                # hands it over, and sentrykit leaves it out of what a rule can see.
-                errors.append(
-                    f"policy {entry.policy_id!r}: the ceiling names {argument!r}, which the "
-                    f"framework supplies to {supplied[0].spec.name} and no caller proposes, "
-                    "so it bounds nothing"
+        found, noted = _unbound(
+            entry.policy_id,
+            scopes.get(entry.cedar_id, ActionScope()),
+            () if entry.budget.of is None else (entry.budget.of,),
+            metas,
+            _BUDGET_WORDS,
+        )
+        errors += found
+        warnings += noted
+    return errors, warnings
+
+
+@dataclass(frozen=True, slots=True)
+class _Words:
+    """How a finding names the declaration it is about.
+
+    Attributes:
+        declares: The declaration, as a policy declares it: ``a ceiling``.
+        names: What the declaration does to an argument: ``the ceiling names``.
+        effect: What follows when no callable accepts the argument: ``it bounds nothing``.
+    """
+
+    declares: str
+    names: str
+    effect: str
+
+
+_CEILING_WORDS: Final = _Words("a ceiling", "the ceiling names", "it bounds nothing")
+_BUDGET_WORDS: Final = _Words("a budget", "the budget meters", "every call it permits is refused")
+
+
+def _unbound(
+    policy_id: str,
+    scope: ActionScope,
+    arguments: Sequence[str],
+    metas: Sequence[ProtectedMeta],
+    words: _Words,
+) -> tuple[list[str], list[str]]:
+    """Compare the arguments one policy's declaration names with the callables it reaches.
+
+    The one rule a ceiling and a budget are both held to, so that the two cannot drift into
+    answering the same question differently.
+
+    Args:
+        policy_id: The declaring policy, as a finding names it.
+        scope: The actions the policy's head names.
+        arguments: The argument names the declaration carries.
+        metas: What the application's callables are protected as.
+        words: How to name the declaration in a finding.
+
+    Returns:
+        The errors and the warnings for this one policy.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    named = ", ".join(str(action) for action in scope.actions)
+    candidates = list(metas)
+    if scope.kind != "open":
+        candidates = [meta for meta in metas if meta.action in scope.actions]
+    if scope.kind == "exact" and not candidates:
+        warnings.append(
+            f"policy {policy_id!r} declares {words.declares} for {named}, which no "
+            "callable in the application is protected as"
+        )
+        return errors, warnings
+    for argument in arguments:
+        if any(_accepts(meta, argument) for meta in candidates):
+            continue
+        if scope.kind == "listed":
+            elsewhere = any(_accepts(meta, argument) for meta in metas)
+            if candidates and elsewhere:
+                warnings.append(
+                    f"policy {policy_id!r}: {words.names} {argument!r}, which "
+                    f"only a callable protected as an action other than {named} accepts"
                 )
                 continue
+            if not candidates:
+                # Nothing here is protected as a named action. It may be a group, whose
+                # members the entity graph knows and this does not: a name some callable
+                # has is plausible, and one nobody has is worth a line and no more.
+                if not elsewhere:
+                    warnings.append(
+                        f"policy {policy_id!r}: {words.names} {argument!r}, "
+                        "which no protected callable has a parameter for; no callable "
+                        f"is protected as {named} itself"
+                    )
+                continue
+        supplied = [meta for meta in candidates if argument in meta.spec.injected]
+        if supplied:
+            # The parameter exists, and the caller never proposes it: the framework
+            # hands it over, and sentrykit leaves it out of what a rule can see.
             errors.append(
-                f"policy {entry.policy_id!r}: the ceiling names {argument!r}, but "
-                f"{_lacking(candidates)}, so it bounds nothing "
-                f"(parameters: {_parameters_of(candidates)})"
+                f"policy {policy_id!r}: {words.names} {argument!r}, which the "
+                f"framework supplies to {supplied[0].spec.name} and no caller proposes, "
+                f"so {words.effect}"
             )
+            continue
+        errors.append(
+            f"policy {policy_id!r}: {words.names} {argument!r}, but "
+            f"{_lacking(candidates)}, so {words.effect} "
+            f"(parameters: {_parameters_of(candidates)})"
+        )
     return errors, warnings
+
+
+def _declared_budgets(policies: str) -> tuple[tuple[str, Budget], ...]:
+    """Every budget ``policies`` declares, with the id of the policy that declares it.
+
+    Args:
+        policies: The concatenated policy text.
+
+    Returns:
+        The budgets in file order, or none when the text does not load: that is reported
+        elsewhere, in the words of whatever refused it.
+    """
+    try:
+        return PolicyBundle.from_text(policies).budgets
+    except ConfigurationError:
+        return ()
 
 
 def _parameters_of(metas: Sequence[ProtectedMeta]) -> str:
@@ -1286,7 +1435,7 @@ def _unbound_grants(
 
 
 def _ceiling_error(policies: str) -> str | None:
-    """Report the first unloadable ``@constraints`` ceiling in ``policies``, if any.
+    """Report the first ``@constraints`` ceiling or ``@budget`` in ``policies`` that will not load.
 
     Building a bundle is what parses ceilings, and it is the same call a governor makes at
     wiring — so this asks the question in exactly the form a deployment will.
@@ -1295,17 +1444,25 @@ def _ceiling_error(policies: str) -> str | None:
         policies: The concatenated policy text.
 
     Returns:
-        The message, or ``None`` when every declared ceiling loads. A text that does not
-        parse at all returns ``None``: that is the schema validator's finding to report, and
-        saying it twice in different words helps nobody.
+        The message, or ``None`` when every declared ceiling and budget loads. A text that
+        does not parse at all returns ``None``: that is the schema validator's finding to
+        report, and saying it twice in different words helps nobody.
     """
     try:
-        PolicyBundle.from_text(policies)
+        bundle = PolicyBundle.from_text(policies)
     except ConfigurationError as exc:
         message = str(exc)
-        # Everything a bundle refuses at load is reported — a malformed ceiling, an
-        # annotation one slip from one sentrykit reads — except a text that does not parse.
+        # Everything a bundle refuses at load is reported — a malformed ceiling or budget,
+        # an annotation one slip from one sentrykit reads — except a text that does not parse.
         return None if "failed to parse" in message else message
+    shared = bundle.shared_budget_ids()
+    if shared:
+        # Loads, and no governor will be built over it: two budgets under one id would be
+        # charged to one counter.
+        return (
+            f"more than one policy declares a budget under @id({shared[0]!r}); a budget is "
+            "counted under its policy's id, so each needs its own"
+        )
     return None
 
 
@@ -1453,7 +1610,16 @@ def _install_from(args: argparse.Namespace) -> tuple[Governor, GrantStore]:
     store_dsn: str = args.store
     policy_dsn: str = args.policy
     sink_dsn = _resolve_sink_dsn(args.sink)
-    governor = install(policy_source=policy_dsn, grant_store=store_dsn, audit_sink=sink_dsn)
+    # ``None`` leaves the counter store to the ``counter_store`` setting, as ``install`` does
+    # for a service. A policy set that declares a budget does not load without one, and the
+    # admin command loads the same set the service does.
+    counters_dsn: str | None = args.counters
+    governor = install(
+        policy_source=policy_dsn,
+        grant_store=store_dsn,
+        audit_sink=sink_dsn,
+        counters=counters_dsn,
+    )
     store = governor.grants
     if store is None:  # pragma: no cover - build_grant_store raises before this can happen
         raise ConfigurationError(f"--store {store_dsn!r} built no grant store")
@@ -1861,9 +2027,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="MODULE[:FACTORY]",
         help=(
-            "Import this application and check that every argument a ceiling names is one a "
-            "protected callable accepts. Repeat for several modules. FACTORY, a function, is "
-            "called with no arguments."
+            "Import this application and check that every argument a ceiling names, and "
+            "every argument a budget sums, is one a protected callable accepts. Repeat for "
+            "several modules. FACTORY, a function, is called with no arguments."
         ),
     )
     validate.add_argument(
@@ -1882,8 +2048,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="List, print or write a starter policy file to copy and edit.",
         description=(
             "A starter is a complete, commented Cedar file for something the shipped pack "
-            "cannot decide on your behalf: who may administer grants, and the ceilings on "
-            "your own callables' arguments. It is never loaded as policy. With no name, "
+            "cannot decide on your behalf: who may administer grants, the ceilings on your "
+            "own callables' arguments, and the budgets on your own actions. It is never "
+            "loaded as policy. With no name, "
             "lists the starters; with a name, prints that starter; with --out, writes it. "
             "Copy it into your own reviewed policy directory and replace every name "
             "beginning REPLACE_ME."
@@ -2035,6 +2202,15 @@ def _add_admin_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="DSN",
         help="Audit sink DSN (default: SENTRYKIT_AUDIT_SINK).",
+    )
+    parser.add_argument(
+        "--counters",
+        default=None,
+        metavar="DSN",
+        help=(
+            "Counter store DSN, needed when the policies declare a budget "
+            "(default: SENTRYKIT_COUNTER_STORE)."
+        ),
     )
     parser.add_argument("--json", action="store_true", help="Emit the result as JSON.")
 

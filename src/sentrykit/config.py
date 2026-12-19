@@ -32,6 +32,11 @@ The knobs and their meaning:
     DSN of the sink decisions are written to — ``jsonl://./audit.jsonl``. Unset means no
     audit trail is emitted at all, which is the right default for a library that must not
     start writing files because it was imported.
+``counter_store``
+    DSN of the store declared budgets are counted in — ``sqlite://./var/counters.db``.
+    Unset means none is wired, and a policy set that declares a budget then refuses to load:
+    a counter is never assumed, because one kept in each worker process would allow the
+    budget once per worker.
 ``hmac_key``
     Key for the ``hmac`` masking strategy. Held as a ``SecretStr`` so it cannot be printed
     into a debug trace or a repr by accident.
@@ -175,6 +180,7 @@ class SettingsOverrides(TypedDict, total=False):
     redaction: bool
     envelope_on_success: bool
     audit_sink: str | None
+    counter_store: str | None
     hmac_key: SecretStr | None
     mask_default: MaskDefault
     audit_scope: AuditScope
@@ -227,6 +233,7 @@ class Settings(BaseModel):
     redaction: bool = True
     envelope_on_success: bool = True
     audit_sink: str | None = None
+    counter_store: str | None = None
     hmac_key: SecretStr | None = None
     mask_default: MaskDefault = "hmac"
     audit_scope: AuditScope = "all"

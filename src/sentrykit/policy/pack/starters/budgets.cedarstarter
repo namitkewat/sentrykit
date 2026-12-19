@@ -1,0 +1,62 @@
+// Starter: budgets for a write-like action and a search-like action.
+//
+// The shipped pack declares no budget, because a budget names your own actions and the
+// arguments of your callables, and the pack cannot know them. Copy this file into your own
+// reviewed policy directory as a `.cedar` file, replace every name beginning REPLACE_ME, and
+// rename `amount` to the parameter the write-like callable really takes. A budget that sums
+// an argument the callable does not have cannot be counted, so every call it permits is
+// refused: `sentrykit policy validate --app` compares the name with the signature for you.
+//
+// What a budget is. A permit says the call may happen; the `@budget` annotation on it says
+// how much of the action may be spent in a window. Cedar decides one request at a time and
+// keeps nothing between them, so the count is kept beside it, in a counter store. A call is
+// counted once everything else has allowed it and its arguments are decided. If the window
+// has no room for it the call is refused, nothing is spent, and the caller is told how many
+// seconds remain until the window resets.
+//
+// What a budget needs. A counter store, wired with `install(counters=...)` or the
+// SENTRYKIT_COUNTER_STORE setting: a policy set that declares a budget does not load without
+// one. `memory://` counts inside one process, so it suits a test and a single worker, and
+// `sqlite://<path>` is shared by the worker processes of one host. And an `@id`: the count
+// is kept under it, so editing this file does not reset a budget, and renaming the policy
+// starts it again.
+//
+// What to expect at the edges. Windows are fixed and aligned to the clock in UTC, so `day`
+// is a calendar day and not the last twenty-four hours: a caller who spends a whole budget
+// just before midnight and another just after has spent twice the limit in a few minutes.
+// A call is counted when it is allowed, before the callable runs, so a call that then fails
+// has still spent its share. Amounts are summed exactly, as decimal numbers; count money in
+// whole minor units all the same.
+//
+// The annotation's value is JSON inside a Cedar string, which is why every quote in it is
+// escaped. Two permits that both decide a call each charge their budget, and both must have
+// room: a second permit never buys room the first did not leave.
+//
+// A write-like action: how much each principal may move in a day.
+//
+//   limit  the most the argument may add up to in one window.
+//   per    the window: "minute", "hour", "day", or a whole number of seconds.
+//   of     the argument that is summed. What is counted is the value the callable receives,
+//          after any narrowing; it must be a number that is not negative, or the call is
+//          refused.
+//   scope  left out, so it is "principal": each principal has a budget of their own.
+@id("write-daily-budget")
+@budget("{\"limit\": 500, \"per\": \"day\", \"of\": \"amount\"}")
+permit (
+  principal in Role::"REPLACE_ME_writer_role",
+  action == Action::"REPLACE_ME_write_action",
+  resource == Resource::"REPLACE_ME_resource"
+);
+
+// A search-like action: how many calls a minute, by everyone together.
+//
+//   of     left out, so calls are counted and no argument is summed.
+//   scope  "everyone": one budget shared by every caller this permit matches, which is the
+//          shape for protecting something downstream that all of them reach.
+@id("search-rate-budget")
+@budget("{\"limit\": 20, \"per\": \"minute\", \"scope\": \"everyone\"}")
+permit (
+  principal in Role::"REPLACE_ME_reader_role",
+  action == Action::"REPLACE_ME_search_action",
+  resource == Resource::"REPLACE_ME_resource"
+);

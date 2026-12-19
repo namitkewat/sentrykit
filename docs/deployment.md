@@ -3,24 +3,31 @@
 sentrykit runs inside your process. There is no service to stand up: a decision is evaluated
 in the process that asked for it, against policies it parsed at startup. So *where does it
 run* comes down to three questions — where the policy text comes from, where grants live, and
-where audit records go — and each is a [backend you name by DSN](plugins.md).
+where audit records go — and each is a [backend you name by DSN](plugins.md). A deployment
+whose policies declare a [budget](policies.md#budgets) has a fourth: where the budget is
+counted.
 
 This page says which shipped backend fits which shape of deployment, and what changes when
 the shape is a function runtime: many short-lived instances that share no disk.
 
 ## Which backend fits which shape
 
-| Shape | Policies | Grants | Audit |
-| --- | --- | --- | --- |
-| One process | `file://` or `pack://` | `memory://`, or `jsonfile://` to outlive it | `jsonl://` |
-| Several worker processes on one host | `file://` or `pack://` | `sqlite://` | `sqlite://` or `jsonl://` |
-| Many instances that share no disk | `file://` or `pack://` | a store you supply | a sink you supply |
+| Shape | Policies | Grants | Audit | Budget counters |
+| --- | --- | --- | --- | --- |
+| One process | `file://` or `pack://` | `memory://`, or `jsonfile://` to outlive it | `jsonl://` | `memory://`, or `sqlite://` to outlive it |
+| Several worker processes on one host | `file://` or `pack://` | `sqlite://` | `sqlite://` or `jsonl://` | `sqlite://` |
+| Many instances that share no disk | `file://` or `pack://` | a store you supply | a sink you supply | a store you supply |
+
+The last column applies only where a policy declares a budget. Where none does, no counter
+store is wired and none is needed.
 
 **One process.** `memory://` grants live and die with the process, which suits tests and a
 service whose grants are seeded at startup. `jsonfile://` keeps them in one JSON document,
 replaced atomically and re-read when it changes, so a `sentrykit grant` run from another shell
 reaches the running service without a restart. Its limit is one *writing* process at a time:
-two processes granting at the same moment can lose one of the grants.
+two processes granting at the same moment can lose one of the grants. A `memory://` counter
+store counts what this process spent and forgets it when the process exits, so a restart
+starts every window again; `sqlite://` keeps the count across one.
 
 **Several worker processes on one host.** `sqlite://` is built for this, as a grant store and
 as an audit sink: every grant mutation is one transaction, and the database orders the audit
@@ -31,6 +38,12 @@ connection cannot follow a fork, and a JSONL sink takes its lock through a file 
 forked child would share with its parent. See
 [the SQLite backends](plugins.md#the-sqlite-backends) and
 [the JSONL sink](audit.md#the-jsonl-sink-several-writers-one-chain).
+
+Budget counters have to be `sqlite://` here, and this is the row where the wrong choice is
+silent. A `memory://` counter store works in every worker, each one counting its own calls,
+so a budget of 500 a day behind four workers is 2,000 a day and nothing reports it. The
+SQLite counter store makes each charge one transaction against one database, so the workers
+share one count.
 
 **Many instances that share no disk** — function runtimes, containers that scale to zero.
 Three things are true here, and they pull in different directions:
@@ -44,6 +57,12 @@ Three things are true here, and they pull in different directions:
   instance does. A grant written through `jsonfile://` or `sqlite://` is seen by the instance
   that wrote it and by no other. An audit log written through `jsonl://` or `sqlite://` is
   lost when its instance is reclaimed.
+- **Neither do the built-in counter stores,** for the same reason and with a sharper
+  consequence. A count kept in an instance's memory or on its disk is that instance's alone,
+  so every instance allows every budget in full and the limit in force is the declared one
+  times however many instances are running. A budget on this shape needs a
+  [counter store the host supplies](plugins.md#the-counter-store), over something every
+  instance reaches and that can add and compare in one atomic step.
 - **A backend for this shape is one the host supplies.** A grant store over the database the
   service already uses, and an audit sink over a log that outlives an instance, plug in
   through the `GrantStore` and `AuditSink` Protocols and their entry points; the core cannot
