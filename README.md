@@ -441,7 +441,8 @@ by the policy's `@id`, and exits non-zero — so it belongs in CI, where it catc
 set that cannot possibly permit anything and would otherwise deploy cleanly and deny every
 request for the life of the process. With `--app myservice.api` it also imports your
 application and reads every argument ceiling against the callables it protects, so a ceiling
-that names `limt` fails the build rather than bounding nothing.
+that names `limt` fails the build rather than bounding nothing. With `--grants` and a store's
+DSN it does the same for the per-principal constraints held there.
 
 `grant` and `revoke` are **not** back doors into the store. Each is a `@protect`-ed callable
 decided by the same governor the application uses, so a policy governs who may administer

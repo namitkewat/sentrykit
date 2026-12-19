@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numbers
 from decimal import Decimal
 from fractions import Fraction
 
@@ -776,3 +777,26 @@ def test_a_decimal_is_bounded_by_exactly_the_comparison_the_bound_states(
     assert (rejection is None) is satisfies
     if rejection is not None:
         assert rejection.rule in {"minimum", "maximum"}
+
+
+class _RegisteredOnly(str):
+    """Text that claims to be a real number and has no numeric ordering."""
+
+    __slots__ = ()
+
+    def __lt__(self, other: object) -> bool:
+        raise TypeError("not ordered against a number")
+
+    def __le__(self, other: object) -> bool:
+        raise TypeError("not ordered against a number")
+
+
+@pytest.mark.unit
+def test_a_value_registered_as_a_number_without_an_ordering_is_refused_not_raised() -> None:
+    numbers.Real.register(_RegisteredOnly)
+
+    for constraint in (ArgumentConstraint(minimum=1), ArgumentConstraint(maximum=10)):
+        rejection = constraint.check("limit", _RegisteredOnly("5"))
+
+        assert rejection is not None
+        assert rejection.rule == "not-comparable"

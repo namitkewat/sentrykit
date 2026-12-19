@@ -103,7 +103,8 @@ class JsonFileGrantStore(InMemoryGrantStore):
 
     Everything :class:`~sentrykit.stores.memory.InMemoryGrantStore` does, plus a file. Writes
     (:meth:`grant`, :meth:`revoke`, :meth:`add_entity`) replace the document atomically; reads
-    (:meth:`get_principal`, :meth:`grants_for`, :meth:`entities`) re-read it first, but only
+    (:meth:`get_principal`, :meth:`grants_for`, :meth:`all_grants`, :meth:`entities`) re-read
+    it first, but only
     when a ``stat`` says it changed.
 
     A write is all-or-nothing in memory too: if the document cannot be replaced, the in-memory
@@ -362,6 +363,22 @@ class JsonFileGrantStore(InMemoryGrantStore):
         with self._lock:
             self._refresh()
             return super().grants_for(principal, include_inactive=include_inactive)
+
+    def all_grants(self, *, include_inactive: bool = False) -> tuple[GrantRecord, ...]:
+        """List every grant in the file, oldest first, refreshing from disk first.
+
+        Args:
+            include_inactive: Whether to include revoked and expired grants.
+
+        Returns:
+            The grants, in the order they were made.
+
+        Raises:
+            ConfigurationError: If the file changed into something that cannot be understood.
+        """
+        with self._lock:
+            self._refresh()
+            return super().all_grants(include_inactive=include_inactive)
 
     def entities(self) -> tuple[Entity, ...]:
         """Return the stable entities this store contributes, refreshing from disk first.

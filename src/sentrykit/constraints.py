@@ -210,6 +210,11 @@ def _as_number(value: object) -> _Number | None:
     ``bool`` is deliberately not a number: comparing ``True >= 1`` would make a boolean
     satisfy a numeric bound by accident. The value is returned as it arrived rather than
     coerced to ``float``, so an exact type keeps its precision in the comparison that follows.
+
+    A type can be registered as ``numbers.Real`` without having an ordering -- registration
+    is a claim, and nothing checks it. Such a value is asked both questions a bound will ask
+    of it, here, and is not a number if either raises: :meth:`ArgumentConstraint.check`
+    promises an answer, never an exception from the value it was handed.
     """
     if isinstance(value, bool):
         return None
@@ -217,7 +222,13 @@ def _as_number(value: object) -> _Number | None:
         # ``complex`` lands here: it is a number and it is not ordered, so a bound cannot be
         # tested against it -- and asking would raise rather than answer.
         return None
-    return None if _is_nan(value) else value
+    try:
+        if _is_nan(value):
+            return None
+        _ = value < 0, value <= 0
+    except Exception:
+        return None
+    return value
 
 
 def _exceeds(number: _Number, maximum: int | float) -> bool:
@@ -901,8 +912,9 @@ class ArgumentConstraint(BaseModel):
            and no length or item limit is negative.
         3. The rules agree on what kind of value they govern. A pattern, a length or a bound
            is written about one value and ``each`` and the item limits about a collection,
-           so a constraint carrying both refuses everything; so does ``max_length`` beside a
-           numeric bound.
+           so a constraint carrying both refuses everything; so does a ``pattern`` or a
+           ``max_length`` beside a numeric bound, since those two govern a string and a bound
+           a number.
         4. The constraint under ``each`` is itself coherent, carries no ``default`` and no
            ``required`` -- an element is never refilled and never required, only the argument
            is -- and nests no deeper than three levels.
@@ -1015,6 +1027,12 @@ class ArgumentConstraint(BaseModel):
         if self.max_length is not None and bounds:
             found.append(
                 f"max_length governs a string and {bounds} a number, so no value can satisfy both"
+            )
+        if self.pattern is not None and bounds:
+            # The same contradiction through the other string rule: a pattern is matched
+            # against text and nothing else, and a bound refuses whatever is not a number.
+            found.append(
+                f"pattern governs a string and {bounds} a number, so no value can satisfy both"
             )
 
         if element and self.has_default:

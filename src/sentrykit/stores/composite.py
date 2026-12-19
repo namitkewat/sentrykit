@@ -45,6 +45,7 @@ from sentrykit.stores.base import (
     PolicyProvenance,
     PolicySource,
     SupportsClose,
+    SupportsGrantListing,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - imported for annotations only
@@ -364,6 +365,35 @@ class CompositeGrantStore:
         records: list[GrantRecord] = []
         for store in self._stores:
             records.extend(store.grants_for(principal, include_inactive=include_inactive))
+        return tuple(sorted(records, key=lambda record: record.granted_at))
+
+    def all_grants(self, *, include_inactive: bool = False) -> tuple[GrantRecord, ...]:
+        """List every grant in every member, oldest first.
+
+        The union, whether lookups merge or route: a check across principals has no principal
+        to route on, and a grant sitting in a member that precedence would have overridden is
+        still a grant somebody wrote.
+
+        Args:
+            include_inactive: Whether to include revoked and expired grants.
+
+        Returns:
+            The grants, ordered by when they were made, as :meth:`grants_for` orders them.
+
+        Raises:
+            ConfigurationError: If a member cannot list its grants, naming the member. A
+                listing that left that member out would read as complete, and whatever was
+                checked against it would pass over grants nobody looked at.
+        """
+        records: list[GrantRecord] = []
+        for store in self._stores:
+            if not isinstance(store, SupportsGrantListing):
+                raise ConfigurationError(
+                    f"grant store {store.name!r}, a member of {self._name!r}, cannot list "
+                    "its grants (it has no all_grants method), so the listing would be "
+                    "incomplete"
+                )
+            records.extend(store.all_grants(include_inactive=include_inactive))
         return tuple(sorted(records, key=lambda record: record.granted_at))
 
     def grant(self, spec: GrantSpec, *, now: datetime | None = None) -> GrantRecord:

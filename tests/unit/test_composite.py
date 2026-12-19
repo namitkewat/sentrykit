@@ -11,21 +11,26 @@ their heads, and the union would stop being a union.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from freezegun import freeze_time
 
 from sentrykit.audit import AuthzAuditRecord
 from sentrykit.cedar import CedarDecision, CedarRequest, Entity, EntityRef
 from sentrykit.constraints import ArgumentConstraint
+from sentrykit.context import Principal
 from sentrykit.errors import AuditUnavailable, ConfigurationError
 from sentrykit.stores.base import (
     AuditSink,
     AuditWindow,
+    GrantRecord,
     GrantSpec,
     GrantStore,
     PolicyBundle,
     PolicySource,
+    SupportsGrantListing,
 )
 from sentrykit.stores.composite import (
     CompositeAuditSink,
@@ -39,7 +44,13 @@ RecordFactory = Callable[..., AuthzAuditRecord]
 ChainBuilder = Callable[[Sequence[AuthzAuditRecord]], "tuple[AuthzAuditRecord, ...]"]
 
 ALICE = EntityRef("User", "alice")
+BOB = EntityRef("User", "bob")
 SEARCH = EntityRef("Action", "tool.search_orders")
+
+MONDAY = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
+TUESDAY = datetime(2026, 8, 18, 12, 0, tzinfo=UTC)
+WEDNESDAY = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
+FRIDAY = datetime(2026, 8, 21, 12, 0, tzinfo=UTC)
 ORDERS = EntityRef("Tool", "orders")
 SUPPORT = EntityRef("Role", "support")
 
@@ -462,6 +473,128 @@ def test_two_stores_cannot_claim_the_same_namespace() -> None:
         )
 
     assert "acme" in str(raised.value)
+
+
+class LookupOnlyStore:
+    """A grant store written against the contract alone: it answers for one principal at a
+    time and has no way to list everybody, which is all the contract asks of it."""
+
+    def __init__(self, name: str) -> None:
+        self._inner = InMemoryGrantStore(name=name)
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    def get_principal(
+        self, principal: str | EntityRef, *, now: datetime | None = None
+    ) -> Principal | None:
+        return self._inner.get_principal(principal, now=now)
+
+    def grants_for(
+        self, principal: str | EntityRef, *, include_inactive: bool = False
+    ) -> tuple[GrantRecord, ...]:
+        return self._inner.grants_for(principal, include_inactive=include_inactive)
+
+    def grant(self, spec: GrantSpec, *, now: datetime | None = None) -> GrantRecord:
+        return self._inner.grant(spec, now=now)
+
+    def revoke(
+        self,
+        grant_id: str,
+        *,
+        revoked_by: str | None = None,
+        reason: str | None = None,
+        now: datetime | None = None,
+    ) -> GrantRecord:
+        return self._inner.revoke(grant_id, revoked_by=revoked_by, reason=reason, now=now)
+
+    def entities(self) -> tuple[Entity, ...]:
+        return self._inner.entities()
+
+
+@pytest.mark.unit
+def test_the_composite_lists_the_grants_of_every_member_oldest_first() -> None:
+    primary = InMemoryGrantStore(name="primary")
+    secondary = InMemoryGrantStore(name="secondary")
+    second = primary.grant(GrantSpec(principal=ALICE, kind="role", subject="support"), now=TUESDAY)
+    first = secondary.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    third = primary.grant(GrantSpec(principal=BOB, kind="role", subject="oncall"), now=FRIDAY)
+    composite = CompositeGrantStore([primary, secondary])
+
+    assert isinstance(composite, SupportsGrantListing)
+    assert [record.id for record in composite.all_grants()] == [first.id, second.id, third.id]
+
+
+@pytest.mark.unit
+def test_a_routed_composite_lists_every_tenants_grants() -> None:
+    """There is no principal to route on, so the listing is the union here too."""
+    composite, acme, globex = _routed()
+    mine = acme.grant(
+        GrantSpec(principal=EntityRef("User", "acme:alice"), kind="role", subject="support"),
+        now=MONDAY,
+    )
+    theirs = globex.grant(
+        GrantSpec(principal=EntityRef("User", "globex:alice"), kind="role", subject="ops"),
+        now=TUESDAY,
+    )
+
+    assert [record.id for record in composite.all_grants()] == [mine.id, theirs.id]
+
+
+@pytest.mark.unit
+def test_the_composite_leaves_out_revoked_and_expired_grants_unless_asked() -> None:
+    primary = InMemoryGrantStore(name="primary")
+    secondary = InMemoryGrantStore(name="secondary")
+    revoked = primary.grant(GrantSpec(principal=ALICE, kind="role", subject="support"), now=MONDAY)
+    expired = secondary.grant(
+        GrantSpec(principal=ALICE, kind="role", subject="oncall", expires_at=WEDNESDAY),
+        now=TUESDAY,
+    )
+    standing = secondary.grant(
+        GrantSpec(principal=BOB, kind="role", subject="auditor"), now=WEDNESDAY
+    )
+    composite = CompositeGrantStore([primary, secondary])
+    composite.revoke(revoked.id, now=TUESDAY)
+
+    with freeze_time(FRIDAY):
+        active = composite.all_grants()
+        history = composite.all_grants(include_inactive=True)
+
+    assert [record.id for record in active] == [standing.id]
+    assert [record.id for record in history] == [revoked.id, expired.id, standing.id]
+
+
+@pytest.mark.unit
+def test_a_member_that_cannot_list_its_grants_fails_the_listing_by_name() -> None:
+    """A listing short of one member would read as complete, so there is none."""
+    listable = InMemoryGrantStore(name="local")
+    listable.grant(GrantSpec(principal=ALICE, kind="role", subject="support"))
+    directory = LookupOnlyStore("directory")
+    assert isinstance(directory, GrantStore)
+    assert not isinstance(directory, SupportsGrantListing)
+    composite = CompositeGrantStore([listable, directory], name="both")
+
+    with pytest.raises(ConfigurationError) as raised:
+        composite.all_grants()
+
+    assert "'directory'" in str(raised.value)
+    assert "'both'" in str(raised.value)
+    assert "cannot list its grants" in str(raised.value)
+
+
+@pytest.mark.unit
+def test_a_member_that_cannot_list_its_grants_still_serves_every_other_call() -> None:
+    """Listing is optional: a store without it is a complete member for everything else."""
+    directory = LookupOnlyStore("directory")
+    directory.grant(GrantSpec(principal=ALICE, kind="role", subject="support"))
+    composite = CompositeGrantStore([InMemoryGrantStore(name="local"), directory])
+
+    principal = composite.get_principal("alice")
+
+    assert principal is not None
+    assert principal.roles == ("support",)
+    assert len(composite.grants_for("alice")) == 1
 
 
 # --- audit sink fan-out --------------------------------------------------------------------

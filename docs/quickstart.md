@@ -325,6 +325,14 @@ protects, so a ceiling on `limt` fails the build instead of bounding nothing:
 sentrykit policy validate ./policies --app myservice.api
 ```
 
+The same mistake can sit in a grant store, where a per-principal constraint names its
+argument. Add `--grants` and the command reads the store's active constraint grants against
+the same callables:
+
+```bash
+sentrykit policy validate ./policies --app myservice.api --grants jsonfile://./var/grants.json
+```
+
 See [what is checked, and when](policies.md#what-is-checked-and-when).
 
 With no directory it validates the shipped pack, which is a quick way to confirm an install.

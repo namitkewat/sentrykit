@@ -7,6 +7,7 @@ decisions into a document somebody can read.
 ```bash
 sentrykit policy validate ./policies
 sentrykit policy validate ./policies --app myservice.api
+sentrykit policy validate ./policies --app myservice.api --grants jsonfile://./var/grants.json
 sentrykit grant 'User::"ana"' --role oncall --expires 2026-09-01 \
     --store memory:// --as 'User::"root"'
 sentrykit revoke 4f2c... --reason "shift ended" --store memory:// --as 'User::"root"'
@@ -68,7 +69,8 @@ from sentrykit.cedar import (
     validate_policies,
 )
 from sentrykit.config import ENV_PREFIX, get_settings
-from sentrykit.context import action_key, establish
+from sentrykit.constraints import ArgumentConstraint, ConstraintSet
+from sentrykit.context import Principal, action_key, establish
 from sentrykit.decorator import ProtectedMeta, protect, protected_callables, protected_meta
 from sentrykit.engine import install
 from sentrykit.envelope import ENVELOPE_KEY, last_envelope
@@ -81,13 +83,13 @@ from sentrykit.stores.base import (
     GrantSpec,
     PolicyBundle,
     SupportsClose,
+    SupportsGrantListing,
 )
 from sentrykit.stores.memory import check_grant
 
 if TYPE_CHECKING:  # pragma: no cover - imported for annotations only
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
-    from sentrykit.context import Principal
     from sentrykit.engine import Governor
     from sentrykit.stores.base import GrantKind, GrantRecord, GrantStore
 
@@ -797,7 +799,9 @@ def _validate_policies(args: argparse.Namespace) -> int:
         decides correctly, and a gate that failed on it would be turned off.
 
     Raises:
-        ConfigurationError: If the directory does not exist or matches no policy files.
+        ConfigurationError: If the directory does not exist or matches no policy files, if an
+            application named with ``--app`` cannot be loaded, or if the store named with
+            ``--grants`` cannot be opened or cannot list its grants.
     """
     requested: str | None = args.directory
     pattern: str = args.pattern
@@ -805,6 +809,7 @@ def _validate_policies(args: argparse.Namespace) -> int:
     format_check: bool = args.format_check
     as_json: bool = args.json
     applications: list[str] = list(args.app or ())
+    grants_dsn: str | None = args.grants
     directory = Path(requested) if requested else pack_root()
     if not directory.is_dir():
         raise ConfigurationError(f"{str(directory)!r} is not a directory")
@@ -828,6 +833,15 @@ def _validate_policies(args: argparse.Namespace) -> int:
     # Imported before anything is reported, so an application that does not load fails the
     # command rather than leaving half a report above the error.
     protected = _protected_by(applications) if applications else ()
+    # Read before anything is reported, for the same reason: a store that will not open, or
+    # cannot say what it holds, fails the command rather than passing for an empty one.
+    store_name: str | None = None
+    held: tuple[GrantRecord, ...] = ()
+    unbound_grants: list[str] = []
+    grant_warnings: list[str] = []
+    if grants_dsn is not None:
+        store_name, held = _constraint_grants(grants_dsn)
+        unbound_grants, grant_warnings = _unbound_grants(held, protected)
     unbound: list[str] = []
     unbound_warnings: list[str] = []
     compared = bool(applications) and ceiling_error is None and not unparseable
@@ -866,12 +880,16 @@ def _validate_policies(args: argparse.Namespace) -> int:
         lines.append(
             f"  app:      {', '.join(applications)} ({len(protected)} protected callable(s))"
         )
+    if store_name is not None:
+        lines.append(f"  store:    {store_name} ({len(held)} active constraint grant(s))")
     lines += [f"  error: the policy set does not parse: {message}" for message in file_errors]
     if ceiling_error is not None:
         lines.append(f"  error: {ceiling_error}")
     lines += [f"  error: {name} does not parse" for name in unparseable]
     lines += [f"  error: {message}" for message in unbound]
     lines += [f"  warning: {message}" for message in unbound_warnings]
+    lines += [f"  error: {message}" for message in unbound_grants]
+    lines += [f"  warning: {message}" for message in grant_warnings]
     lines += [
         f"  error: policy {policy_id!r}: {message}"
         for policy_id, messages in sorted(policy_errors.items())
@@ -930,6 +948,30 @@ def _validate_policies(args: argparse.Namespace) -> int:
     elif applications:
         lines.append("  arguments:  not compared - the policy set does not load")
 
+    if unbound_grants:
+        lines.append(
+            f"  grants:     failed - {len(unbound_grants)} constraint grant argument(s) no "
+            "protected callable accepts"
+        )
+        exit_code = EXIT_FAILED
+    elif store_name is not None and held:
+        lines.append(
+            "  grants:     passed - every constraint grant argument is one a callable accepts"
+        )
+    elif store_name is not None:
+        # Said in so many words: a pass over nothing reads like a pass over everything.
+        lines.append("  grants:     passed - the store holds no active constraint grant")
+
+    # Present only with --grants, so the document a run without it prints is the one it
+    # always printed.
+    about_grants: dict[str, object] = {}
+    if store_name is not None:
+        about_grants = {
+            "grant_store": store_name,
+            "constraint_grants": len(held),
+            "unbound_grant_arguments": unbound_grants,
+            "grant_warnings": grant_warnings,
+        }
     _emit(
         {
             "directory": str(directory),
@@ -948,6 +990,7 @@ def _validate_policies(args: argparse.Namespace) -> int:
             "unbound_ceiling_arguments": unbound,
             "application_warnings": unbound_warnings,
             "exit_code": exit_code,
+            **about_grants,
         },
         as_json=as_json,
         lines=lines,
@@ -1102,14 +1145,143 @@ def _unbound_ceilings(policies: str, metas: Sequence[ProtectedMeta]) -> tuple[li
                     "so it bounds nothing"
                 )
                 continue
-            accepted = sorted({name for meta in candidates for name in meta.spec.parameters})
-            shown = ", ".join(accepted[:ACCEPTED_SHOWN]) or "none"
-            if len(accepted) > ACCEPTED_SHOWN:
-                shown += f" and {len(accepted) - ACCEPTED_SHOWN} more"
             errors.append(
                 f"policy {entry.policy_id!r}: the ceiling names {argument!r}, but "
-                f"{_lacking(candidates)}, so it bounds nothing (parameters: {shown})"
+                f"{_lacking(candidates)}, so it bounds nothing "
+                f"(parameters: {_parameters_of(candidates)})"
             )
+    return errors, warnings
+
+
+def _parameters_of(metas: Sequence[ProtectedMeta]) -> str:
+    """List the parameter names these callables do have, so a finding shows the real ones."""
+    accepted = sorted({name for meta in metas for name in meta.spec.parameters})
+    shown = ", ".join(accepted[:ACCEPTED_SHOWN]) or "none"
+    if len(accepted) > ACCEPTED_SHOWN:
+        shown += f" and {len(accepted) - ACCEPTED_SHOWN} more"
+    return shown
+
+
+def _constraint_grants(dsn: str) -> tuple[str, tuple[GrantRecord, ...]]:
+    """Read every active constraint grant out of the store a DSN names.
+
+    Args:
+        dsn: The ``--grants`` value, resolved exactly as ``--store`` is on the other commands.
+
+    Returns:
+        The store's name and its constraint grants that are neither revoked nor expired at
+        this moment, oldest first.
+
+    Raises:
+        ConfigurationError: If the DSN names an unknown backend, the store cannot be read, or
+            the store cannot list its grants. The last is refused rather than skipped: a
+            store that cannot be enumerated has not been checked, and reporting a pass over
+            it would be reporting a pass over nothing.
+    """
+    store = build_grant_store(dsn)
+    if store is None:  # pragma: no cover - build_grant_store raises before this can happen
+        raise ConfigurationError(f"--grants {dsn!r} built no grant store")
+    try:
+        if not isinstance(store, SupportsGrantListing):
+            raise ConfigurationError(
+                f"--grants: grant store {store.name!r} cannot list its grants (it has no "
+                "all_grants method), so its constraint grants were not compared with the "
+                "application"
+            )
+        held = store.all_grants()
+    finally:
+        _close(store)
+    return store.name, tuple(record for record in held if record.spec.kind == "constraint")
+
+
+_PROBE_ARGUMENT: Final = "argument"
+"""Stand-in argument name for asking which callables a constraint's action reaches."""
+
+
+def _reached_by(action: str, metas: Sequence[ProtectedMeta]) -> tuple[bool, list[ProtectedMeta]]:
+    """Find the callables a constraint granted for ``action`` applies to a call of.
+
+    Not decided here. The grant's action is reduced to the spelling a store keeps it under,
+    and the question is then put to :meth:`~sentrykit.context.Principal.constraints_for` --
+    the lookup the engine makes on every governed call -- for a principal holding nothing but
+    a constraint under that key. Whatever the engine would apply, this finds, and a spelling
+    the engine would not match is not matched here either.
+
+    Args:
+        action: The action as the grant carries it: ``*``, a bare id or a full uid.
+        metas: What the application's callables are protected as.
+
+    Returns:
+        Whether the grant is for every action, and the callables it reaches.
+    """
+    try:
+        key = action_key(action)
+    except ConfigurationError:
+        # A grant written through a store always carries an action that reads. One that does
+        # not was edited by hand, and the shipped stores materialize it as a rule on every
+        # action, so that is what it is compared as.
+        key = WILDCARD_ACTION
+    holder = Principal(
+        id=_PROBE_ARGUMENT,
+        constraints={key: ConstraintSet(arguments={_PROBE_ARGUMENT: ArgumentConstraint()})},
+    )
+    reached = [meta for meta in metas if holder.constraints_for(meta.action)]
+    return key == WILDCARD_ACTION, reached
+
+
+def _unbound_grants(
+    grants: Sequence[GrantRecord], metas: Sequence[ProtectedMeta]
+) -> tuple[list[str], list[str]]:
+    """Find every constraint grant whose argument no protected callable has a parameter for.
+
+    The same mistake a ceiling can make, in the other place a constraint lives. A grant
+    constraining ``limt`` is stored, passes the check a store runs at the write -- which asks
+    whether the constraint can be satisfied, not whether the name is real -- and bounds
+    nothing, while whoever reads the grant list sees a restriction.
+
+    An error is only what is certain. A grant for one action is compared with the callables
+    protected as that action and no others, and when the application protects none as that
+    action it is a warning: one store can serve two applications. A grant for every action is
+    an error only when no protected callable at all accepts the name.
+
+    A finding names the principal, the grant's id, the action and the argument, which is what
+    an operator needs to revoke it. It never carries the constraint's rules: an allow-set can
+    enumerate the very values it fences off, and this report is printed into build logs.
+
+    Args:
+        grants: The constraint grants to compare, as a store listed them.
+        metas: What the application's callables are protected as.
+
+    Returns:
+        The errors, each a grant whose constraint bounds nothing, and the warnings.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    for record in grants:
+        spec = record.spec
+        argument = spec.subject
+        everywhere, candidates = _reached_by(spec.action, metas)
+        scope = "every action" if everywhere else spec.action
+        grant = f"grant {record.id} to {spec.principal!s} for {scope}"
+        if not candidates:
+            warnings.append(
+                f"{grant} constrains {argument!r}, and no callable in the application is "
+                "protected as that action"
+            )
+            continue
+        if any(_accepts(meta, argument) for meta in candidates):
+            continue
+        supplied = [meta for meta in candidates if argument in meta.spec.injected]
+        if supplied:
+            errors.append(
+                f"{grant}: the constraint names {argument!r}, which the framework supplies "
+                f"to {supplied[0].spec.name} and no caller proposes, so it bounds nothing"
+            )
+            continue
+        errors.append(
+            f"{grant}: the constraint names {argument!r}, but {_lacking(candidates)}, so "
+            f"it bounds nothing (parameters: {_parameters_of(candidates)})"
+        )
     return errors, warnings
 
 
@@ -1694,6 +1866,16 @@ def build_parser() -> argparse.ArgumentParser:
             "called with no arguments."
         ),
     )
+    validate.add_argument(
+        "--grants",
+        default=None,
+        metavar="DSN",
+        help=(
+            "With --app: read this grant store and check that every argument an active "
+            "constraint grant names is one a protected callable accepts. The constraints' "
+            "own values are never printed."
+        ),
+    )
 
     starter = policy_commands.add_parser(
         "starter",
@@ -1870,12 +2052,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         rather than as a traceback — an operator mistyping a DSN has made a mistake, not
         found a bug.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     command: str = args.command
     try:
         if command == "policy":
             subcommand: str = args.policy_command
             if subcommand == "validate":
+                if args.grants is not None and not args.app:
+                    # A usage error, like any other missing flag, and said before anything is
+                    # opened: the store's grants name arguments, and only an application says
+                    # which arguments exist.
+                    parser.error(
+                        "--grants needs --app: a constraint grant is compared with the "
+                        "parameters of the callables an application protects, and without "
+                        "an application there is nothing to compare it with"
+                    )
                 return _validate_policies(args)
             if subcommand == "starter":
                 return _policy_starter(args)

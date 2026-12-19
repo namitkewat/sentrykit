@@ -41,7 +41,13 @@ from sentrykit.context import Principal
 from sentrykit.errors import ConfigurationError
 from sentrykit.registry import parse_dsn
 from sentrykit.stores import sqlite as sqlite_backend
-from sentrykit.stores.base import GrantRecord, GrantSpec, GrantStore, SupportsClose
+from sentrykit.stores.base import (
+    GrantRecord,
+    GrantSpec,
+    GrantStore,
+    SupportsClose,
+    SupportsGrantListing,
+)
 from sentrykit.stores.jsonfile import JsonFileGrantStore
 from sentrykit.stores.memory import InMemoryGrantStore
 from sentrykit.stores.sqlite import SCHEMA_VERSION, SqliteAuditSink, SqliteGrantStore
@@ -572,6 +578,60 @@ def test_grants_are_listed_oldest_first(open_store: StoreFactory) -> None:
     listed = [record.spec.subject for record in open_store().grants_for("alice")]
 
     assert listed == ["first", "second", "third"]
+
+
+def test_the_store_can_list_its_grants(open_store: StoreFactory) -> None:
+    assert isinstance(open_store(), SupportsGrantListing)
+
+
+def test_every_principals_grants_are_listed_oldest_first_after_a_reopen(
+    open_store: StoreFactory,
+) -> None:
+    store = open_store()
+    first = store.grant(_role("support"), now=MONDAY)
+    second = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    third = store.grant(_role("oncall"), now=MONDAY)
+
+    listed = open_store().all_grants()
+
+    assert [record.id for record in listed] == [first.id, second.id, third.id]
+
+
+def test_a_revoked_and_an_expired_grant_are_left_out_of_the_listing_by_default(
+    open_store: StoreFactory,
+) -> None:
+    store = open_store()
+    revoked = store.grant(_role("support"), now=MONDAY)
+    expired = store.grant(_role("oncall", expires_at=TUESDAY), now=MONDAY)
+    standing = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    store.revoke(revoked.id, revoked_by="root", now=TUESDAY)
+
+    with freeze_time(FRIDAY):
+        reopened = open_store()
+        active = reopened.all_grants()
+        history = reopened.all_grants(include_inactive=True)
+
+    assert [record.id for record in active] == [standing.id]
+    # The history keeps the order the grants were made in, not the order they ended in.
+    assert [record.id for record in history] == [revoked.id, expired.id, standing.id]
+
+
+def test_the_listing_sees_a_grant_another_store_made(open_store: StoreFactory) -> None:
+    reader = open_store()
+    assert reader.all_grants() == ()
+
+    made = open_store().grant(_role(), now=MONDAY)
+
+    assert [record.id for record in reader.all_grants()] == [made.id]
+
+
+def test_a_closed_store_still_lists_its_grants(open_store: StoreFactory) -> None:
+    store = open_store()
+    made = store.grant(_role(), now=MONDAY)
+
+    store.close()
+
+    assert [record.id for record in store.all_grants()] == [made.id]
 
 
 def test_the_store_contributes_the_nodes_its_edges_point_at_but_never_principals(
