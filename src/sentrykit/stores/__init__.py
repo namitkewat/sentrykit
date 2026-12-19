@@ -51,6 +51,7 @@ if TYPE_CHECKING:  # pragma: no cover - the type checker resolves what __getattr
         InMemoryGrantStore,
         InMemoryTokenVault,
     )
+    from sentrykit.stores.sqlite import SqliteAuditSink, SqliteGrantStore
 
 __all__ = [
     "AuditSink",
@@ -73,6 +74,8 @@ __all__ = [
     "PolicyBundle",
     "PolicyProvenance",
     "PolicySource",
+    "SqliteAuditSink",
+    "SqliteGrantStore",
     "SupportsClose",
 ]
 
@@ -86,6 +89,8 @@ _LAZY: Final[dict[str, str]] = {
     "InMemoryTokenVault": "sentrykit.stores.memory",
     "JsonFileGrantStore": "sentrykit.stores.jsonfile",
     "JsonlAuditSink": "sentrykit.stores.jsonl",
+    "SqliteAuditSink": "sentrykit.stores.sqlite",
+    "SqliteGrantStore": "sentrykit.stores.sqlite",
 }
 """Backend name to the module that defines it, imported on first access."""
 
