@@ -48,6 +48,14 @@ import cycle is created.
    :show-inheritance:
 ```
 
+## `sentrykit.stores.sqlite`
+
+```{eval-rst}
+.. automodule:: sentrykit.stores.sqlite
+   :members:
+   :show-inheritance:
+```
+
 ## `sentrykit.stores.memory`
 
 ```{eval-rst}
