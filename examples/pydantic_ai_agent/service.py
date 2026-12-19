@@ -28,8 +28,12 @@ it does not hold comes back as ``None``, and a *write* against one raises. These
 that judgement rather than overruling it — a ``None`` is reported as ``found: False``, and the
 raise is left to propagate. At an agent boundary that is worth being deliberate about, because
 an exception out of a tool body reaches the model as a failed call, which is also the shape a
-refusal has: converting "there is no such order" into one would blur the single distinction a
+refusal has: converting "there is no such row" into one would blur the single distinction a
 model most needs, between policy saying no and nothing being there.
+
+:func:`read_order` is where the two meet, and the gate answers first. It is decided against the
+order the call names, and an id the desk does not hold sits in no project, so the read is
+refused before the body is asked anything.
 
 ## Python defaults, and when not to write one
 
@@ -47,10 +51,11 @@ the argument being narrowed.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 from examples import desk
-from sentrykit import current_principal, protect
+from sentrykit import EntityRef, current_principal, protect
 
 # The desk is reached through the module rather than by importing its functions one by one.
 # One of them is called ``approve_refund``, and a bare import of that name would be shadowed by
@@ -175,21 +180,44 @@ def search_orders(region: str, limit: int, status: str = "open") -> dict[str, ob
     }
 
 
-# One fixed order, on purpose, and it is a simplification worth naming. This tool is authorized
-# against ``Order::"ord-0003"`` whatever ``order_id`` it is then called with, because a tool
-# manifest is filtered by asking "would this be refused" before any argument exists -- and a
-# resource that depends on an argument cannot be asked about yet. A real tool that takes an id
-# has to be decided against *that* id: pass ``resource=`` a function of the arguments, as the
-# web examples' ``read_order`` does. Such a tool is then always listed, and each call is
-# decided on the order it names. Copy that shape, not this one.
-@protect(action='Action::"orders.read"', resource='Order::"ord-0003"')
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    """The resource a read is decided against: the order the call asked for.
+
+    Not a fixed order. Authorizing ``Order::"ord-0003"`` and then reading whichever id the
+    model proposed would check one order and serve another.
+
+    A reference and never text, so what the model wrote supplies the id and cannot supply the
+    type. A proposal that names no order raises ``KeyError`` here, which the engine reports as
+    ``DefaultUnavailable`` for ``order_id``: nothing can be decided about an order nobody named.
+
+    Args:
+        arguments: The proposed arguments, as the callable would receive them.
+
+    Returns:
+        The ``Order`` entity for the proposed ``order_id``.
+    """
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
 def read_order(order_id: str) -> dict[str, object]:
     """Read one order.
 
-    The relationship case. Nothing about the principal appears in the policy that permits
-    this: alice reaches ``Project::"orders-eu"`` through her team and division, the order
-    reaches it as a parent, and Cedar resolves both walks. bob's chain is the same length and
-    ends somewhere else, so the identical call is refused for him.
+    The relationship case, decided per order. ``resource=`` is a function of the proposed
+    arguments, so each call is authorized against the order it names. Nothing about the
+    principal appears in the policies that permit it: alice reaches ``Project::"orders-eu"``
+    through her team and division, bob reaches ``Project::"orders-us"`` through his, every
+    order hangs off one of the two, and Cedar resolves both walks. So alice reads ``ord-0003``
+    and is refused ``ord-0001``, and bob's answers to the same two calls are the other way
+    round.
+
+    That is also why this tool is in every caller's manifest. The manifest is filtered before
+    the model has proposed anything, and a resource that depends on an argument cannot be asked
+    about yet: no single answer would be right for bob, who may read one of those orders and
+    not the other. It is offered, and each dispatch decides.
+
+    In the ``_authz`` envelope ``resource`` is the order that was asked for, on an allow and on
+    a refusal alike.
 
     Args:
         order_id: Which order to read.
@@ -197,9 +225,9 @@ def read_order(order_id: str) -> dict[str, object]:
     Returns:
         The order with its customer, its shipping address, its priced lines and its shipment,
         beside ``found: True``, annotated with ``_authz`` in place. ``shipment`` is ``None``
-        for an order not yet dispatched. An id the desk does not hold comes back as
-        ``found: False`` and nothing else — a miss the desk itself answers rather than raises,
-        reported here as what it is.
+        for an order not yet dispatched. An order whose row has gone from the desk since the
+        graph was seeded comes back as ``found: False`` and nothing else — a miss the desk
+        itself answers rather than raises, reported here as what it is.
     """
     order = desk.order_detail(order_id)
     if order is None:

@@ -10,17 +10,21 @@ may finalize an async-generator fixture in a different task than it set it up in
 ``Attempted to exit cancel scope in a different task``. Entering and leaving in the test's own
 task is the only shape that is correct.
 
-Two things are asked here that the web suite has no analogue for:
+Three things are asked here, and the web suite has no analogue for the first:
 
 * **The manifest is per-principal.** ``tools/list`` is filtered by the same gate that enforces
   dispatch, and the two halves of that invariant (:mod:`sentrykit.integrations.tools`) are
   asserted *together* — a test that only checked the hiding would go green against a server
   that hid a tool and then happily ran it.
+* **A read is decided against the order the call names.** ``read_order`` declares its resource
+  as a function of its arguments, so the same tool answers one principal with an allow and a
+  refusal depending on which order they asked for. A manifest probe names no order, so the tool
+  is listed for everyone signed in and the refusal happens at dispatch.
 * **The relationship is multi-hop.** ``read_order`` is permitted by a policy naming only
   ``Project::"orders-eu"`` at both ends, four edges away from the caller. Cedar resolves
   User → Team → Division → Project ∋ Order; nothing in the tool, the server or the test says
-  so. Cutting one edge (``create_server(severed=True)``) flips both the dispatch and the
-  manifest, which is the evidence that the graph and not a hard-coded list is doing the work.
+  so. Cutting one edge (``create_server(severed=True)``) flips the dispatch, which is the
+  evidence that the graph and not a hard-coded list is doing the work.
 """
 
 from __future__ import annotations
@@ -44,6 +48,9 @@ import sentrykit
 from sentrykit.integrations.base import DEFAULT_PRINCIPAL_HEADER
 from sentrykit.integrations.mcp import MCPProvider, governed_tool, protect_server
 from sentrykit.stores.memory import InMemoryAuditSink
+
+READ = 'Action::"orders.read"'
+"""The action every ``read_order`` decision is made about, as an envelope spells it."""
 
 PRINCIPAL_KEY = DEFAULT_PRINCIPAL_HEADER
 """The ``_meta`` key the example server and every client below carry the principal in.
@@ -324,20 +331,54 @@ async def test_one_dispatch_writes_exactly_one_audit_record() -> None:
 async def test_the_manifest_is_per_principal_and_hiding_is_not_the_enforcement() -> None:
     """Both halves of the invariant in :mod:`sentrykit.integrations.tools`, in one test.
 
-    Alice is shown ``read_order`` and bob is not — and bob calling it anyway, having skipped
-    ``tools/list`` entirely, is refused just the same. Asserting only the hiding would leave a
-    server that hid the tool and then ran it looking perfectly healthy.
+    ``search_orders`` has a fixed resource and bob holds no grant for it, so alice is shown it
+    and bob is not — and bob calling it anyway, having skipped ``tools/list`` entirely, is
+    refused just the same. Asserting only the hiding would leave a server that hid the tool and
+    then ran it looking perfectly healthy.
     """
     async with serving() as caller:
         alice_manifest = await caller.manifest(user="alice")
         bob_manifest = await caller.manifest(user="bob")
-        bob_direct = await caller.call("read_order", {"order_id": "ord-0003"}, user="bob")
+        bob_direct = await caller.call("search_orders", user="bob")
 
-    assert "read_order" in alice_manifest
-    assert "read_order" not in bob_manifest
+    assert "search_orders" in alice_manifest
+    assert "search_orders" not in bob_manifest
     assert bob_direct.is_error is True
     assert payload_of(bob_direct)["error"] == "AuthzDenied"
     assert authz_of(bob_direct)["decision"] == "deny"
+
+
+@pytest.mark.integration
+async def test_a_tool_decided_per_order_is_listed_for_everyone_and_refused_at_dispatch() -> None:
+    """``read_order`` is in bob's manifest, and his read of alice's order is still refused.
+
+    Its resource is whichever order a call names, and a manifest probe names none, so there is
+    nothing to decide when ``tools/list`` is answered: the tool is listed for every signed-in
+    principal and the dispatch is where the answer is given. The refusal has to say what was
+    refused, so the envelope is asserted to name the action and the order bob asked for.
+
+    The other three assertions are what keep this from reading as "the filter is off". Tools
+    with a fixed resource and no grant are still hidden from bob, and nobody at all is shown
+    anything without a principal.
+    """
+    async with serving() as caller:
+        alice_manifest = await caller.manifest(user="alice")
+        bob_manifest = await caller.manifest(user="bob")
+        anonymous_manifest = await caller.manifest()
+        refused = await caller.call("read_order", {"order_id": "ord-0003"}, user="bob")
+
+    assert "read_order" in alice_manifest
+    assert "read_order" in bob_manifest
+    assert refused.is_error is True
+    assert payload_of(refused)["error"] == "AuthzDenied"
+    assert authz_of(refused)["decision"] == "deny"
+    assert authz_of(refused)["action"] == READ
+    assert authz_of(refused)["resource"] == 'Order::"ord-0003"'
+
+    assert bob_manifest == ("desk_status", "read_order", "export_orders")
+    assert "search_orders" not in bob_manifest
+    assert "approve_refund" not in bob_manifest
+    assert anonymous_manifest == ()
 
 
 @pytest.mark.integration
@@ -366,6 +407,104 @@ async def test_an_unauthenticated_caller_is_shown_no_tools_at_all() -> None:
     assert manifest == ()
 
 
+# --- one tool, decided against the order each call names ------------------------------------
+
+
+@pytest.mark.integration
+async def test_a_read_is_decided_against_the_order_the_call_names() -> None:
+    """Alice reads the order in her project and is refused the one in bob's, by one tool.
+
+    ``ord-0003`` is booked in the EU and ``ord-0001`` in the US, so they sit in different
+    projects. Nothing about the tool differs between the two calls — same principal, same
+    action, same argument name — so the only thing left to have decided them is the order that
+    was asked for. The refusal names it: the envelope carries the action and the *requested*
+    order, where authorizing one fixed order would have named that one and served this one.
+    """
+    async with serving() as caller:
+        allowed = await caller.call("read_order", {"order_id": "ord-0003"}, user="alice")
+        refused = await caller.call("read_order", {"order_id": "ord-0001"}, user="alice")
+
+    assert allowed.is_error is not True
+    assert payload_of(allowed)["order_id"] == "ord-0003"
+    assert payload_of(allowed)["region"] == "eu"
+    assert authz_of(allowed)["decision"] == "allow"
+    assert authz_of(allowed)["resource"] == 'Order::"ord-0003"'
+
+    assert refused.is_error is True
+    assert payload_of(refused)["error"] == "AuthzDenied"
+    assert "region" not in payload_of(refused), "a refused read must not carry the order"
+    assert authz_of(refused)["decision"] == "deny"
+    assert authz_of(refused)["action"] == READ
+    assert authz_of(refused)["resource"] == 'Order::"ord-0001"'
+
+
+@pytest.mark.integration
+async def test_a_second_principal_reads_the_orders_the_first_is_refused() -> None:
+    """Bob's answers to the same two calls are the other way round.
+
+    Which is what shows the hierarchy deciding rather than the tool. Were ``read_order`` gated
+    on a role, or on one fixed order, bob's two answers would match alice's or be refusals
+    both; they are the mirror image, because his chain ends at ``Project::"orders-us"`` and
+    each order hangs off the project of the region it was booked in.
+    """
+    async with serving() as caller:
+        allowed = await caller.call("read_order", {"order_id": "ord-0001"}, user="bob")
+        refused = await caller.call("read_order", {"order_id": "ord-0003"}, user="bob")
+
+    assert allowed.is_error is not True
+    assert payload_of(allowed)["order_id"] == "ord-0001"
+    assert payload_of(allowed)["region"] == "us"
+    assert authz_of(allowed)["resource"] == 'Order::"ord-0001"'
+    assert authz_of(allowed)["principal"] == 'User::"bob"'
+
+    assert refused.is_error is True
+    assert payload_of(refused)["error"] == "AuthzDenied"
+    assert authz_of(refused)["action"] == READ
+    assert authz_of(refused)["resource"] == 'Order::"ord-0003"'
+
+
+@pytest.mark.integration
+async def test_an_order_the_desk_does_not_hold_is_refused_like_somebody_elses() -> None:
+    """An unknown id is in no project, so the gate refuses it before the desk is asked.
+
+    The two refusals are compared whole, apart from the resource each one names. A read that
+    answered ``found: False`` for an unknown id and ``AuthzDenied`` for a real one would tell
+    any caller which order ids exist.
+    """
+    async with serving() as caller:
+        unknown = await caller.call("read_order", {"order_id": "ord-9999"}, user="alice")
+        another_project = await caller.call("read_order", {"order_id": "ord-0001"}, user="alice")
+
+    assert unknown.is_error is True
+    assert authz_of(unknown)["resource"] == 'Order::"ord-9999"'
+    assert "found" not in payload_of(unknown)
+
+    def without_resource(result: CallToolResult) -> dict[str, Any]:
+        """The refusal body with the one field that has to differ taken out."""
+        body = dict(payload_of(result))
+        body["_authz"] = {k: v for k, v in body["_authz"].items() if k != "resource"}
+        return body
+
+    assert without_resource(unknown) == without_resource(another_project)
+
+
+@pytest.mark.integration
+async def test_a_read_that_names_no_order_is_refused_for_the_missing_argument() -> None:
+    """With no ``order_id`` there is no order to decide about, and the refusal says which.
+
+    ``order_id`` is advertised as omittable like every argument policy could supply, so a model
+    can send the call without it. Nothing supplies one, and the resource cannot be derived
+    from an argument that is not there: the call is refused as ``DefaultUnavailable`` naming
+    ``order_id``, which is the caller's to fix, and not as a denial of some order nobody named.
+    """
+    async with serving() as caller:
+        result = await caller.call("read_order", user="alice")
+
+    assert result.is_error is True
+    assert payload_of(result)["error"] == "DefaultUnavailable"
+    assert [item["name"] for item in authz_of(result)["rejected"]] == ["order_id"]
+
+
 # --- the multi-hop relationship -------------------------------------------------------------
 
 
@@ -389,13 +528,16 @@ async def test_a_four_hop_relationship_permits_a_call_no_policy_names_directly()
 
 
 @pytest.mark.integration
-async def test_cutting_one_edge_of_the_chain_denies_and_hides_the_same_call() -> None:
-    """One removed parent edge, and alice loses both the permission and the advertisement.
+async def test_cutting_one_edge_of_the_chain_denies_the_same_call() -> None:
+    """One removed parent edge, and alice loses the permission.
 
     Same policy text, same role, same tool, same arguments as the test above — the only
     difference is that ``Team::"eu-support"`` no longer has ``Division::"emea"`` as a parent.
     That the outcome flips is the proof that the chain, and not a list somebody typed, is what
     granted the call.
+
+    The tool stays in her manifest, as it does for everybody: which order a call is about is
+    not known until the call names one, so the lost edge shows at dispatch and nowhere else.
     """
     async with serving(severed=True) as caller:
         result = await caller.call("read_order", {"order_id": "ord-0003"}, user="alice")
@@ -403,7 +545,8 @@ async def test_cutting_one_edge_of_the_chain_denies_and_hides_the_same_call() ->
 
     assert result.is_error is True
     assert payload_of(result)["error"] == "AuthzDenied"
-    assert "read_order" not in manifest
+    assert authz_of(result)["resource"] == 'Order::"ord-0003"'
+    assert "read_order" in manifest
 
 
 @pytest.mark.integration
@@ -412,15 +555,21 @@ async def test_severing_the_chain_leaves_the_role_gate_alone() -> None:
 
     Without this the previous test would also pass against a store that had simply lost alice.
     The whole manifest is pinned rather than one membership, because what makes the point is
-    that ``read_order`` is the *only* thing missing from it: everything she holds by role is
-    still advertised, so the one tool that went is the one the cut edge was carrying.
+    that it is the manifest she has on the intact graph: everything she holds by role is still
+    advertised, and ``read_order`` is listed whoever asks.
     """
     async with serving(severed=True) as caller:
         result = await caller.call("search_orders", user="alice")
         manifest = await caller.manifest(user="alice")
 
     assert result.is_error is not True
-    assert manifest == ("desk_status", "brief_orders", "search_orders", "issue_refund")
+    assert manifest == (
+        "desk_status",
+        "brief_orders",
+        "search_orders",
+        "read_order",
+        "issue_refund",
+    )
 
 
 @pytest.mark.integration
@@ -428,7 +577,8 @@ async def test_a_principal_on_the_other_branch_never_reaches_the_order() -> None
     """Bob's chain is intact and simply leads somewhere else: ``Project::"orders-us"``.
 
     So his refusal is not the severed graph's — it is the ordinary answer for a principal whose
-    relationships do not reach the resource, on a graph where alice's do.
+    relationships do not reach the resource, on a graph where alice's do. The tool is in his
+    manifest all the same, because there are orders his chain does reach.
     """
     async with serving() as caller:
         result = await caller.call("read_order", {"order_id": "ord-0003"}, user="bob")
@@ -436,7 +586,7 @@ async def test_a_principal_on_the_other_branch_never_reaches_the_order() -> None
 
     assert result.is_error is True
     assert payload_of(result)["error"] == "AuthzDenied"
-    assert "read_order" not in manifest
+    assert "read_order" in manifest
 
 
 # --- the middleware's other responsibilities --------------------------------------------------

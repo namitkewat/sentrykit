@@ -26,7 +26,7 @@ tool schemas, not in the arguments it proposes.
 | --- | --- |
 | `policies/10-orders.cedar` | Reviewed Cedar *logic* for the orders desk, including the argument ceiling |
 | `policies/20-refunds.cedar` | Reviewed Cedar logic for refunds — two rules about the relationship *between* arguments |
-| `policy.py` | `POLICY_DIR`/`POLICY_TEXT`, and `build_grants()`: the entity graph, roles and per-principal argument rules — *data* |
+| `policy.py` | `POLICY_DIR`/`POLICY_TEXT`, and `build_grants()`: the entity graph, one entity per order under its project (`order_entities()`), roles and per-principal argument rules — *data* |
 | `service.py` | The eight `@protect`-ed callables. No `RunContext`, no `deps`, no LLM |
 | `agent.py` | `build_agent()`: settings, grants, policy, provider, `governed_tool` — plus the deterministic drivers `offered_tools`, `propose`, `dispatch` and the printed demonstration |
 
@@ -53,14 +53,17 @@ that there is one place policy logic lives.
 
 | Principal | Role grant | Team | May |
 | --- | --- | --- | --- |
-| `alice` | `support` | `eu-support` | search, read EU orders, brief, issue refunds up to the desk limit |
-| `bob` | `auditor` | `us-support` | export orders |
+| `alice` | `support` | `eu-support` | search, read the orders in `Project::"orders-eu"`, brief, issue refunds up to the desk limit |
+| `bob` | `auditor` | `us-support` | export orders, read the orders in `Project::"orders-us"` |
 | `dana` | `admin` | `eu-support` | everything support may do, plus approve refunds and exceed the desk limit |
 
 `Role::"admin"` has `Role::"support"` as a parent, so dana satisfies `principal in
 Role::"support"` without a second grant. `Team::"eu-support"` → `Division::"emea"` →
-`Project::"orders-eu"`, and `Order::"ord-0003"` hangs off the same project — which is how
-`read_order` is decided without either side of the permit naming a person.
+`Project::"orders-eu"`, and `Team::"us-support"` → `Division::"amer"` → `Project::"orders-us"`.
+Every order on the desk hangs off one of those two projects — `eu` and `uk` orders off the
+first, `us` orders off the second, one parent edge each, built from the desk's own rows by
+`order_entities()` — which is how `read_order` is decided per order without either side of a
+permit naming a person.
 
 Their argument rules, all of them *data* in the grant store:
 
@@ -81,9 +84,9 @@ Their argument rules, all of them *data* in the grant store:
 pixi run -e agent run-agent        # python -m examples.pydantic_ai_agent.agent
 ```
 
-It prints each principal's manifest, every flow below with its outcome, the ceiling case, the
-nested decision, which policy decided two refusals, and then a free-form run on whatever model
-it found. sentrykit logs a `Argument dropped by policy` warning on stderr for every rejection,
+It prints each principal's manifest, every flow below with its outcome, two orders read on
+behalf of two people, the ceiling case, the nested decision, which policy decided two refusals,
+and then a free-form run on whatever model it found. sentrykit logs a `Argument dropped by policy` warning on stderr for every rejection,
 one per narrowed argument.
 
 `build_agent()` calls `configure(verbosity="verbose")` so the envelope carries processed
@@ -194,7 +197,6 @@ from examples.pydantic_ai_agent.agent import (
 from examples.pydantic_ai_agent.service import (
     approve_refund,
     export_orders,
-    read_order,
     search_orders,
 )
 
@@ -214,7 +216,7 @@ Same agent, same seven registered tools:
 asyncio.run(offered_tools(agent, Caller("alice")))
 # ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund']
 asyncio.run(offered_tools(agent, Caller("bob")))
-# ['desk_status', 'export_orders']
+# ['desk_status', 'read_order', 'export_orders']
 asyncio.run(offered_tools(agent, Caller("dana")))
 # ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund', 'approve_refund']
 ```
@@ -226,6 +228,11 @@ the entitlement is decidable before the model proposes anything, and the argumen
 decided once it has. Where a policy genuinely has to be written the other way,
 `governed_tool(..., filter_manifest=False)` opts that one tool out of filtering, and
 enforcement is completely intact.
+
+`read_order` is in all three lists, bob's included, and no probe put it there. The order it is
+decided against is whichever one the model names, and nothing has been named when a manifest is
+built, so there is nothing to refuse yet. It is offered to every caller and each dispatch is
+decided on the order it asks for — flows 7 and 8 below.
 
 ### 1 — the bare decorator
 
@@ -339,25 +346,61 @@ Reject-and-refill: a value the principal may not pass is discarded and their def
 gap. The rejection names `support-may-search` because the reviewed ceiling is what refused her;
 a rejection from her own grant names the grant instead.
 
-### 7 and 8 — a relationship, resolved by Cedar
+### 7 and 8 — a relationship, resolved by Cedar, decided per order
 
 ```python
 asyncio.run(propose(agent, Caller("alice"), "read_order", order_id="ord-0003"))
 # -> allowed
-asyncio.run(dispatch(agent, Caller("bob"), read_order, order_id="ord-0003"))
+asyncio.run(propose(agent, Caller("bob"), "read_order", order_id="ord-0003"))
 # -> denied: The policy denied action Action::"orders.read".
 ```
 
-Same call, same argument, same chain length. Nothing in the permit names either of them:
-alice's team rolls up to `Project::"orders-eu"` and bob's to `Project::"orders-us"`.
-`read_order` is hidden from bob's manifest, so the second one has to go around the model —
-which is the next section's point.
+Same call, same argument, same chain length. Nothing in either permit names either of them:
+alice's team rolls up to `Project::"orders-eu"` and bob's to `Project::"orders-us"`, and
+`ord-0003` is an EU order. Both calls are the *model's* proposal — `read_order` is in bob's
+manifest, so nothing has to go around it to reach the refusal.
 
 Alice's answer is the order in full — customer, one-line address, priced lines and shipment —
-beside `'found': True`. An id the desk does not hold comes back as `{'order_id': …, 'found':
-False}` instead of raising, because an exception out of a tool body reaches the model as a
-failed call, which is exactly the shape a refusal has. A row that is not there and a call that
-was refused are two different answers, and blurring them would cost the model the one
+beside `'found': True`.
+
+`read_order` takes an `order_id`, so what it is authorized against is a function of the
+proposal and not a fixed resource:
+
+```python
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
+def read_order(order_id: str) -> dict[str, object]: ...
+```
+
+A fixed `resource='Order::"ord-0003"'` on that signature would authorize one order and then
+serve whichever id the model proposed. Decided per order, alice is refused an order that sits
+in the other project, and the refusal names the order she asked for:
+
+```python
+asyncio.run(propose(agent, Caller("alice"), "read_order", order_id="ord-0001"))
+# {'detail': 'The policy denied action Action::"orders.read".',
+#  'error': 'AuthzDenied',
+#  '_authz': {'decision': 'deny',
+#             'reason': 'The policy denied action Action::"orders.read".',
+#             'action': 'Action::"orders.read"', 'resource': 'Order::"ord-0001"'}}
+asyncio.run(propose(agent, Caller("bob"), "read_order", order_id="ord-0001"))
+# -> allowed
+```
+
+Bob's two answers are alice's the other way round, which is what shows the hierarchy deciding
+and not the tool. `run-agent` prints the four of them together, with the resource each result's
+`_authz` names, under "one tool, decided per order".
+
+An id the desk does not hold — `ord-9999` — has no entity, so it sits in no project, no permit
+reaches it, and the gate refuses it before the tool body is asked anything: the same
+`AuthzDenied`, in the same words, so a refusal does not reveal which ids exist. The body still
+answers `{'order_id': …, 'found': False}` for a row that has gone from the desk since the
+graph was seeded, instead of raising, because an exception out of a tool body reaches the model
+as a failed call, which is exactly the shape a refusal has. A row that is not there and a call
+that was refused are two different answers, and blurring them would cost the model the one
 distinction it most needs.
 
 ### 9, 10, 11 — one argument, three fates
@@ -458,7 +501,7 @@ model a correction, not a dispatch:
 
 ```python
 asyncio.run(propose(agent, Caller("bob"), "search_orders", region="eu", limit=3))
-# "Unknown tool name: 'search_orders'. Available tools: 'desk_status', 'export_orders'"
+# "Unknown tool name: 'search_orders'. Available tools: 'desk_status', 'export_orders', 'read_order'"
 ```
 
 A host that ignores the manifest and dispatches the tool directly meets the identical decision:
@@ -585,6 +628,11 @@ decidable before the model has proposed anything. A tool with a required paramet
 policy default is refused on dispatch for everybody, and hiding every such tool from everybody
 would be a filter that lied. The same reasoning is why `issue_refund` opts out: a permit that
 conditions on a proposed argument cannot be decided before there are any.
+
+`read_order` is the tool for which there is no entitlement question to ask in advance. What it
+is decided against is the order a proposal names, so it is always offered and the refusal,
+where there is one, happens at dispatch — by the same decision that would have hidden a tool
+with a fixed resource.
 
 ## Two details worth copying
 

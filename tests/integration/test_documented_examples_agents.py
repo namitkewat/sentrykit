@@ -5,7 +5,7 @@ and `test_documented_examples_web.py` pins the web page; this pins the two agent
 `examples/mcp_server/README.md`, `examples/pydantic_ai_agent/README.md` — and the module
 docstrings of `sentrykit.integrations.mcp`, `sentrykit.integrations.pydantic_ai` and
 `sentrykit.integrations.tools`. It also pins `docs/agents.md`, the page a reader meets before
-either README — including the five blocks it reproduces from what `run-agent` prints, each
+either README — including the six blocks it reproduces from what `run-agent` prints, each
 checked by running the section that prints it and reading the block back out of the page.
 
 Same reason as ever, restated because it keeps mattering: documentation that has drifted from
@@ -46,8 +46,11 @@ from examples.mcp_server import service as mcp_service
 from examples.mcp_server.policy import POLICY_TEXT as MCP_POLICY_TEXT
 from examples.mcp_server.policy import build_grants as build_mcp_grants
 from examples.mcp_server.server import FLOWS as MCP_FLOWS
+from examples.mcp_server.server import PER_ORDER as MCP_PER_ORDER
 from examples.mcp_server.server import create_server
+from examples.pydantic_ai_agent import service as agent_service
 from examples.pydantic_ai_agent.agent import FLOWS as AGENT_FLOWS
+from examples.pydantic_ai_agent.agent import PER_ORDER as AGENT_PER_ORDER
 from examples.pydantic_ai_agent.agent import (
     Caller,
     build_agent,
@@ -58,6 +61,7 @@ from examples.pydantic_ai_agent.agent import (
     show_flows,
     show_free_form,
     show_nesting,
+    show_per_order,
     show_who_decided,
 )
 from examples.pydantic_ai_agent.agent import offered_tools as offered_tools_for
@@ -74,6 +78,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 
 import sentrykit
+from sentrykit.cedar import EntityRef
 from sentrykit.context import principal_context
 from sentrykit.decorator import protect
 from sentrykit.envelope import narrowing_guidance
@@ -95,6 +100,7 @@ from sentrykit.stores.memory import InMemoryAuditSink
 
 SEARCH = 'Action::"orders.search"'
 EXPORT = 'Action::"orders.export"'
+READ = 'Action::"orders.read"'
 ORDERS = 'Tool::"orders"'
 
 
@@ -185,6 +191,9 @@ def test_the_manifest_is_per_caller_exactly_as_the_readme_prints_it(
     `issue_refund` is in alice's and dana's because the permit authorizing it is
     unconditional — a permit reading `context.args` would evaluate to false against a probe
     that proposes nothing and hide the tool from the people who may use it.
+
+    `read_order` is in all three, bob's included, and no probe put it there: it is decided
+    against the order a proposal names, and a manifest is built before one has been named.
     """
     assert asyncio.run(offered_tools_for(agent, Caller("alice"))) == [
         "desk_status",
@@ -193,7 +202,11 @@ def test_the_manifest_is_per_caller_exactly_as_the_readme_prints_it(
         "read_order",
         "issue_refund",
     ]
-    assert asyncio.run(offered_tools_for(agent, Caller("bob"))) == ["desk_status", "export_orders"]
+    assert asyncio.run(offered_tools_for(agent, Caller("bob"))) == [
+        "desk_status",
+        "read_order",
+        "export_orders",
+    ]
     assert asyncio.run(offered_tools_for(agent, Caller("dana"))) == [
         "desk_status",
         "brief_orders",
@@ -358,6 +371,64 @@ def test_the_model_may_omit_both_arguments_and_gets_what_the_readme_prints(
 
 
 @pytest.mark.integration
+def test_the_per_order_read_returns_exactly_what_the_readme_prints(
+    agent: Agent[Caller, str],
+) -> None:
+    """The README — "a relationship, resolved by Cedar, decided per order", all four calls.
+
+    Flows 7 and 8 are one order asked for on behalf of two people; the two calls under them are
+    the other order asked for on behalf of the same two. The refusal is asserted whole because
+    its `resource` is the claim: it names `Order::"ord-0001"`, the order alice asked for, where
+    a tool authorized against one fixed order would have named that one and served this one.
+
+    Every call here is the model's own proposal. `read_order` is in bob's manifest, so his
+    refusal is reached through a run and not by going around one.
+    """
+    theirs = asyncio.run(propose(agent, Caller("alice"), "read_order", order_id="ord-0003"))
+    not_bobs = asyncio.run(propose(agent, Caller("bob"), "read_order", order_id="ord-0003"))
+    not_alices = asyncio.run(propose(agent, Caller("alice"), "read_order", order_id="ord-0001"))
+    bobs = asyncio.run(propose(agent, Caller("bob"), "read_order", order_id="ord-0001"))
+
+    assert theirs["found"] is True
+    assert theirs["order_id"] == "ord-0003"
+    assert theirs["_authz"]["decision"] == "allow"
+    assert not_bobs["error"] == "AuthzDenied"
+    assert not_bobs["_authz"]["resource"] == 'Order::"ord-0003"'
+    assert not_alices == {
+        "detail": 'The policy denied action Action::"orders.read".',
+        "error": "AuthzDenied",
+        "_authz": {
+            "decision": "deny",
+            "reason": 'The policy denied action Action::"orders.read".',
+            "action": READ,
+            "resource": 'Order::"ord-0001"',
+        },
+    }
+    assert bobs["found"] is True
+    assert bobs["order_id"] == "ord-0001"
+    assert bobs["_authz"]["resource"] == 'Order::"ord-0001"'
+
+
+@pytest.mark.integration
+def test_an_order_the_desk_does_not_hold_is_refused_as_the_readme_says(
+    agent: Agent[Caller, str],
+) -> None:
+    """The README — "the same `AuthzDenied`, in the same words": `ord-9999`, which is no order.
+
+    It has no entity, so it sits in no project and no permit reaches it. The gate answers
+    before the body is asked, which is why the answer is a refusal and not `found: False`.
+    """
+    unknown = asyncio.run(propose(agent, Caller("alice"), "read_order", order_id="ord-9999"))
+    elsewhere = asyncio.run(propose(agent, Caller("alice"), "read_order", order_id="ord-0001"))
+
+    assert unknown["error"] == "AuthzDenied"
+    assert "found" not in unknown
+    assert unknown["_authz"]["resource"] == 'Order::"ord-9999"'
+    assert unknown["detail"] == elsewhere["detail"]
+    assert unknown["_authz"]["reason"] == elsewhere["_authz"]["reason"]
+
+
+@pytest.mark.integration
 def test_a_call_whose_every_argument_was_refused_is_itself_refused(
     agent: Agent[Caller, str],
 ) -> None:
@@ -409,7 +480,8 @@ def test_a_hidden_tool_gets_the_model_the_correction_the_readme_quotes(
     correction = asyncio.run(propose(agent, Caller("bob"), "search_orders", region="eu", limit=3))
 
     assert correction == (
-        "Unknown tool name: 'search_orders'. Available tools: 'desk_status', 'export_orders'"
+        "Unknown tool name: 'search_orders'. "
+        "Available tools: 'desk_status', 'export_orders', 'read_order'"
     )
 
 
@@ -764,7 +836,7 @@ async def test_the_manifest_the_mcp_readme_prints_is_the_manifest_served() -> No
         "read_order",
         "issue_refund",
     ]
-    assert [tool.name for tool in bob.tools] == ["desk_status", "export_orders"]
+    assert [tool.name for tool in bob.tools] == ["desk_status", "read_order", "export_orders"]
     assert [tool.name for tool in dana.tools] == [
         "desk_status",
         "brief_orders",
@@ -1032,26 +1104,123 @@ async def test_the_mcp_readme_role_gate_prints_what_it_says() -> None:
 
 @pytest.mark.integration
 async def test_the_mcp_readme_hidden_tool_called_by_name_prints_what_it_says() -> None:
-    """The README — "Hiding is not the enforcement", including the resource it names."""
+    """The README — "Hiding is not the enforcement", including the resource it names.
+
+    `export_orders` has a fixed resource and alice holds no grant for it, so it is absent from
+    her manifest — and calling it by name anyway meets the identical refusal.
+    """
     async with serving() as client:
-        result = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=BOB)
+        listed = await client.list_tools(meta=ALICE)
+        result = await client.call_tool("export_orders", {"fmt": "csv"}, meta=ALICE)
 
     body = body_of(result)
+    assert "export_orders" not in [tool.name for tool in listed.tools]
     assert result.is_error is True
     assert body["error"] == "AuthzDenied"
-    assert body["_authz"]["resource"] == 'Order::"ord-0003"'
+    assert body["_authz"]["resource"] == ORDERS
 
 
 @pytest.mark.integration
 async def test_the_multi_hop_read_the_mcp_readme_showcases() -> None:
-    """The README — "Four hops, resolved by Cedar": `-> False ord-0003`, then `-> allow`."""
+    """The README — "Four hops, resolved by Cedar": `-> False allow`, then `-> True AuthzDenied`.
+
+    One order, asked for by two principals whose chains are the same length and end at
+    different projects.
+    """
     async with serving() as client:
         result = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=ALICE)
+        refused = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=BOB)
 
     body = body_of(result)
     assert result.is_error is not True
+    assert body["found"] is True
     assert body["order_id"] == "ord-0003"
     assert body["_authz"]["decision"] == "allow"
+    assert refused.is_error is True
+    assert body_of(refused)["error"] == "AuthzDenied"
+
+
+@pytest.mark.integration
+async def test_the_per_order_read_prints_what_the_mcp_readme_says_it_does() -> None:
+    """The README — "One tool, decided against the order each call names", both snippets.
+
+    Alice has just read `ord-0003`; `ord-0001` sits in the other project and she is refused it,
+    with an envelope naming the action and the order she asked for. Bob's read of that same
+    order is served, and carries the US order it is. The tool, the action and the argument
+    name are identical across all of it, so what decided each call is the order it named.
+    """
+    async with serving() as client:
+        refused = await client.call_tool("read_order", {"order_id": "ord-0001"}, meta=ALICE)
+        allowed = await client.call_tool("read_order", {"order_id": "ord-0001"}, meta=BOB)
+
+    assert refused.is_error is True
+    assert body_of(refused)["error"] == "AuthzDenied"
+    assert body_of(refused)["_authz"]["action"] == READ
+    assert body_of(refused)["_authz"]["resource"] == 'Order::"ord-0001"'
+
+    assert allowed.is_error is not True
+    assert body_of(allowed)["region"] == "us"
+    assert body_of(allowed)["_authz"]["resource"] == 'Order::"ord-0001"'
+
+
+def readme_block(readme: str, opens_with: str) -> list[str]:
+    """Return the non-blank lines of the one fenced block in a README that opens as given.
+
+    Args:
+        readme: The README's path, relative to the repository root.
+        opens_with: How the block's first line begins.
+
+    Returns:
+        The block's lines, blanks dropped.
+
+    Raises:
+        AssertionError: If the README carries no such block, or more than one.
+    """
+    text = Path(readme).read_text(encoding="utf-8")
+    blocks = [
+        block
+        for block in re.findall(r"^```[a-z]*\n(.*?)^```", text, re.S | re.M)
+        if block.lstrip().startswith(opens_with)
+    ]
+    assert len(blocks) == 1, f"{readme} has {len(blocks)} blocks opening with {opens_with!r}"
+    return [line for line in blocks[0].splitlines() if line.strip()]
+
+
+@pytest.mark.integration
+async def test_the_per_order_table_in_the_mcp_readme_is_what_the_server_answers() -> None:
+    """The README — the table the self-drive prints under "read_order is decided against…".
+
+    Each row is checked against a real dispatch instead of against a transcription: who asked,
+    which order, the resource the result's `_authz` names, and the outcome. The rows are the
+    example's own `PER_ORDER`, so a row added to the self-drive and not to the README fails
+    here. Between them they hold the whole claim — one tool giving two principals an allow and
+    a refusal on opposite orders, and refusing an id the desk does not hold in the same words.
+    """
+    block = readme_block("examples/mcp_server/README.md", "--- read_order is decided")
+    rows = [re.split(r"\s{2,}", line.strip(), maxsplit=3) for line in block[2:]]
+
+    assert len(rows) == len(MCP_PER_ORDER)
+    async with serving() as client:
+        for (principal, order_id), row in zip(MCP_PER_ORDER, rows, strict=True):
+            result = await client.call_tool(
+                "read_order", {"order_id": order_id}, meta={DEFAULT_PRINCIPAL_HEADER: principal}
+            )
+            envelope = body_of(result)["_authz"]
+            outcome = "allowed" if result.is_error is not True else f"denied: {envelope['reason']}"
+            assert row == [
+                principal,
+                f"read_order(order_id={order_id!r})",
+                envelope["resource"],
+                outcome,
+            ]
+
+    assert [row[3].split(":")[0] for row in rows] == [
+        "allowed",
+        "denied",
+        "allowed",
+        "denied",
+        "denied",
+    ]
 
 
 @pytest.mark.integration
@@ -1081,10 +1250,13 @@ async def test_severing_one_edge_does_what_the_mcp_readme_says_it_does() -> None
 
     assert refused.is_error is True
     assert body_of(refused)["error"] == "AuthzDenied"
+    # The manifest she has on the intact graph, `read_order` included: that tool is listed
+    # whoever asks, so the missing edge shows at dispatch and nowhere else.
     assert [tool.name for tool in listed.tools] == [
         "desk_status",
         "brief_orders",
         "search_orders",
+        "read_order",
         "issue_refund",
     ]
     assert still_allowed.is_error is not True
@@ -1191,16 +1363,24 @@ def test_the_mcp_module_docstring_example_wires_a_server_as_written() -> None:
     sentrykit.install(MCP_POLICY_TEXT, grant_store=store)
     server: MCPServer = MCPServer("orders")
 
-    @mcp_governed_tool(server, action='Action::"orders.read"', resource='Order::"ord-0003"')
+    @mcp_governed_tool(
+        server,
+        action='Action::"orders.read"',
+        resource=lambda arguments: EntityRef("Order", arguments["order_id"]),
+    )
     def read_order(order_id: str, limit: int = 10) -> dict[str, object]:
         """Read an order."""
         return {"order_id": order_id, "limit": limit}
 
     provider = protect_server(server, provider=MCPProvider(grants=store))
     discovered = registered_tools(server)
+    meta = sentrykit.protected_meta(read_order)
 
     assert isinstance(provider, MCPProvider)
     assert sentrykit.is_protected(read_order)
+    assert meta is not None
+    assert callable(meta.resource), "the resolver reached @protect through governed_tool"
+    assert meta.resource({"order_id": "ord-0001"}) == EntityRef("Order", "ord-0001")
     assert "read_order" in discovered
     assert discovered["read_order"] is not read_order, "the registered callable is the wrapper"
     assert governed_meta(discovered["read_order"]) is not None
@@ -1275,23 +1455,59 @@ async def test_the_filtering_guarantee_the_agents_page_states_as_an_iff_holds_bo
 
     The page says both halves are load-bearing and both are asserted in the same test, so this
     is that test, and it is the one that should break if the guarantee changes. *Only if*: a
-    hidden tool called by name is refused anyway. *If*: a tool alice may invoke is offered to
-    her and runs.
+    hidden tool called by name is refused anyway. *If*: a tool bob may invoke is offered to
+    him and runs. `export_orders` has a fixed resource, so the gate can answer for it before
+    any argument exists — which is the case the guarantee is stated about.
     """
     async with serving() as client:
         alice_manifest = [tool.name for tool in (await client.list_tools(meta=ALICE)).tools]
         bob_manifest = [tool.name for tool in (await client.list_tools(meta=BOB)).tools]
-        hidden_called_anyway = await client.call_tool(
-            "read_order", {"order_id": "ord-0003"}, meta=BOB
-        )
-        offered_and_run = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=ALICE)
+        hidden_called_anyway = await client.call_tool("export_orders", {"fmt": "csv"}, meta=ALICE)
+        offered_and_run = await client.call_tool("export_orders", {"fmt": "csv"}, meta=BOB)
 
-    assert "read_order" in alice_manifest
+    assert "export_orders" in bob_manifest
     assert offered_and_run.is_error is not True
 
-    assert "read_order" not in bob_manifest
+    assert "export_orders" not in alice_manifest
     assert hidden_called_anyway.is_error is True
     assert body_of(hidden_called_anyway)["_authz"]["decision"] == "deny"
+
+
+@pytest.mark.integration
+async def test_a_tool_whose_resource_is_a_function_is_listed_and_refused_at_dispatch() -> None:
+    """`docs/agents.md` — the first edge of the guarantee, and the paragraph explaining it.
+
+    The page says a tool whose `resource=` is a function of its arguments is always listed,
+    because a probe names no resource and there is nothing to decide; that neither answer would
+    be right for bob in advance, since he may read `ord-0001` and may not read `ord-0003`; and
+    that the refusal at dispatch is an ordinary `AuthzDenied` naming the action and the
+    resource asked for. Each of those is asserted, on the tool the page names.
+
+    The last three lines are the page's closing sentence: what the gate can answer for in
+    advance is still hidden. Without them this test would pass against a filter that had been
+    switched off.
+    """
+    async with serving() as client:
+        bob_manifest = [tool.name for tool in (await client.list_tools(meta=BOB)).tools]
+        anonymous = [tool.name for tool in (await client.list_tools(meta={})).tools]
+        may_read = await client.call_tool("read_order", {"order_id": "ord-0001"}, meta=BOB)
+        may_not_read = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=BOB)
+
+    assert governed_meta(mcp_service.read_order) is not None
+    assert decide_tool(
+        "read_order", mcp_service.read_order, principal=sentrykit.Principal(id="bob")
+    ).visible, "decided with no governor consulted: a probe names no order to ask about"
+
+    assert "read_order" in bob_manifest
+    assert may_read.is_error is not True
+    assert may_not_read.is_error is True
+    assert body_of(may_not_read)["error"] == "AuthzDenied"
+    assert body_of(may_not_read)["_authz"]["action"] == READ
+    assert body_of(may_not_read)["_authz"]["resource"] == 'Order::"ord-0003"'
+
+    assert "search_orders" not in bob_manifest
+    assert "issue_refund" not in bob_manifest
+    assert anonymous == []
 
 
 @pytest.mark.integration
@@ -1380,10 +1596,10 @@ async def test_the_manifest_cache_scope_the_agents_page_documents_is_what_mcp_se
 def test_the_four_hop_policy_the_agents_page_quotes_is_the_example_policy() -> None:
     """`docs/agents.md` — "Relationships are resolved by the policy, not by the model".
 
-    The page quotes the policy as Cedar source. A quoted policy that had drifted from the one
-    the example actually evaluates would be the worst kind of documentation bug: it reads as
-    evidence. So the quote is checked against `examples/mcp_server/policy.py` rather than
-    described.
+    The page quotes both read policies as Cedar source. A quoted policy that had drifted from
+    the one the example actually evaluates would be the worst kind of documentation bug: it
+    reads as evidence. So each quote is checked against the text both examples load rather than
+    described, since the page says both examples show it.
     """
     quoted = (
         '@id("project-members-may-read-project-orders")\n'
@@ -1391,12 +1607,59 @@ def test_the_four_hop_policy_the_agents_page_quotes_is_the_example_policy() -> N
         '  principal in Project::"orders-eu",\n'
         '  action == Action::"orders.read",\n'
         '  resource in Project::"orders-eu"\n'
-        ");"
+        ");",
+        '@id("us-project-members-may-read-us-project-orders")\n'
+        "permit (\n"
+        '  principal in Project::"orders-us",\n'
+        '  action == Action::"orders.read",\n'
+        '  resource in Project::"orders-us"\n'
+        ");",
     )
     page = Path("docs/agents.md").read_text(encoding="utf-8")
 
-    assert quoted in page, "docs/agents.md no longer quotes the policy this test pins"
-    assert quoted in MCP_POLICY_TEXT, "the example's policy has drifted from the quoted one"
+    for policy in quoted:
+        assert policy in page, "docs/agents.md no longer quotes the policy this test pins"
+        assert policy in MCP_POLICY_TEXT, "the MCP example's policy has drifted from the quote"
+        assert policy in AGENT_POLICY_TEXT, "the agent example's policy has drifted from the quote"
+
+
+@pytest.mark.integration
+def test_the_resource_function_the_pages_quote_is_the_one_both_examples_declare() -> None:
+    """`docs/agents.md` and both READMEs quote how `read_order` declares its resource.
+
+    The quote is the instruction a reader copies, so it is held against the source of both
+    service modules: the function that turns a proposal into the order to decide against, and
+    the decorator line that hands it to `@protect`. The second assertion is the behaviour the
+    quote promises — the declared resource is a function, and it answers with a reference built
+    from the proposed id.
+    """
+    resolver = (
+        "def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:",
+        '    return EntityRef("Order", str(arguments["order_id"]))',
+        "@protect(action='Action::\"orders.read\"', resource=_the_order_named)",
+        "def read_order(order_id: str) -> dict[str, object]:",
+    )
+    pages = [
+        Path(name).read_text(encoding="utf-8")
+        for name in (
+            "docs/agents.md",
+            "examples/mcp_server/README.md",
+            "examples/pydantic_ai_agent/README.md",
+        )
+    ]
+    sources = [
+        Path(module.__file__).read_text(encoding="utf-8") for module in (mcp_service, agent_service)
+    ]
+
+    for line in resolver:
+        assert all(line in page for page in pages), line
+        assert all(line in source for source in sources), line
+
+    for module in (mcp_service, agent_service):
+        meta = governed_meta(module.read_order)
+        assert meta is not None
+        assert callable(meta.resource)
+        assert meta.resource({"order_id": "ord-0042"}) == sentrykit.EntityRef("Order", "ord-0042")
 
 
 @pytest.mark.integration
@@ -1467,7 +1730,7 @@ def test_the_agents_page_warning_about_omittable_none_is_true(
 
 # --- what `pixi run -e agent run-agent` prints -------------------------------------------------
 #
-# `docs/agents.md` reproduces five of the example's printed blocks. Each is pinned by running
+# `docs/agents.md` reproduces six of the example's printed blocks. Each is pinned by running
 # the section that prints it and reading the block back out of the page, rather than by
 # transcribing it here: a transcription agrees with itself forever, and what has to hold is
 # that the page and the program say the same thing.
@@ -1523,14 +1786,17 @@ def printed_by(
 def test_the_flow_table_the_agents_page_prints_is_the_table_run_agent_prints(
     agent: Agent[Caller, str],
 ) -> None:
-    """`docs/agents.md` — "Every flow, decided": every row, including the three starred ones.
+    """`docs/agents.md` — "Every flow, decided": every row, including the two starred ones.
 
     Twenty-two rows covering the whole decision surface at an agent boundary, so one equality
-    here stands in for a page-sized list of literals. The `*` on flows 8, 14 and 22 is the part
+    here stands in for a page-sized list of literals. The `*` on flows 14 and 22 is the part
     that could rot silently: it marks a tool hidden from that principal, dispatched by name
     with no model in the loop, and it is the page's evidence for the second half of the
     filtering guarantee. A tool that stopped being hidden would still be refused, and the row
     would still read `denied` — only the marker would be wrong.
+
+    Flow 8 is a refusal with no star, and the page says why: `read_order` is in bob's manifest,
+    so his model proposed the call and the dispatch refused the order.
     """
     page = page_block("#  who")
 
@@ -1538,7 +1804,35 @@ def test_the_flow_table_the_agents_page_prints_is_the_table_run_agent_prints(
 
     assert len(page) == 23, "one header and 22 flows"
     assert printed[: len(page)] == page
-    assert [row[:4] for row in page if row[3:4] == "*"] == ["  8*", " 14*", " 22*"]
+    assert [row[:4] for row in page if row[3:4] == "*"] == [" 14*", " 22*"]
+    assert page[8].startswith("  8  bob    read_order(order_id='ord-0003')")
+    assert page[8].endswith('denied: The policy denied action Action::"orders.read".')
+
+
+@pytest.mark.integration
+def test_the_per_order_block_the_agents_page_prints_is_what_run_agent_prints(
+    agent: Agent[Caller, str],
+) -> None:
+    """`docs/agents.md` — "Relationships are resolved by the policy": the per-order table.
+
+    Five rows, and the column that carries the claim is `decided against`: it is read out of
+    each result's `_authz`, and it is the order the call asked for on an allow and on a refusal
+    alike. The first four rows are one tool giving alice and bob an allow and a refusal each,
+    on opposite orders; the fifth is an id the desk does not hold, refused in the same words.
+    """
+    page = page_block("who    call")
+
+    printed = printed_by(show_per_order, agent)
+
+    assert printed[: len(page)] == page
+    assert len(page) == 1 + len(AGENT_PER_ORDER)
+    assert [(row.split()[0], row.split()[2], row.split()[3]) for row in page[1:]] == [
+        ("alice", 'Order::"ord-0003"', "allowed"),
+        ("alice", 'Order::"ord-0001"', "denied:"),
+        ("bob", 'Order::"ord-0001"', "allowed"),
+        ("bob", 'Order::"ord-0003"', "denied:"),
+        ("alice", 'Order::"ord-9999"', "denied:"),
+    ]
 
 
 @pytest.mark.integration
@@ -1709,6 +2003,7 @@ def test_both_agent_examples_hold_the_flows_and_the_tools_the_page_counts() -> N
 
     assert len(AGENT_FLOWS) == 22
     assert len(MCP_FLOWS) == 22
+    assert AGENT_PER_ORDER == MCP_PER_ORDER
     assert [(flow.principal, flow.fn.__name__, dict(flow.arguments)) for flow in AGENT_FLOWS] == [
         (principal, tool, dict(arguments)) for principal, tool, arguments, _ in MCP_FLOWS
     ]

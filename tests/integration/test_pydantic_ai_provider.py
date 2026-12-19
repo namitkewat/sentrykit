@@ -16,6 +16,9 @@ What is peculiar to this integration, and what these tests are mostly about:
   (:mod:`sentrykit.integrations.tools`) is asserted from both ends.
 * **A refusal is data.** It comes back as the tool's *result*, so the run continues and the
   model can adapt, rather than as an exception that aborts the run and tells the user nothing.
+* **A read is decided against the order the model names.** ``read_order`` declares its resource
+  as a function of its arguments, so it is offered to every caller — nothing has been named
+  when a manifest is built — and each dispatch is authorized against the order it asks for.
 """
 
 from __future__ import annotations
@@ -374,6 +377,109 @@ def test_the_model_is_shown_and_runs_only_what_its_caller_may_do(
     invoked = json.loads(result.output)
     assert "search_orders" not in invoked
     assert "export_orders" in invoked
+
+
+# --- one tool, decided against the order each call names ---------------------------------------
+
+
+@pytest.mark.integration
+def test_a_read_is_decided_against_the_order_the_model_names(agent: Agent[Caller, str]) -> None:
+    """One caller, one tool, two orders, two answers — and the refusal names the order asked for.
+
+    ``ord-0003`` is booked in the EU and ``ord-0001`` in the US, so they sit in different
+    projects and alice's chain reaches only the first. Nothing else differs between the two
+    proposals, so the order is what decided them. The envelope on the refusal carries the
+    action and the *requested* order: authorizing one fixed order would have named that one
+    and then served whichever the model asked for.
+    """
+    allowed = run_tool(agent, Caller("alice"), "read_order", {"order_id": "ord-0003"})
+    refused = run_tool(agent, Caller("alice"), "read_order", {"order_id": "ord-0001"})
+
+    assert allowed["order_id"] == "ord-0003"
+    assert allowed["region"] == "eu"
+    assert allowed["_authz"]["decision"] == "allow"
+    assert allowed["_authz"]["resource"] == 'Order::"ord-0003"'
+
+    assert refused["error"] == "AuthzDenied"
+    assert "region" not in refused, "a refused read must not carry the order"
+    assert refused["_authz"]["decision"] == "deny"
+    assert refused["_authz"]["action"] == 'Action::"orders.read"'
+    assert refused["_authz"]["resource"] == 'Order::"ord-0001"'
+
+
+@pytest.mark.integration
+def test_a_second_caller_reads_the_orders_the_first_is_refused(agent: Agent[Caller, str]) -> None:
+    """Acting for bob, the same two proposals get the opposite two answers.
+
+    Which is what shows the hierarchy deciding rather than the tool: a role gate or a fixed
+    order would give bob alice's answers or refuse him both. His chain ends at
+    ``Project::"orders-us"``, so he reads the US order and is refused the EU one.
+    """
+    allowed = run_tool(agent, Caller("bob"), "read_order", {"order_id": "ord-0001"})
+    refused = run_tool(agent, Caller("bob"), "read_order", {"order_id": "ord-0003"})
+
+    assert allowed["order_id"] == "ord-0001"
+    assert allowed["region"] == "us"
+    assert allowed["_authz"]["resource"] == 'Order::"ord-0001"'
+    assert allowed["_authz"]["principal"] == 'User::"bob"'
+
+    assert refused["error"] == "AuthzDenied"
+    assert refused["_authz"]["action"] == 'Action::"orders.read"'
+    assert refused["_authz"]["resource"] == 'Order::"ord-0003"'
+
+
+@pytest.mark.integration
+def test_a_tool_decided_per_order_is_offered_to_every_caller_and_refused_at_dispatch(
+    agent: Agent[Caller, str],
+) -> None:
+    """``read_order`` is offered to bob's model, which is how the refusal above was reachable.
+
+    A manifest is built before the model has proposed anything, and the order a read is decided
+    against is whichever one the proposal names, so there is nothing to refuse yet. The tool is
+    offered to every caller and the dispatch gives the answer — through the model, with no need
+    to go around it.
+
+    The filter is still doing its job on everything else, and that is asserted beside it: a
+    tool with a fixed resource and no grant stays hidden, and a run with no caller is offered
+    nothing at all.
+    """
+    for_alice = offered_tools(agent, Caller("alice"))
+    for_bob = offered_tools(agent, Caller("bob"))
+    refused = run_tool(agent, Caller("bob"), "read_order", {"order_id": "ord-0003"})
+
+    assert "read_order" in for_alice
+    assert "read_order" in for_bob
+    assert isinstance(refused, dict), "the model's proposal was dispatched, not turned away"
+    assert refused["error"] == "AuthzDenied"
+
+    assert for_bob == ["desk_status", "read_order", "export_orders"]
+    assert "search_orders" not in for_bob
+    assert "approve_refund" not in for_alice
+    assert offered_tools(agent, None) == []
+
+
+@pytest.mark.integration
+def test_an_order_the_desk_does_not_hold_is_refused_like_somebody_elses(
+    agent: Agent[Caller, str],
+) -> None:
+    """An unknown id sits in no project, so the gate refuses it before the desk is asked.
+
+    Compared whole apart from the resource each refusal names: a read that answered
+    ``found: False`` for an unknown id and ``AuthzDenied`` for a real one would tell any caller
+    which order ids exist.
+    """
+    unknown = run_tool(agent, Caller("alice"), "read_order", {"order_id": "ord-9999"})
+    another_project = run_tool(agent, Caller("alice"), "read_order", {"order_id": "ord-0001"})
+
+    assert unknown["_authz"]["resource"] == 'Order::"ord-9999"'
+    assert "found" not in unknown
+
+    def without_resource(refusal: dict[str, Any]) -> dict[str, Any]:
+        """The refusal with the one field that has to differ taken out."""
+        envelope = {k: v for k, v in refusal["_authz"].items() if k != "resource"}
+        return {**refusal, "_authz": envelope}
+
+    assert without_resource(unknown) == without_resource(another_project)
 
 
 # --- failing closed ----------------------------------------------------------------------------

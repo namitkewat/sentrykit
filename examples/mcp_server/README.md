@@ -7,7 +7,9 @@ model supplies none. Nothing here asks a model to behave — it refuses the side
 happens.
 
 The argument layer is the point. Relationship resolution — user → team → division → project →
-order — composes underneath it, deterministically, and this example demonstrates that too.
+order — composes underneath it, deterministically, and this example demonstrates that too:
+`read_order` is decided against the order each call names, so one tool answers the same
+principal with an allow for one order and a refusal for another.
 
 Built against **mcp 2.0** (`mcp.server.mcpserver.MCPServer`), which is the whole dependency:
 `sentrykit[mcp]` installs `mcp>=2,<3`. The separately published `fastmcp` project is a
@@ -19,7 +21,7 @@ different library and is not used here.
 | --- | --- |
 | `policies/10-orders.cedar` | Reviewed Cedar *logic* for orders, including the `@constraints` **argument ceiling** |
 | `policies/20-refunds.cedar` | Reviewed Cedar *logic* for refunds — a broad permit under two narrow `forbid` rules: one reads an argument *together with* the principal, one reads two arguments against each other |
-| `policy.py` | `POLICY_DIR` / `POLICY_TEXT` (read back from those files) and `build_grants(severed=...)` — roles, the entity graph, per-principal argument constraints, all *data* |
+| `policy.py` | `POLICY_DIR` / `POLICY_TEXT` (read back from those files) and `build_grants(severed=...)` — roles, the entity graph, one entity per order under its project (`order_entities()`), per-principal argument constraints, all *data* |
 | `service.py` | The eight `@protect`-ed callables. No MCP, no request object, no model |
 | `server.py` | `create_server()`: settings, grants, the policy directory, the provider, `governed_tool` registration, `protect_server` — plus the self-drive |
 
@@ -46,8 +48,8 @@ install(
 
 | Principal | Role | Team | May |
 | --- | --- | --- | --- |
-| `alice` | `support` | `eu-support` | search and brief orders, read `Order::"ord-0003"` (**relationship**), issue refunds up to the desk limit |
-| `bob` | `auditor` | `us-support` | export orders — but never `fmt="pdf"` |
+| `alice` | `support` | `eu-support` | search and brief orders, read the orders in `Project::"orders-eu"` (**relationship**), issue refunds up to the desk limit |
+| `bob` | `auditor` | `us-support` | export orders — but never `fmt="pdf"` — and read the orders in `Project::"orders-us"` (**relationship**) |
 | `dana` | `admin` | `eu-support` | everything support may do, plus approve refunds and exceed the desk limit |
 
 `Role::"admin"` has `Role::"support"` as a parent in the entity graph, so dana holds one role
@@ -280,13 +282,23 @@ permit (
   action == Action::"orders.read",
   resource in Project::"orders-eu"
 );
+
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
+);
 ```
 
-That policy names **only the far end of the chain**. Alice reaches it as
+Those policies name **only the far end of the chain**. Alice and bob reach them as
 
 ```
 User::"alice" -> Team::"eu-support" -> Division::"emea" -> Project::"orders-eu"
-                                       Order::"ord-0003"     -> Project::"orders-eu"
+Order::"ord-0003"                                       -> Project::"orders-eu"
+
+User::"bob"   -> Team::"us-support" -> Division::"amer" -> Project::"orders-us"
+Order::"ord-0001"                                       -> Project::"orders-us"
 ```
 
 and **Cedar walks every one of those edges itself.** No application code resolves the
@@ -301,15 +313,82 @@ print(result.is_error, result.structured_content["error"])
 # -> True AuthzDenied
 ```
 
-Bob's chain is exactly as long and lands on `Project::"orders-us"`, so he is refused without
-any policy naming him.
+Bob's chain is exactly as long and lands on `Project::"orders-us"`, so he is refused that order
+without any policy naming him.
 
 Alice's result is the order in full — customer, one-line address, priced lines and shipment —
-beside `'found': True`. An id the desk does not hold comes back as `{'order_id': …, 'found':
-False}` rather than raising, and that choice is about this boundary in particular: mcp turns any
-exception out of a tool body into an error result, which is the same shape a refusal has. A row
-that is not there and a call that was refused are two different answers, and a tool that
-reported them identically would cost the model the one distinction it most needs.
+beside `'found': True`.
+
+### One tool, decided against the order each call names
+
+`read_order` takes an `order_id`, so what it is authorized against is a function of the call
+and not a fixed resource:
+
+```python
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
+def read_order(order_id: str) -> dict[str, object]: ...
+```
+
+A fixed `resource='Order::"ord-0003"'` on that signature would authorize one order and then
+serve whichever id the caller sent. The function returns a reference and never text, so what
+the model wrote supplies the id and cannot supply the type.
+
+Every order on the desk is an entity under the project that holds its region. Those edges are
+data, built by `order_entities()` in `policy.py` from the desk's own rows: `eu` and `uk` orders
+sit in `Project::"orders-eu"`, `us` orders in `Project::"orders-us"`. `ord-0001` is a US order,
+so alice — who has just read `ord-0003` — is refused it, and the refusal names the order she
+asked for:
+
+```python
+result = await client.call_tool("read_order", {"order_id": "ord-0001"}, meta=ALICE)
+print(result.is_error, result.structured_content["error"])
+# -> True AuthzDenied
+print(result.structured_content["_authz"]["action"])
+# -> Action::"orders.read"
+print(result.structured_content["_authz"]["resource"])
+# -> Order::"ord-0001"
+```
+
+Bob's answers are the other way round, which is what shows the hierarchy deciding and not the
+tool:
+
+```python
+result = await client.call_tool("read_order", {"order_id": "ord-0001"}, meta=BOB)
+print(result.is_error, result.structured_content["region"])
+# -> False us
+print(result.structured_content["_authz"]["resource"])
+# -> Order::"ord-0001"
+```
+
+The self-drive prints all of it as one table, with the resource read out of each result's
+`_authz`:
+
+```
+--- read_order is decided against the order each call names ---
+  principal  call                             decided against    outcome
+  alice      read_order(order_id='ord-0003')  Order::"ord-0003"  allowed
+  alice      read_order(order_id='ord-0001')  Order::"ord-0001"  denied: The policy denied action Action::"orders.read".
+  bob        read_order(order_id='ord-0001')  Order::"ord-0001"  allowed
+  bob        read_order(order_id='ord-0003')  Order::"ord-0003"  denied: The policy denied action Action::"orders.read".
+  alice      read_order(order_id='ord-9999')  Order::"ord-9999"  denied: The policy denied action Action::"orders.read".
+```
+
+The last row is an id the desk does not hold. It has no entity, so it is in no project, no
+permit reaches it, and the gate refuses it before the tool body is asked anything — in the same
+words as an order in somebody else's project, so a refusal does not reveal which ids exist. The
+body still answers `{'order_id': …, 'found': False}` for a row that has gone from the desk
+since the graph was seeded, rather than raising, and that choice is about this boundary in
+particular: mcp turns any exception out of a tool body into an error result, which is the same
+shape a refusal has. A row that is not there and a call that was refused are two different
+answers, and a tool that reported them identically would cost the model the one distinction it
+most needs.
+
+Leave `order_id` out altogether and there is no order to decide about. That is refused as
+`DefaultUnavailable` naming `order_id` — the caller's to supply — and not as a denial.
 
 ### A policy that reads the proposed argument
 
@@ -504,7 +583,7 @@ and always names the `forbid` that fired.
 print([tool.name for tool in (await client.list_tools(meta=ALICE)).tools])
 # -> ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund']
 print([tool.name for tool in (await client.list_tools(meta=BOB)).tools])
-# -> ['desk_status', 'export_orders']
+# -> ['desk_status', 'read_order', 'export_orders']
 print([tool.name for tool in (await client.list_tools(meta=DANA)).tools])
 # -> ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund', 'approve_refund']
 print([tool.name for tool in (await client.list_tools(meta={})).tools])
@@ -527,17 +606,24 @@ Alice's and dana's probes are not clean allows, either. `order_id` is required a
 default, so the probe raises `DefaultUnavailable` — the *argument* layer answering after the
 gate said yes. That refusal deliberately hides nothing; see the invariant below.
 
+`read_order` is in all three lists, bob's included, and no probe decided that. Its resource is
+whichever order a call names, and a manifest probe names none, so there is no request to put to
+the gate yet. Hiding it from bob would take away the orders he may read; showing it promises
+nothing about the ones he may not. It is listed for everyone who is signed in, and each dispatch
+is decided on the order it asks for — which is the section above. An anonymous caller is still
+shown nothing.
+
 ### Hiding is not the enforcement
 
-Bob ignores the manifest and calls a hidden tool by name. He is refused exactly as if it had
+Alice ignores the manifest and calls a hidden tool by name. She is refused exactly as if it had
 never been hidden:
 
 ```python
-result = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=BOB)
+result = await client.call_tool("export_orders", {"fmt": "csv"}, meta=ALICE)
 print(result.is_error, result.structured_content["error"])
 # -> True AuthzDenied
 print(result.structured_content["_authz"]["resource"])
-# -> Order::"ord-0003"
+# -> Tool::"orders"
 ```
 
 ### Break one edge and the access goes with it
@@ -547,17 +633,18 @@ Alice keeps her team and her role, the policy keeps its wording, and only
 
 ```python
 async with Client(create_server(severed=True)) as client:
-    print([tool.name for tool in (await client.list_tools(meta=ALICE)).tools])
-    # -> ['desk_status', 'brief_orders', 'search_orders', 'issue_refund']
     result = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=ALICE)
     print(result.is_error, result.structured_content["error"])
     # -> True AuthzDenied
+    print([tool.name for tool in (await client.list_tools(meta=ALICE)).tools])
+    # -> ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund']
     result = await client.call_tool("search_orders", {}, meta=ALICE)
     print(result.is_error, result.structured_content["region"])
     # -> False eu
 ```
 
-The relationship *was* the authorization. Her role gate is untouched.
+The relationship *was* the authorization. Her role gate is untouched, and so is her manifest:
+`read_order` is listed whoever asks, so the missing edge shows at dispatch and nowhere else.
 
 ## The invariant
 
@@ -573,8 +660,15 @@ existed" is not an access-control argument.
 
 *If* — a tool the principal may invoke is never hidden, so the filter cannot silently narrow
 what the agent can do for its user. A tool whose refusal is about *arguments* rather than
-entitlement stays visible too: `read_order` and `issue_refund` both need arguments a manifest
-probe has not got, and hiding them for that reason would hide them from everybody.
+entitlement stays visible too: `issue_refund` needs an argument a manifest probe has not got,
+and hiding it for that reason would hide it from everybody.
+
+The invariant is about a question the gate can be asked before any argument exists, and
+`read_order` is the tool for which there is no such question. What it is decided against is
+the order a call names, so it is always listed and the refusal, where there is one, happens at
+dispatch. That is not a gap in the filter: a client that calls `read_order` for an order it
+may not read is refused by the same decision that would have hidden a tool with a fixed
+resource.
 
 That is also why the desk limit is a `forbid` and not a `when` on the permit. A permit
 conditional on `context.args` is unreachable by a probe that proposes nothing, which turns an

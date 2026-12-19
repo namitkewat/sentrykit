@@ -59,12 +59,22 @@ forbid (
 // Multi-hop, resolved by Cedar rather than by an `if`. Neither side of this permit names a
 // person: alice reaches Project::"orders-eu" through Team::"eu-support" and Division::"emea",
 // and Order::"ord-0003" reaches it as a parent. bob's chain is the same length and lands in
-// orders-us, so he is refused -- with no policy naming him either way.
+// orders-us, so he is refused that order -- with no policy naming him either way.
 @id("project-members-may-read-project-orders")
 permit (
   principal in Project::"orders-eu",
   action == Action::"orders.read",
   resource in Project::"orders-eu"
+);
+
+// The same rule for the other project. read_order is decided against the order each call
+// names, so the two permits together make the answer depend on WHICH order was asked for: bob
+// reads Order::"ord-0001", which sits in orders-us, and alice is refused it.
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
 );
 
 // The bare-@protect callable. sentrykit derived this action id from the callable's import

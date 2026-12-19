@@ -18,7 +18,8 @@ Seven tools, and one protected callable that is deliberately **not** a tool:
   decisions, two audit records, one dispatch.
 * `search_orders` — default injection, per-principal filtering, and the reviewed argument
   ceiling that bounds everybody.
-* `read_order` — the relationship. Four hops, resolved by Cedar, named by no policy.
+* `read_order` — the relationship, decided against the order each call names. Alice reads the
+  orders in her project and is refused the ones in bob's; bob's answers are the other way round.
 * `export_orders` — a `forbid` that reads the proposed argument, over a deny-set that refills.
 * `issue_refund` — an unconditional permit under two narrow `forbid`s: one reads an argument
   *together with* the principal, the other reads two arguments against each other.
@@ -38,12 +39,17 @@ poor example of anything.
 
 A web client already knows which URLs exist, so an HTTP provider has one job: establish
 context. An MCP server has a second one — it tells the model what it may *attempt*. So
-`tools/list` is filtered per principal: alice is shown `read_order`, bob is not.
+`tools/list` is filtered per principal: alice is shown `search_orders`, bob is not.
 
 That filtering is **never** the enforcement. `tools/call` runs the identical decision, so a
-client that ignores the manifest and calls `read_order` by name is refused just the same. The
-self-drive below shows both halves together, because a filter that were *also* the enforcement
-would be a hole the moment a client skipped `tools/list`.
+client that ignores the manifest and calls `search_orders` by name is refused just the same.
+The self-drive below shows both halves together, because a filter that were *also* the
+enforcement would be a hole the moment a client skipped `tools/list`.
+
+`read_order` is the tool the filter has nothing to say about. Its resource is whichever order
+a call names, and a manifest probe names none, so there is nothing to decide yet: it is listed
+for everyone who is signed in, and each dispatch is decided on the order it asks for. Bob is
+shown it, reads `ord-0001`, and is refused `ord-0003`.
 
 ## Identity
 
@@ -267,13 +273,13 @@ FLOWS: tuple[tuple[str, str, dict[str, Any], str], ...] = (
         "alice",
         "read_order",
         {"order_id": "ord-0003"},
-        "four hops; the permit names only the project",
+        "decided against the order she named; four hops, and the permit names only the project",
     ),
     (
         "bob",
         "read_order",
         {"order_id": "ord-0003"},
-        "same chain length, other project; no permit reaches him, so nothing is named",
+        "listed for him, refused at dispatch: this order is in the other project",
     ),
     ("bob", "export_orders", {"fmt": "csv"}, "plainly allowed"),
     ("bob", "export_orders", {"scope": "open"}, "fmt omitted, so his default answers for it"),
@@ -332,6 +338,21 @@ FLOWS: tuple[tuple[str, str, dict[str, Any], str], ...] = (
 )
 """Every flow the example demonstrates: principal, tool, proposal, and what it teaches."""
 
+PER_ORDER: tuple[tuple[str, str], ...] = (
+    ("alice", "ord-0003"),
+    ("alice", "ord-0001"),
+    ("bob", "ord-0001"),
+    ("bob", "ord-0003"),
+    ("alice", "ord-9999"),
+)
+"""Who reads which order in the per-order section.
+
+``ord-0003`` is booked in the EU and sits in alice's project; ``ord-0001`` is booked in the US
+and sits in bob's. The first four rows are therefore one tool giving each of them an allow and a
+refusal, on opposite orders. ``ord-9999`` is an id the desk does not hold: it is in no project,
+and it is refused in the same words as an order in somebody else's.
+"""
+
 
 def _call_text(tool: str, arguments: dict[str, Any]) -> str:
     """Render one proposal the way a reader would write it.
@@ -367,7 +388,12 @@ async def _manifests(client: Client) -> None:
     # both raise `DefaultUnavailable`. That is the ARGUMENT layer answering after the gate said
     # yes, and it deliberately hides nothing — every tool with a required argument would vanish
     # from every manifest if it did.
+    #
+    # `read_order` is in all three for a different reason, and it is never probed at all. Its
+    # resource is whichever order a call names; a probe names none, so the gate has no
+    # question to answer until a dispatch arrives carrying one.
     print("  (a tool is hidden exactly when the GATE would refuse a no-argument probe of it)")
+    print("  (read_order is always listed: the order it is decided against is named by the call)")
 
 
 async def _flows(client: Client) -> None:
@@ -386,21 +412,45 @@ async def _flows(client: Client) -> None:
         print(f"      {'':<9}  {lesson}")
 
 
+async def _per_order(client: Client) -> None:
+    """Read orders from both projects as alice and as bob, and print what decided each call.
+
+    One tool and one argument, so the only things that vary are who is asking and which order
+    they named. The ``decided against`` column is read out of each result's ``_authz``, allow
+    and refusal alike: it is the order the call asked for, which is what makes a read of
+    somebody else's order a refusal instead of an answer.
+
+    Args:
+        client: A connected client.
+    """
+    print("\n--- read_order is decided against the order each call names ---")
+    print(f"  {'principal':<9}  {'call':<31}  {'decided against':<17}  outcome")
+    for principal, order_id in PER_ORDER:
+        arguments = {"order_id": order_id}
+        result = await client.call_tool("read_order", arguments, meta={PRINCIPAL_KEY: principal})
+        authz = _structured(result).get("_authz")
+        decided = authz.get("resource", "-") if isinstance(authz, dict) else "-"
+        call = _call_text("read_order", arguments)
+        print(f"  {principal:<9}  {call:<31}  {decided:<17}  {_outcome(result)}")
+    print("  (the same tool, listed for both; the order named and the caller's project decide)")
+
+
 async def _severed_comparison() -> None:
     """Remove one entity edge, change nothing else, and print what alice lost.
 
-    The relationship *was* the authorization, so the tool disappears from her manifest and the
-    dispatch is refused — while the role gate she also holds is untouched.
+    The relationship *was* the authorization, so her read of an order in her own project is
+    refused — while the role gate she also holds is untouched. Her manifest does not change:
+    ``read_order`` is listed whoever asks, and the dispatch is where the missing edge shows.
     """
     print('\n--- the same policy, with Team::"eu-support" detached from Division::"emea" ---')
     meta = {PRINCIPAL_KEY: "alice"}
     async with Client(create_server(severed=True)) as client:
         manifest = await client.list_tools(meta=meta)
-        print(f"  tools/list             {[tool.name for tool in manifest.tools]}")
+        print(f"  tools/list            {[tool.name for tool in manifest.tools]}")
         read = await client.call_tool("read_order", {"order_id": "ord-0003"}, meta=meta)
-        print(f"  read_order(ord-0003)        {_outcome(read)}")
+        print(f"  read_order(ord-0003)  {_outcome(read)}   <- still listed, now refused")
         search = await client.call_tool("search_orders", {}, meta=meta)
-        print(f"  search_orders()        {_outcome(search)}   <- her role gate is untouched")
+        print(f"  search_orders()       {_outcome(search)}   <- her role gate is untouched")
 
 
 async def _nested_records(client: Client, sink: InMemoryAuditSink) -> None:
@@ -572,6 +622,7 @@ async def demonstrate() -> None:
         await _manifests(client)
         await _flows(client)
         await _nested_records(client, sink)
+        await _per_order(client)
         await _model_section(client)
     await _severed_comparison()
 

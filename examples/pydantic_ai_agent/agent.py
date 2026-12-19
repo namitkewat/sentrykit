@@ -229,8 +229,11 @@ def build_agent(model: Model | None = None) -> Agent[Caller, str]:
     # ``_authz.rejected`` for what it threw away first.
     register(search_orders)
 
-    # The relationship case: nothing in the permit names a principal. Watch ``_authz.decision``
-    # flip between alice and bob on the identical call and identical arguments.
+    # The relationship case, decided per order: its ``resource=`` is a function of the proposed
+    # arguments, and nothing in the permits names a principal. It is offered to every caller,
+    # because a manifest is built before the model has named an order and there is nothing to
+    # refuse yet. Watch ``_authz.decision`` flip between alice and bob on the identical call,
+    # and flip back when the order is one from the other project.
     register(read_order)
 
     # ``fmt`` is omittable for the same reason ``region`` is: bob's grant gives it a default,
@@ -389,7 +392,7 @@ FLOWS: tuple[Flow, ...] = (
     Flow(5, "alice", search_orders, {"limit": 500, "status": "open"}),
     Flow(6, "dana", search_orders, {"limit": 500, "status": "open"}),
     Flow(7, "alice", read_order, {"order_id": "ord-0003"}),
-    Flow(8, "bob", read_order, {"order_id": "ord-0003"}, mark="*"),
+    Flow(8, "bob", read_order, {"order_id": "ord-0003"}),
     Flow(9, "bob", export_orders, {"fmt": "csv"}),
     Flow(10, "bob", export_orders, {"scope": "open"}),
     Flow(11, "bob", export_orders, {"fmt": "xml", "scope": "open"}),
@@ -406,6 +409,21 @@ FLOWS: tuple[Flow, ...] = (
     Flow(22, "alice", approve_refund, {"refund_id": "rf-0002"}, mark="*"),
 )
 """Every flow the example prints, in the order it prints them."""
+
+PER_ORDER: tuple[tuple[str, str], ...] = (
+    ("alice", "ord-0003"),
+    ("alice", "ord-0001"),
+    ("bob", "ord-0001"),
+    ("bob", "ord-0003"),
+    ("alice", "ord-9999"),
+)
+"""Whose behalf reads which order in the per-order section.
+
+``ord-0003`` is booked in the EU and sits in alice's project; ``ord-0001`` is booked in the US
+and sits in bob's. The first four rows are one tool giving each of them an allow and a refusal,
+on opposite orders. ``ord-9999`` is an id the desk does not hold: it sits in no project, and it
+is refused in the same words as an order in somebody else's.
+"""
 
 
 def render_call(flow: Flow) -> str:
@@ -530,6 +548,9 @@ async def show_manifests(agent: Agent[Caller, str]) -> None:
     print(
         "\nA tool is hidden exactly when this principal would be refused whatever they passed."
         "\nA model can only propose what it was shown, so bob's model never asks to search."
+        "\n\nread_order is offered to all three, bob included. The order it is decided against"
+        "\nis whichever one the call names, and nothing has been named when a manifest is built,"
+        "\nso there is nothing to refuse yet: each dispatch is decided on the order it asks for."
     )
 
 
@@ -552,6 +573,35 @@ async def show_flows(agent: Agent[Caller, str]) -> None:
         "\nnarrows: scope survives, and a surviving argument is what a rejected one is refilled"
         "\nalongside. Flow 12 proposes two arguments and both are rejected, so nothing is left"
         "\nto run with: narrowing refines a proposal, it does not rescue one."
+    )
+
+
+async def show_per_order(agent: Agent[Caller, str]) -> None:
+    """Read orders from both projects on alice's behalf and on bob's, and print what decided.
+
+    One tool and one argument, so all that varies is whose behalf the run acts on and which
+    order the model named. The ``decided against`` column is read out of each result's
+    ``_authz``, allow and refusal alike: it is the order the call asked for, which is what
+    makes a read of somebody else's order a refusal instead of an answer.
+
+    Args:
+        agent: The agent to drive.
+    """
+    banner("one tool, decided per order")
+    print(f"{'who':<5}  {'call':<31}  {'decided against':<17}  outcome")
+    for principal, order_id in PER_ORDER:
+        result = await propose(agent, Caller(principal), "read_order", order_id=order_id)
+        envelope = result.get("_authz") if isinstance(result, Mapping) else None
+        decided = envelope.get("resource", "-") if isinstance(envelope, Mapping) else "-"
+        call = f"read_order(order_id={order_id!r})"
+        print(f"{principal:<5}  {call:<31}  {decided:<17}  {render_outcome(result)}")
+    print(
+        "\nThe model proposed every one of these: read_order is in both manifests, so nothing"
+        "\nhad to go around it. Each call was authorized against the order it named. alice's"
+        "\nteam rolls up to the orders-eu project and bob's to the orders-us project, each"
+        "\norder hangs off one of the two, and no policy names either of them. An id the desk"
+        "\ndoes not hold sits in no project, so it is refused in the same words as an order in"
+        "\nsomebody else's, and the refusal does not say which of the two it was."
     )
 
 
@@ -671,7 +721,7 @@ async def show_free_form(agent: Agent[Caller, str]) -> None:
 
 
 async def demonstrate(agent: Agent[Caller, str]) -> None:
-    """Print the manifests, every flow, the ceiling case and the free-form run.
+    """Print the manifests, every flow, the per-order reads, the ceiling case and the rest.
 
     Resets the orders desk before driving anything, so the run is reproducible. Nothing else
     here writes to it.
@@ -693,6 +743,7 @@ async def demonstrate(agent: Agent[Caller, str]) -> None:
     )
     await show_manifests(agent)
     await show_flows(agent)
+    await show_per_order(agent)
     await show_ceiling(agent)
     await show_nesting(agent)
     await show_who_decided(agent)

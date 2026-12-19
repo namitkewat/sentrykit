@@ -76,6 +76,20 @@ The guarantee is about the *gate*, asked before any argument exists, and that se
 - An unauthenticated caller is shown no governed tool. Tools you did not protect are not
   sentrykit's to hide or to refuse, on either path.
 
+The first of those is the one to understand before writing a tool that takes an id. A manifest
+probe asks the gate about a call that proposes nothing, and for a tool declared with
+`resource=lambda arguments: EntityRef("Order", arguments["order_id"])` a call that proposes
+nothing names no order — so there is no request to put to Cedar, and nothing the answer could
+be about. Neither answer would be right in advance, either: in both agent examples bob may read
+`ord-0001` and may not read `ord-0003`, so hiding `read_order` from him would take away the
+orders he may read, and showing it promises nothing about the ones he may not. The tool is
+listed for every signed-in principal, and each dispatch is authorized against the resource it
+names. A refusal there is an ordinary `AuthzDenied`, whose envelope carries the action and the
+resource that was asked for.
+
+What stays hidden is every tool the gate *can* answer for in advance: a tool with a fixed
+resource and no grant for this principal is still absent from their manifest.
+
 **A manifest is not a call, and is not recorded as one.** Deciding whether to show a tool asks
 "would this be refused" about a call nobody has proposed, so it writes nothing to the audit
 trail. The trail holds what was attempted: the dispatch below makes the decision again, and
@@ -333,8 +347,8 @@ Python default the constraint refuses, and the refusal is the same one a route w
 Underneath the argument layer is Cedar's entity hierarchy, and the two compose. Nested
 relationships — user → team → project → resource, delegation, on-behalf-of — are resolved
 deterministically by that hierarchy rather than by application `if` statements, and never by the
-model. The MCP example shows it: `read_order` is permitted by a single policy that names only
-the far end of a four-hop chain:
+model. Both agent examples show it. `read_order` is decided against the order each call names,
+and it is permitted by two policies that each name only the far end of a four-hop chain:
 
 ```cedar
 @id("project-members-may-read-project-orders")
@@ -343,40 +357,85 @@ permit (
   action == Action::"orders.read",
   resource in Project::"orders-eu"
 );
+
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
+);
 ```
 
-Alice reaches it through `User → Team → Division → Project`, and the order hangs off the same
-project. The policy mentions neither her team nor her division. Cedar computes the transitive
-closure; nothing in sentrykit walks the chain, and nothing in the model is asked to.
+Alice reaches the first through `User → Team → Division → Project`, and bob reaches the second
+through a chain of the same length. Every order on the desk hangs off the project that holds
+its region — one parent edge per order, seeded as data beside the grants by `order_entities()`
+in each example's `policy.py`. Neither policy mentions a team, a division, a person or an
+order. Cedar computes the transitive closure; nothing in sentrykit walks the chain, and nothing
+in the model is asked to.
 
-Three things follow, and the example demonstrates each:
+The tool declares what it is decided against as a function of the call:
+
+```python
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
+def read_order(order_id: str) -> dict[str, object]: ...
+```
+
+A fixed `resource='Order::"ord-0003"'` on that signature would authorize one order and then
+serve whichever id the model proposed. `run-agent` reads two orders on behalf of two people, and
+prints the resource each result's `_authz` names:
+
+```
+who    call                             decided against    outcome
+alice  read_order(order_id='ord-0003')  Order::"ord-0003"  allowed
+alice  read_order(order_id='ord-0001')  Order::"ord-0001"  denied: The policy denied action Action::"orders.read".
+bob    read_order(order_id='ord-0001')  Order::"ord-0001"  allowed
+bob    read_order(order_id='ord-0003')  Order::"ord-0003"  denied: The policy denied action Action::"orders.read".
+alice  read_order(order_id='ord-9999')  Order::"ord-9999"  denied: The policy denied action Action::"orders.read".
+```
+
+Five things follow, and the examples demonstrate each:
 
 * **Allowed.** Alice's `read_order("ord-0003")` succeeds, through edges no policy names.
-* **Denied when the edge is absent.** Bob's chain is just as long and lands on a different
-  project, so the same call is refused — and `read_order` is not in his manifest.
+* **Decided per order.** Her `read_order("ord-0001")` is refused, because that order sits in the
+  other project. The refusal's envelope names `Action::"orders.read"` and `Order::"ord-0001"`:
+  the order she asked for, which is the one that was decided.
+* **The other way round for the other principal.** Bob's chain is just as long and lands on the
+  other project, so he reads `ord-0001` and is refused `ord-0003`. The tool is the same and so
+  are the calls; what differs is the hierarchy. `read_order` is in his manifest, for
+  [the reason given above](#the-filtering-guarantee), and the refusal happens at dispatch.
+* **An order that is in no project is nobody's.** `ord-9999` is an id the desk does not hold.
+  It has no entity and no parent edge, so no permit reaches it and the read is refused in the
+  same words as a read of somebody else's order. The gate answers before the tool body is
+  asked, so a refusal does not reveal which ids exist.
 * **Denied when the edge is severed.** Detach the team from its division, change nothing else,
-  and alice loses the access while her unrelated role-gated tools keep working.
+  and alice's read of `ord-0003` is refused while her unrelated role-gated tools keep working.
 
 Run it:
 
 ```bash
 pixi run -e agent run-mcp
+pixi run -e agent run-agent
 ```
 
 ## Running the examples
 
 `examples/mcp_server/` and `examples/pydantic_ai_agent/` govern the same orders-and-refunds
-desk the web examples do — the same three principals, the same grant data, the same reviewed
-policy directory — at an agent boundary instead of an HTTP one. Seven governed tools, plus one
-protected callable that is deliberately registered as no tool at all.
+desk the web examples do — the same three principals, the same argument rules, a reviewed
+policy directory of the same shape — at an agent boundary instead of an HTTP one. Seven
+governed tools, plus one protected callable that is deliberately registered as no tool at all.
 
 ```bash
 pixi run -e agent run-mcp        # the MCP tool server
 pixi run -e agent run-agent      # the Pydantic-AI agent
 ```
 
-Each drives itself and prints what policy did to 22 calls. Policy logic comes off disk, which
-is what puts the argument ceiling under review beside the `permit` it hangs on:
+Each drives itself and prints what policy did to 22 calls, then reads orders from both projects
+as alice and as bob. Policy logic comes off disk, which is what puts the argument ceiling under
+review beside the `permit` it hangs on:
 
 ```python
 install(
@@ -404,7 +463,7 @@ on a `FunctionModel` that proposes nothing and reports `AgentInfo.function_tools
 
 ```
 alice : desk_status, brief_orders, search_orders, read_order, issue_refund
-bob   : desk_status, export_orders
+bob   : desk_status, read_order, export_orders
 dana  : desk_status, brief_orders, search_orders, read_order, issue_refund, approve_refund
 ```
 
@@ -412,10 +471,16 @@ The MCP example answers `tools/list` the same way, and adds the anonymous case:
 
 ```
   alice        ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund']
-  bob          ['desk_status', 'export_orders']
+  bob          ['desk_status', 'read_order', 'export_orders']
   dana         ['desk_status', 'brief_orders', 'search_orders', 'read_order', 'issue_refund', 'approve_refund']
   (anonymous)  []
 ```
+
+`read_order` is in all three, and it is the one entry no probe decided. Its resource is the
+order a call names, so it is listed for everyone who is signed in and refused, order by order,
+at dispatch. Everything else on those lines is the filter at work: `search_orders` and
+`issue_refund` have a fixed resource and bob holds no grant for either, so neither is in his
+list, and `approve_refund` is in dana's alone.
 
 `issue_refund` is the entry to read twice. It is in alice's manifest and absent from bob's, and
 the shape of the refunds policy is why: the permit authorizing it is unconditional, so a probe
@@ -438,7 +503,7 @@ This is what `run-agent` prints. The MCP server prints the same 22 flows in its 
   5  alice  search_orders(limit=500, status='open')                      narrowed: limit=500 rejected (maximum, alice-limit) -> limit=10; defaulted: region='eu'
   6  dana   search_orders(limit=500, status='open')                      narrowed: limit=500 rejected (maximum, support-may-search) -> limit=25; defaulted: region='eu'
   7  alice  read_order(order_id='ord-0003')                              allowed
-  8* bob    read_order(order_id='ord-0003')                              denied: The policy denied action Action::"orders.read".
+  8  bob    read_order(order_id='ord-0003')                              denied: The policy denied action Action::"orders.read".
   9  bob    export_orders(fmt='csv')                                     allowed
  10  bob    export_orders(scope='open')                                  defaulted: fmt='csv'
  11  bob    export_orders(fmt='xml', scope='open')                       narrowed: fmt='xml' rejected (deny-set, bob-fmt) -> fmt='csv'
@@ -459,6 +524,10 @@ A starred row is a tool hidden from that principal's manifest, so no model could
 it — the example dispatches it by name with no model in the loop, and the gate refuses it
 exactly as if it had never been hidden. That is the second half of the filtering guarantee,
 exercised rather than asserted.
+
+Flow 8 carries no star, and that is the other kind of refusal. `read_order` is in bob's
+manifest, his model proposes the call, and the dispatch refuses it because `ord-0003` is not an
+order his project holds.
 
 ### The ceiling, and why the answer is never the ceiling
 
@@ -662,9 +731,10 @@ inner decision been a refusal, its `AuthzDenied` would have travelled out throug
 `brief_orders` unchanged rather than becoming a partial answer.
 
 The MCP example also severs one entity edge and reruns: detach `Team::"eu-support"` from
-`Division::"emea"`, change nothing else, and `read_order` leaves alice's manifest and her
-dispatch is refused, while `search_orders` — gated by her role, not by that chain — keeps
-working. The relationship *was* the authorization.
+`Division::"emea"`, change nothing else, and alice's read of `ord-0003` is refused, while
+`search_orders` — gated by her role, not by that chain — keeps working. Her manifest is the
+same list as before, `read_order` included, because that tool is listed whoever asks. The
+relationship *was* the authorization.
 
 ## The optional live model
 
