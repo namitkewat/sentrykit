@@ -19,9 +19,12 @@ A shipped pack cannot know your role names, your resource types or your actions,
 its policies name any. Each pattern reads the *shape* of the request instead:
 
 * the **resource** declares what it requires (``required_role``, ``group``, ``owner``,
-  ``emergency_only``, ``emergency_role``, ``conflicting_role``, ``prepared_by``);
+  ``emergency_only``, ``emergency_role``, ``conflicting_role``, ``prepared_by``, ``tenant``,
+  ``max_auth_age``, ``required_acr``, ``requires_approval``, ``approver_role``,
+  ``channels``);
 * the **grant store** supplies the principal's edges and attributes;
-* the **context** supplies ``now``, ``break_glass``, ``on_behalf_of`` and ``justification``.
+* the **context** supplies ``now``, ``channel``, ``break_glass``, ``on_behalf_of``,
+  ``justification``, ``auth_time``, ``acr`` and ``approved_by``.
 
 So adopting a pattern is a matter of putting an attribute on an entity, which is data. The
 policy logic itself stays reviewed in version control and is never rewritten at runtime.
@@ -37,7 +40,7 @@ decisions are identical with and without the schema, so the default costs nothin
 opt-in is a real choice rather than a workaround.
 
 When you do opt in, your own schema must declare only what the pack does not: redeclaring
-``User``, ``Role``, ``Group`` or ``Resource`` is a Cedar schema parse error
+``User``, ``Role``, ``Group``, ``Tenant`` or ``Resource`` is a Cedar schema parse error
 (``` `User` is declared twice ```). Adding actions is safe, and an action whose context is
 ``{}`` still type-checks against the pack's ``context has now`` conditions.
 
@@ -48,6 +51,16 @@ policy set is inert. :func:`link_template` therefore performs the
 link on our side — textual substitution of ``?principal`` and ``?resource`` — and returns the
 concrete policy *and* the matching :class:`~sentrykit.stores.base.GrantSpec` together, since
 a time-boxed grant is a rule and a piece of data at the same time.
+
+## Starters are copied, never loaded
+
+Two things the pack cannot ship as policy, because each has to name something only the host
+knows: a permit for the admin actions names the host's admin role, and an argument ceiling
+names the arguments of the host's callables. They ship as *starters* instead — complete,
+valid, commented Cedar files under ``pack/starters/`` that a host copies into its own
+reviewed directory and edits. :data:`STARTERS` lists them and :func:`pack_starter` reads one;
+no policy source ever loads one, and every name a host must replace is a placeholder that
+permits nobody until it is.
 """
 
 from __future__ import annotations
@@ -76,15 +89,19 @@ __all__ = [
     "PACK_NAME",
     "PATTERNS",
     "SCHEMA_FILE",
+    "STARTERS",
+    "STARTER_SUFFIX",
     "TEMPLATE_SUFFIX",
     "LinkedPolicySource",
     "PackPattern",
     "PackPolicySource",
+    "PackStarter",
     "TemplateLink",
     "link_template",
     "load_pack",
     "pack_root",
     "pack_schema",
+    "pack_starter",
     "pack_template",
 ]
 
@@ -101,6 +118,19 @@ were a policy would put something inert into a reviewed policy set."""
 
 _TEMPLATE_DIR: Final = "templates"
 """Subdirectory of the pack holding :data:`TEMPLATE_SUFFIX` files."""
+
+STARTER_SUFFIX: Final = ".cedarstarter"
+"""Starters live under ``pack/starters/`` with this suffix, deliberately outside the
+``*.cedar`` glob: a starter names roles, actions and arguments that are placeholders, so
+loading one as if it were a policy would put rules about nothing into a reviewed policy set.
+The copy a host makes is renamed ``.cedar`` at the moment it becomes theirs."""
+
+_STARTER_DIR: Final = "starters"
+"""Subdirectory of the pack holding :data:`STARTER_SUFFIX` files."""
+
+_PLACEHOLDER_RE: Final = re.compile(r"REPLACE_ME_[A-Za-z0-9_]+")
+"""A name a host must replace in a starter. Spelled so that it cannot be mistaken for a real
+role or action, and so that an unedited copy matches no principal and no request."""
 
 _ENTITIES_FILE: Final = "entities.json"
 """The pack's stable entity graph. One node — the ``Action::"approve"`` group the
@@ -246,12 +276,138 @@ PATTERNS: Final[Mapping[str, PackPattern]] = {
         ),
         obligations=("notify:secops",),
     ),
+    "tenant-isolation": PackPattern(
+        name="tenant-isolation",
+        file="90-tenant-isolation.cedar",
+        summary=(
+            "A resource that belongs to a tenant is refused to every principal outside that "
+            "tenant, including one that belongs to no tenant at all."
+        ),
+        policy_ids=("tenant-mismatch-forbidden",),
+        requires=("resource.tenant", "principal.tenant"),
+    ),
+    "suspension": PackPattern(
+        name="suspension",
+        file="91-suspension.cedar",
+        summary=(
+            "A suspended principal is refused everything, and so is a call made on behalf "
+            "of a suspended delegator."
+        ),
+        policy_ids=("suspended-principal-forbidden", "suspended-delegator-forbidden"),
+        requires=(
+            "principal.suspended",
+            "principal.delegated_by",
+            "context.on_behalf_of",
+        ),
+    ),
+    "step-up": PackPattern(
+        name="step-up",
+        file="92-step-up.cedar",
+        summary=(
+            "A resource is refused unless the caller authenticated recently enough, and at "
+            "the authentication context class the resource names."
+        ),
+        policy_ids=(
+            "stale-authentication-forbidden",
+            "insufficient-authentication-forbidden",
+        ),
+        requires=(
+            "resource.max_auth_age",
+            "resource.required_acr",
+            "context.auth_time",
+            "context.acr",
+            "context.now",
+        ),
+    ),
+    "approval": PackPattern(
+        name="approval",
+        file="93-approval.cedar",
+        summary=(
+            "A resource that requires approval is refused until the request names who "
+            "approved it, and that approver holds the role the resource names."
+        ),
+        policy_ids=("unapproved-action-forbidden", "approver-lacks-role-forbidden"),
+        requires=(
+            "resource.requires_approval",
+            "resource.approver_role",
+            "context.approved_by",
+        ),
+    ),
+    "channel": PackPattern(
+        name="channel",
+        file="94-channel.cedar",
+        summary="A resource is refused on every channel other than the ones it lists.",
+        policy_ids=("channel-not-permitted-forbidden",),
+        requires=("resource.channels", "context.channel"),
+    ),
 }
 """Every shipped pattern, keyed by name, in the order the files are concatenated.
 
 Declared in Python rather than in a manifest file beside the policies because it is *typed*,
 and because a second file listing the first is a second thing to keep in step. The tests
 assert the table and the directory agree.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class PackStarter:
+    """One shipped starter: a policy file to copy and edit, never one that is loaded.
+
+    Attributes:
+        name: The starter's short name, as ``sentrykit policy starter <name>`` spells it.
+        file: The starter file, relative to the pack's ``starters`` directory.
+        summary: One sentence, in authorization vocabulary, on what the starter decides once
+            its names are replaced.
+        policy_ids: The ``@id`` annotations the file declares, in file order.
+    """
+
+    name: str
+    file: str
+    summary: str
+    policy_ids: tuple[str, ...]
+
+    @property
+    def text(self) -> str:
+        """The starter's Cedar text, exactly as shipped, placeholders included."""
+        return pack_starter(self.name)
+
+    @property
+    def placeholders(self) -> tuple[str, ...]:
+        """Every name in the text a host must replace, sorted, each listed once."""
+        return tuple(sorted(set(_PLACEHOLDER_RE.findall(self.text))))
+
+
+STARTERS: Final[Mapping[str, PackStarter]] = {
+    "admin-actions": PackStarter(
+        name="admin-actions",
+        file=f"admin-actions{STARTER_SUFFIX}",
+        summary=(
+            "Who may grant and who may revoke through the admin command line, and the "
+            "grants nobody may make."
+        ),
+        policy_ids=(
+            "admins-may-grant",
+            "admins-may-revoke",
+            "admin-actions-only-from-the-cli",
+            "grant-requires-a-reason",
+            "admin-role-granted-only-under-break-glass",
+            "operator-does-not-grant-to-themself",
+        ),
+    ),
+    "argument-ceilings": PackStarter(
+        name="argument-ceilings",
+        file=f"argument-ceilings{STARTER_SUFFIX}",
+        summary=(
+            "Argument ceilings for a search-like and a write-like action: the most anybody "
+            "may pass, which a principal's grant can only narrow."
+        ),
+        policy_ids=("search-ceiling", "write-ceiling"),
+    ),
+}
+"""Every shipped starter, keyed by name.
+
+Kept apart from :data:`PATTERNS` on purpose: a pattern is policy the pack decides with, and a
+starter is text a host makes its own. Nothing that selects patterns can select a starter.
 """
 
 
@@ -303,6 +459,32 @@ def pack_template(name: str) -> str:
             f"no template named {name!r} ships with the policy pack; available: {known or 'none'}"
         )
     return _read(path, f"the shipped template {stem!r}")
+
+
+def pack_starter(name: str) -> str:
+    """Return one shipped starter's Cedar text.
+
+    The text is complete and valid as it stands, and permits nothing until its
+    ``REPLACE_ME_`` names are replaced: copy it into a reviewed policy directory as a
+    ``.cedar`` file and edit it there.
+
+    Args:
+        name: The starter's name, with or without the :data:`STARTER_SUFFIX` suffix.
+
+    Returns:
+        The starter text, with its placeholders in place.
+
+    Raises:
+        ConfigurationError: If no such starter ships with the pack.
+    """
+    stem = name[: -len(STARTER_SUFFIX)] if name.endswith(STARTER_SUFFIX) else name
+    starter = STARTERS.get(stem)
+    if starter is None:
+        raise ConfigurationError(
+            f"no starter named {name!r} ships with the policy pack; "
+            f"available: {', '.join(STARTERS)}"
+        )
+    return _read(pack_root() / _STARTER_DIR / starter.file, f"the shipped starter {starter.name!r}")
 
 
 @register_policy_source(PACK_NAME)
@@ -438,7 +620,7 @@ class PackPolicySource:
         :class:`~sentrykit.stores.filesystem.FilesystemPolicySource` was written for, and it
         already owns per-file ``origin``, entity-JSON parsing and the "this file is not valid
         cedar" error. One reader per file is what makes a *subset* expressible, since a single
-        glob cannot say "these three of the eight".
+        glob cannot say "these three of the pack".
 
         Raises:
             ConfigurationError: If a pattern's file is missing, which means a broken install.
@@ -458,8 +640,8 @@ class PackPolicySource:
                 name=self._name,
                 pattern=pattern.file,
                 # Validation happens once, against the combined text: a policy set is
-                # type-checked as a whole, and eight per-file runs would report the same
-                # schema fault eight times.
+                # type-checked as a whole, and one run per file would report the same
+                # schema fault once for every file.
                 validate=False,
                 entities_name=_ENTITIES_FILE,
             )

@@ -275,6 +275,9 @@ override_action("tool.search_orders", arg_handling="strict")
 | `fail_mode` | `closed` / `open` | What an *engine failure* beside a permit does — see [fail modes](concepts.md#fail-modes) |
 | `redaction` | bool | Redact `Sensitive` arguments out of the `_authz` envelope |
 | `envelope_on_success` | bool | Attach an envelope to successful calls |
+| `audit_scope` | `all` / `exceptions` / `none` | Which decisions are written to the audit sink — see [choosing what is recorded](audit.md#choosing-what-is-recorded) |
+| `audit_detail` | `full` / `compact` | How much of a decision a written record keeps |
+| `audit_unauthenticated` | bool | Record a call refused for having no principal at all |
 
 ## Skip step 1 entirely
 
@@ -299,7 +302,7 @@ when you need both:
 install(policy_source=["pack://", "file://./policies"])
 ```
 
-See [the shipped policy pack](policies.md#the-shipped-policy-pack) for all eight patterns and
+See [the shipped policy pack](policies.md#the-shipped-policy-pack) for all thirteen patterns and
 the data each one reads.
 
 ## Check it before you ship it

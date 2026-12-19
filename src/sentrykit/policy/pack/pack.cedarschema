@@ -13,11 +13,16 @@ type PackContext = {
   break_glass?: Bool,
   justification?: String,
   on_behalf_of?: User,
+  auth_time?: Long,
+  acr?: String,
+  approved_by?: User,
 };
 
 entity Role in [Role];
 
 entity Group in [Group];
+
+entity Tenant;
 
 entity User in [Role, Group] {
   entitlement_starts?: Long,
@@ -27,6 +32,8 @@ entity User in [Role, Group] {
   delegation_expires?: Long,
   elevation_role?: Role,
   elevation_until?: Long,
+  tenant?: Tenant,
+  suspended?: Bool,
 };
 
 entity Resource in [Group] {
@@ -37,6 +44,12 @@ entity Resource in [Group] {
   emergency_role?: Role,
   conflicting_role?: Role,
   prepared_by?: User,
+  tenant?: Tenant,
+  max_auth_age?: Long,
+  required_acr?: String,
+  requires_approval?: Bool,
+  approver_role?: Role,
+  channels?: Set<String>,
 };
 
 action "access", "approve" appliesTo {
