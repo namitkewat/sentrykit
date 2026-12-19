@@ -187,6 +187,15 @@ class AuditReport:
         records_skipped: How many decisions the matched records say were left out on purpose,
             by an action's ``audit_scope`` — the sum of their ``skipped_since_last_write``.
             Not a loss: it is what tells a quiet period from one that was thinned.
+        records_limited: How many refusals for having no principal the matched records say
+            were not written because an action's ``audit_unauthenticated_limit`` was reached
+            — the sum of their ``limited_since_last_write``. Not a loss either: it is the
+            size of a flood the limit kept out of the log.
+        completions: How many records say how an allowed call ended. They are counted here
+            and in :attr:`by_outcome` and nowhere else, because each one describes a call a
+            decision record already counted.
+        raised: How many of those calls ended by raising.
+        by_error: Count per exception type among the calls that raised, descending.
     """
 
     window: AuditWindow
@@ -207,6 +216,10 @@ class AuditReport:
     verified: int = 0
     records_lost: int = 0
     records_skipped: int = 0
+    records_limited: int = 0
+    completions: int = 0
+    raised: int = 0
+    by_error: Mapping[str, int] = field(default_factory=dict)
 
 
 def build_report(
@@ -240,23 +253,36 @@ def build_report(
     principals: Counter[str] = Counter()
     policies: Counter[str] = Counter()
     obligations: Counter[str] = Counter()
+    errors: Counter[str] = Counter()
 
     decisions = mutations = allowed = denied = verified = 0
+    completions = raised = 0
     records_lost = 0
     records_skipped = 0
+    records_limited = 0
     refusals: list[AuthzAuditRecord] = []
 
     for record in matched:
         outcomes[record.outcome] += 1
         records_lost += record.dropped_since_last_write
         records_skipped += record.skipped_since_last_write
+        records_limited += record.limited_since_last_write
+        if record.verify():
+            verified += 1
+        if record.kind == "completion":
+            # Counted before the per-action and per-principal tallies, and kept out of them:
+            # the decision record for this call is already there, and counting its ending
+            # as well would show every completed call as two.
+            completions += 1
+            if record.outcome == "raised":
+                raised += 1
+                errors[record.error_type or "unknown"] += 1
+            continue
         if record.action:
             actions[record.action] += 1
         principals[record.principal.uid] += 1
         policies.update(record.determining_policies)
         obligations.update(record.obligations)
-        if record.verify():
-            verified += 1
         if record.kind == "mutation":
             # Counted here and nowhere else. Folding a grant into "allowed" would collapse
             # two different things: an admin conferring a role is not a call that was
@@ -290,6 +316,10 @@ def build_report(
         verified=verified,
         records_lost=records_lost,
         records_skipped=records_skipped,
+        records_limited=records_limited,
+        completions=completions,
+        raised=raised,
+        by_error=_ranked(errors),
     )
 
 
@@ -369,14 +399,17 @@ def _document(report: AuditReport, title: str | None = None) -> str:
         f"| Mutations | {report.mutations} |",
         f"| Allowed | {report.allowed} |",
         f"| Denied | {report.denied} |",
-        "",
     ]
+    if report.completions:
+        lines.append(f"| Completions | {report.completions} |")
+    lines.append("")
     lines += _counts("Outcomes", "Outcome", report.by_outcome)
     lines += _counts("Actions", "Action", report.by_action)
     lines += _counts("Principals", "Principal", report.by_principal)
     lines += _counts("Determining policies", "Policy", report.by_policy)
     lines += _counts("Obligations", "Obligation", report.by_obligation)
     lines += _mutations(report)
+    lines += _completions(report)
     lines += _refusals(report)
     lines += _tamper_evidence(report)
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -440,6 +473,31 @@ def _mutations(report: AuditReport) -> list[str]:
     lines += ["| Mutation | Count |", "| --- | ---: |"]
     lines += [f"| {_cell(outcome)} | {count} |" for outcome, count in counted.items()]
     lines.append("")
+    return lines
+
+
+def _completions(report: AuditReport) -> list[str]:
+    """Render how the allowed calls ended, where the log says.
+
+    The section is absent, not empty, when the window holds no completion record: they are
+    written only where an action's ``audit_completion`` asks for them, and "none raised"
+    under a heading would read as a finding about calls nothing was recording.
+    """
+    if not report.completions:
+        return []
+    lines = [
+        "## Completions",
+        "",
+        "| Ending | Count |",
+        "| --- | ---: |",
+        f"| Returned | {report.completions - report.raised} |",
+        f"| Raised | {report.raised} |",
+        "",
+    ]
+    if report.by_error:
+        lines += ["| Exception | Count |", "| --- | ---: |"]
+        lines += [f"| {_cell(error)} | {count} |" for error, count in report.by_error.items()]
+        lines.append("")
     return lines
 
 
@@ -518,6 +576,12 @@ def _tamper_evidence(report: AuditReport) -> list[str]:
             f"- Decisions left out: {report.records_skipped}. An action's `audit_scope` said "
             "not to write them. That is configuration, not loss, and they were allowed calls "
             "unless a scope of `none` is in use."
+        )
+    if report.records_limited:
+        lines.append(
+            f"- Unauthenticated refusals not recorded: {report.records_limited}. An action's "
+            "`audit_unauthenticated_limit` was reached. Each was a call refused for having no "
+            "principal; none of them ran."
         )
     lines.append("")
     return lines

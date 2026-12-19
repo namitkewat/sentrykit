@@ -30,7 +30,9 @@ import hashlib
 import json
 import logging
 import threading
-from collections.abc import Generator, Iterable, Mapping, Sequence
+import time
+from collections import deque
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final, Literal, NamedTuple, TypeGuard
@@ -86,8 +88,9 @@ the ``Unauthenticated`` type out of your own entity model so that stays true.
 _UNAUTHENTICATED_TYPE: Final = "Unauthenticated"
 _UNAUTHENTICATED_ID: Final = "anonymous"
 
-AuditKind = Literal["decision", "mutation"]
-"""Whether a record describes an authorization decision or an admin grant mutation."""
+AuditKind = Literal["decision", "mutation", "completion"]
+"""Whether a record describes an authorization decision, an admin grant mutation, or how a
+call that was allowed then ended."""
 
 AuditOutcome = Literal[
     "allowed",
@@ -101,6 +104,8 @@ AuditOutcome = Literal[
     "unauthenticated",
     "granted",
     "revoked",
+    "completed",
+    "raised",
 ]
 """What actually happened.
 
@@ -111,7 +116,14 @@ caller and completely different events to an auditor.
 ``unauthenticated`` is the one outcome no decision produced: the call was refused because it
 had no principal, before any policy was consulted. It is written only where
 ``audit_unauthenticated`` asks for it.
+
+``completed`` and ``raised`` are not decisions either. They are the two outcomes of a
+``completion`` record, which says what an allowed call did once it ran: the callable returned,
+or it raised. They are written only where ``audit_completion`` asks for them.
 """
+
+_UNAUTHENTICATED_WINDOW: Final = 60.0
+"""Seconds over which ``audit_unauthenticated_limit`` is counted."""
 
 _MUTATION_ACTIONS: Final[dict[str, str]] = {
     "granted": 'Action::"grant"',
@@ -230,7 +242,7 @@ class PrincipalSnapshot(BaseModel):
 
 
 class AuthzAuditRecord(BaseModel):
-    """One decision, or one admin mutation, as it is written to a sink.
+    """One decision, one admin mutation, or how one allowed call ended, as written to a sink.
 
     Every field is either something an auditor asks for or something a replay needs. The
     record is frozen: chaining produces a new record rather than mutating this one, so a
@@ -251,7 +263,11 @@ class AuthzAuditRecord(BaseModel):
         timestamp: When the decision was made.
         invocation_id: Correlation id, shared with the Cedar result, the ``_authz`` envelope
             and the operational logs.
-        kind: ``decision`` or ``mutation``.
+        kind: ``decision``, ``mutation`` or ``completion``. A completion record is the second
+            record of a call that was allowed: it shares the decision's :attr:`invocation_id`,
+            says in :attr:`outcome` whether the callable returned or raised, and holds the
+            principal's uid, the action, the resource, the callable's name, the channel and
+            :attr:`policy_set_hash` — and no argument, no result and no environment.
         detail: ``full``, or ``compact`` when the action's ``audit_detail`` setting said to
             keep less. A compact record holds the principal's uid and none of their roles,
             parents, attributes or constraints, and leaves :attr:`proposed` and
@@ -269,6 +285,14 @@ class AuthzAuditRecord(BaseModel):
         decision: ``allow`` or ``deny``, as the caller experienced it.
         outcome: The finer-grained reason, see :data:`AuditOutcome`.
         reason: One sentence, for a human reading the log.
+        error_type: The qualified type of the exception the callable raised, on a completion
+            record whose outcome is ``raised`` — ``ValueError``, ``httpx.ConnectTimeout``. The
+            type and never the message: a message is free to quote an argument, and nothing
+            unmasked reaches the write. Left out of the record, and of what
+            :attr:`record_hash` covers, when it is not set.
+        duration_ms: How long the callable ran, in whole milliseconds, on a completion
+            record. Left out of the record, and of what :attr:`record_hash` covers, when it
+            is not set.
         proposed: What the caller asked for, masked. Untrusted input, recorded as evidence.
         processed: The final argument set the policy decided and sentrykit passed,
             masked. A parameter it left to the callable's own default is absent here and
@@ -299,6 +323,11 @@ class AuthzAuditRecord(BaseModel):
             ``audit_scope`` of their action said to, between the previous record that landed
             and this one. It is what tells a quiet log from a thinned one, and it is covered
             by :attr:`record_hash` whenever it is not zero.
+        limited_since_last_write: How many records of a call refused for having no principal
+            the trail did not write, because ``audit_unauthenticated_limit`` had been reached
+            for their action, between the previous record that landed and this one. It is
+            what keeps a limit from making a flood of anonymous calls look like a trickle,
+            and it is covered by :attr:`record_hash` whenever it is not zero.
         prev_hash: The previous record's :attr:`record_hash`, or :data:`GENESIS_HASH`.
         record_hash: This record's digest, over everything above.
     """
@@ -322,6 +351,8 @@ class AuthzAuditRecord(BaseModel):
     decision: Literal["allow", "deny"]
     outcome: AuditOutcome
     reason: str | None = None
+    error_type: str | None = None
+    duration_ms: int | None = None
 
     proposed: dict[str, object] = Field(default_factory=dict)
     processed: dict[str, object] = Field(default_factory=dict)
@@ -339,25 +370,35 @@ class AuthzAuditRecord(BaseModel):
     grant: dict[str, object] | None = None
     dropped_since_last_write: int = 0
     skipped_since_last_write: int = 0
+    limited_since_last_write: int = 0
 
     prev_hash: str = GENESIS_HASH
     record_hash: str = ""
 
     @model_serializer(mode="wrap")
     def _omit_unset(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        """Leave out :attr:`detail` and :attr:`skipped_since_last_write` where neither is set.
+        """Leave out each field that only a chosen setting fills, where it is not set.
+
+        Those are :attr:`detail`, :attr:`skipped_since_last_write`,
+        :attr:`limited_since_last_write`, :attr:`error_type` and :attr:`duration_ms`.
 
         Every rendering of a record goes through here — the payload the hash covers and the
         line a sink writes alike — so a record made under the default settings is, key for
-        key, the record it was before either field existed. That keeps two things true at
-        once: a log written earlier still verifies, and a log written now with nothing
-        chosen can still be read by an install that has never heard of these fields.
+        key, the record it was before any of these fields existed. That keeps two things
+        true at once: a log written earlier still verifies, and a log written now with
+        nothing chosen can still be read by an install that has never heard of them.
         """
         rendered: dict[str, object] = handler(self)
         if self.detail == "full":
             rendered.pop("detail", None)
         if not self.skipped_since_last_write:
             rendered.pop("skipped_since_last_write", None)
+        if not self.limited_since_last_write:
+            rendered.pop("limited_since_last_write", None)
+        if self.error_type is None:
+            rendered.pop("error_type", None)
+        if self.duration_ms is None:
+            rendered.pop("duration_ms", None)
         return rendered
 
     def payload(self) -> dict[str, object]:
@@ -367,8 +408,9 @@ class AuthzAuditRecord(BaseModel):
         at a different predecessor changes its own hash too.
 
         :attr:`dropped_since_last_write`, :attr:`signature_defaults`,
-        :attr:`skipped_since_last_write` and a :attr:`detail` other than ``full`` are covered
-        only when they are set, and that asymmetry is deliberate. A log written before a
+        :attr:`skipped_since_last_write`, :attr:`limited_since_last_write`,
+        :attr:`error_type`, :attr:`duration_ms` and a :attr:`detail` other than ``full`` are
+        covered only when they are set, and that asymmetry is deliberate. A log written before a
         field existed hashed a payload without the key, so a key that always appeared — even
         at its default — would change every one of those digests and make an existing log
         fail re-verification. Omitting an unset one is still tamper-evident in both directions:
@@ -388,13 +430,21 @@ class AuthzAuditRecord(BaseModel):
             rendered.pop("dropped_since_last_write", None)
         if not self.signature_defaults:
             rendered.pop("signature_defaults", None)
-        # The serializer has already left these two out of a record that set neither. Stated
-        # again here because this method is the pre-image, and what it emits should be
-        # readable from it without knowing how the model serializes.
+        # The serializer has already left these out of a record that set none of them.
+        # Stated again here because this method is the pre-image, and what it emits should
+        # be readable from it without knowing how the model serializes.
         if self.detail == "full":
             rendered.pop("detail", None)
         if not self.skipped_since_last_write:
             rendered.pop("skipped_since_last_write", None)
+        if not self.limited_since_last_write:
+            rendered.pop("limited_since_last_write", None)
+        # ``is None`` and not falsiness for these two: a callable that ran for less than a
+        # millisecond has a duration of zero, and that is a measurement, not an absence.
+        if self.error_type is None:
+            rendered.pop("error_type", None)
+        if self.duration_ms is None:
+            rendered.pop("duration_ms", None)
         return rendered
 
     def compute_hash(self) -> str:
@@ -408,11 +458,12 @@ class AuthzAuditRecord(BaseModel):
         sequence: int,
         dropped_since_last_write: int = 0,
         skipped_since_last_write: int = 0,
+        limited_since_last_write: int = 0,
     ) -> AuthzAuditRecord:
         """Return a copy positioned in a chain, with :attr:`record_hash` computed.
 
         Every argument is the record's position in the log rather than anything the
-        decision knew, which is why the two counts arrive here and not at build time: what
+        decision knew, which is why the three counts arrive here and not at build time: what
         was lost or left out before a record is only knowable when it is about to be written.
         Carrying them through this method is what keeps them inside the digest — a count
         applied after the hash was computed could be stripped off without trace, and a count
@@ -425,6 +476,9 @@ class AuthzAuditRecord(BaseModel):
             dropped_since_last_write: Records the sink refused since the last one it accepted.
             skipped_since_last_write: Decisions left out by their action's ``audit_scope``
                 since the last record the sink accepted.
+            limited_since_last_write: Records of a call with no principal left unwritten by
+                their action's ``audit_unauthenticated_limit`` since the last record the sink
+                accepted.
 
         Returns:
             The chained record, ready to write.
@@ -437,6 +491,7 @@ class AuthzAuditRecord(BaseModel):
                 "sequence": sequence,
                 "dropped_since_last_write": dropped_since_last_write,
                 "skipped_since_last_write": skipped_since_last_write,
+                "limited_since_last_write": limited_since_last_write,
                 "record_hash": "",
             }
         )
@@ -699,6 +754,25 @@ def _is_left_out(facts: DecisionFacts) -> bool:
     )
 
 
+def _exception_type(raised: BaseException) -> str:
+    """Name the type of an exception, and read nothing else off it.
+
+    The one thing a completion record says about a failure. The type is the application's
+    own code; the message, the arguments and the traceback are where a caller's values
+    travel, so none of them is looked at.
+
+    Args:
+        raised: The exception the callable raised.
+
+    Returns:
+        The qualified name, ``<module>.<qualname>``, or the bare name for a built-in.
+    """
+    kind = type(raised)
+    module = str(getattr(kind, "__module__", "") or "")
+    name = str(getattr(kind, "__qualname__", "") or kind.__name__)
+    return name if module in ("", "builtins") else f"{module}.{name}"
+
+
 class AuditTrail:
     """Masks, chains, and writes — the only path from a decision to an
     :class:`~sentrykit.stores.base.AuditSink`.
@@ -718,11 +792,19 @@ class AuditTrail:
             when the governor was wired from raw policy text rather than from a source.
         strict: Whether a sink failure refuses the governed call. Defaults to the effective
             ``fail_mode`` — "can't prove it, don't do it".
+        clock: Reads a monotonic time in seconds, for counting records against
+            ``audit_unauthenticated_limit``. Defaults to :func:`time.monotonic`; pass another
+            to make a test of the limit independent of the wall clock.
     """
 
     __slots__ = (
+        "_admitted",
         "_bundle",
+        "_clock",
         "_dropped",
+        "_limit_lock",
+        "_limited",
+        "_limiting",
         "_lock",
         "_masker",
         "_prev_hash",
@@ -740,11 +822,13 @@ class AuditTrail:
         masker: Masker | None = None,
         bundle: PolicyBundle | None = None,
         strict: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._sink = sink
         self._masker = masker
         self._bundle = bundle
         self._strict = strict
+        self._clock = clock
         self._prev_hash: str = GENESIS_HASH
         self._sequence: int = 0
         # Starts at zero and is never resumed from the sink: a dropped record by definition
@@ -765,6 +849,20 @@ class AuditTrail:
         # skipped decision that queued behind another record's ``fsync`` would have saved
         # the write and kept the latency.
         self._skip_lock = threading.Lock()
+        # When each unauthenticated record of the last minute was let through, by action.
+        # Keyed by the action a protected callable declares, never by anything a caller
+        # sent, so it holds one entry per protected action and at most the limit's worth of
+        # readings in each. Nothing is kept for an action that has no limit.
+        self._admitted: dict[str, deque[float]] = {}
+        # The actions whose limit is currently being enforced, so the operational log says
+        # so once when it starts and not once per call an anonymous caller chooses to make.
+        self._limiting: set[str] = set()
+        # Unauthenticated records left unwritten by a limit and not yet admitted by a
+        # record. In memory only and per process, on the terms ``_skipped`` is.
+        self._limited: int = 0
+        # Its own lock for the reason ``_skip_lock`` is: a record the limit turns away must
+        # not wait behind another record's write.
+        self._limit_lock = threading.Lock()
         if sink is not None:
             self._resume(sink)
 
@@ -916,6 +1014,7 @@ class AuditTrail:
         channel: str = "internal",
         reason: str | None = None,
         scope: AuditScope = "all",
+        limit: int | None = None,
     ) -> AuthzAuditRecord | None:
         """Write a record for a call refused because it had no principal.
 
@@ -930,6 +1029,14 @@ class AuditTrail:
         policy set. It is never marked compact, whatever the action's ``audit_detail``:
         there is nothing in it for that setting to leave out.
 
+        The size of each record is fixed; ``limit`` is what bounds how many there are. With
+        one set, this trail writes at most that many of these records for one action in any
+        sixty seconds. A record past that is not built and takes no place in the chain: it
+        is counted, and the next record the sink accepts, of any kind, carries the count in
+        :attr:`AuthzAuditRecord.limited_since_last_write`. The count is kept by this trail
+        and so by this process, which means several worker processes writing one log allow
+        that many times the limit between them.
+
         Args:
             action: The action the protected callable declares, as a uid.
             resource: The resource it declares, as a uid, or empty when the resource depends
@@ -941,10 +1048,13 @@ class AuditTrail:
             scope: The effective ``audit_scope`` of the action. ``none`` leaves the record
                 out and counts it; under ``exceptions`` it is written, because it is a
                 refusal.
+            limit: The effective ``audit_unauthenticated_limit`` of the action: the most of
+                these records to write for it in any sixty seconds, or ``None`` for no limit.
+                A record a scope of ``none`` leaves out is not counted against it.
 
         Returns:
-            The written record, or ``None`` when auditing is disabled or the action's scope
-            is ``none``.
+            The written record, or ``None`` when auditing is disabled, the action's scope is
+            ``none``, or the action's limit has been reached.
 
         Raises:
             AuditUnavailable: If the sink refused the write and ``strict`` is set. The caller
@@ -955,6 +1065,8 @@ class AuditTrail:
             return None
         if scope == "none":
             self._count_skipped(action, scope)
+            return None
+        if limit is not None and self._is_over_limit(action, limit):
             return None
         record = AuthzAuditRecord(
             record_id=uuid4().hex,
@@ -981,6 +1093,119 @@ class AuditTrail:
             extra={"invocation_id": record.invocation_id, "action": action},
         )
         return written
+
+    def record_completion(
+        self,
+        invocation: Invocation,
+        *,
+        policy_set_hash: str = "",
+        raised: BaseException | None = None,
+        duration_ms: int | None = None,
+    ) -> AuthzAuditRecord | None:
+        """Write the record of how an allowed call ended: it returned, or it raised.
+
+        A second record for the same call, joined to the decision that allowed it by
+        :attr:`AuthzAuditRecord.invocation_id`. It always has one small shape, whatever the
+        action's ``audit_detail`` says about the decision: the principal's uid, the action,
+        the resource, the callable's name, the channel and the policy-set hash, the outcome,
+        and how long the callable ran. For a failure it adds the exception's type.
+
+        Nothing in it needs masking, because nothing in it is a value anybody passed. The
+        arguments and the result are not handed to this method at all, and of the exception
+        only the type is read: its message can quote an argument, and a message written
+        here could not be withdrawn.
+
+        A sink that refuses this record never raises out of here, under either fail mode.
+        The callable has already run, so refusing now would not prevent the side effect; it
+        would hand the caller an error for a call that happened, and a caller retries those.
+        The refusal is counted and reported like any other refused write, so the next record
+        to land carries it in :attr:`AuthzAuditRecord.dropped_since_last_write`.
+
+        Args:
+            invocation: The invocation the decision was made about, read for its id, its
+                principal's uid, its action, its resource, its callable's name and its channel.
+            policy_set_hash: Digest of the policy logic the decision was made under.
+            raised: What the callable raised, or ``None`` when it returned. A
+                :class:`BaseException` counts: a cancelled coroutine did not complete.
+            duration_ms: How long the callable ran, in whole milliseconds.
+
+        Returns:
+            The record, or ``None`` when auditing is disabled. Like any record written under
+            a lenient trail it is returned even when the sink refused it.
+        """
+        if self._sink is None:
+            return None
+        error_type = None if raised is None else _exception_type(raised)
+        principal = invocation.principal
+        record = AuthzAuditRecord(
+            record_id=uuid4().hex,
+            # When the callable finished, which is the moment this record is about. The
+            # decision's own record holds the moment the call was allowed.
+            timestamp=datetime.now(UTC),
+            invocation_id=invocation.id,
+            kind="completion",
+            # The uid alone, the way a compact decision record holds its principal.
+            principal=PrincipalSnapshot(
+                uid=str(principal.uid), type=principal.type, id=principal.id
+            ),
+            action=str(invocation.action),
+            resource=str(invocation.resource),
+            callable_name=invocation.callable_name,
+            channel=invocation.channel,
+            decision="allow",
+            outcome="completed" if raised is None else "raised",
+            reason=None if error_type is None else f"The callable raised {error_type}",
+            error_type=error_type,
+            duration_ms=duration_ms,
+            policy_set_hash=policy_set_hash,
+        )
+        written = self._append(record, strict=False)
+        _LOGGER.debug(
+            "Recorded how an allowed call ended",
+            extra={
+                "invocation_id": record.invocation_id,
+                "action": record.action,
+                "outcome": record.outcome,
+            },
+        )
+        return written
+
+    def _is_over_limit(self, action: str, limit: int) -> bool:
+        """Count one unauthenticated record against its action's limit, and say if it is over.
+
+        A sliding minute and not a fixed one: what is compared with ``limit`` is how many
+        records were let through in the sixty seconds ending now, so no minute anybody
+        chooses to measure holds more than the limit. A record that is let through is
+        counted whether or not the sink then accepts it, because an attempt that fails still
+        costs a write and an error line, and those are what the limit is there to bound.
+
+        Args:
+            action: The action the refused call was for, as the callable declares it.
+            limit: The most records to let through for that action in any sixty seconds.
+
+        Returns:
+            True when the record is over the limit, in which case it has been counted as
+            limited and must not be written.
+        """
+        now = self._clock()
+        with self._limit_lock:
+            admitted = self._admitted.setdefault(action, deque())
+            while admitted and now - admitted[0] >= _UNAUTHENTICATED_WINDOW:
+                admitted.popleft()
+            if len(admitted) < limit:
+                admitted.append(now)
+                self._limiting.discard(action)
+                return False
+            self._limited += 1
+            announce = action not in self._limiting
+            self._limiting.add(action)
+        if announce:
+            _LOGGER.warning(
+                "Reached the limit on records of calls with no principal; further ones for "
+                "this action are counted and not written until the limit allows",
+                extra={"action": action, "audit_unauthenticated_limit": limit},
+            )
+        return True
 
     def _count_skipped(self, action: object, scope: str) -> None:
         """Count one decision left out by its action's ``audit_scope``.
@@ -1139,7 +1364,7 @@ class AuditTrail:
         }
         return record, context
 
-    def _append(self, record: AuthzAuditRecord) -> AuthzAuditRecord:
+    def _append(self, record: AuthzAuditRecord, *, strict: bool | None = None) -> AuthzAuditRecord:
         """Chain ``record`` onto the trail and hand it to the sink.
 
         The single ``sink.write`` call in sentrykit. Everything upstream of this line has
@@ -1158,7 +1383,15 @@ class AuditTrail:
         skipped since the last record landed ride on this one as
         :attr:`AuthzAuditRecord.skipped_since_last_write`, and are taken off the count only
         once the sink has accepted it — a record the sink refused has admitted nothing, so
-        the next one to land carries the same decisions again.
+        the next one to land carries the same decisions again. The records an
+        ``audit_unauthenticated_limit`` turned away ride out the same way, as
+        :attr:`AuthzAuditRecord.limited_since_last_write`.
+
+        Args:
+            record: The record to write, already masked.
+            strict: Whether a refused write raises. ``None`` means as the trail was built;
+                a completion record passes ``False``, because the call it describes has
+                already run.
 
         Returns:
             The chained record. It is returned even when a non-strict write failed, because
@@ -1166,11 +1399,12 @@ class AuditTrail:
             next record links to the last one that actually landed.
 
         Raises:
-            AuditUnavailable: If the sink refused the record and ``strict`` is set.
+            AuditUnavailable: If the sink refused the record and the write is strict.
         """
         sink = self._sink
         if sink is None:  # pragma: no cover - callers check ``enabled`` first
             return record
+        strict = self._strict if strict is None else strict
         # Chaining and writing are one critical section, not two, and that choice has a price:
         # audit writes are fully serialized, so a sink that forces a durability call per record
         # — ``jsonl://path?fsync=true`` — puts every authorization decision in the process
@@ -1185,6 +1419,8 @@ class AuditTrail:
             # the next one; zeroing the count on success would lose it.
             with self._skip_lock:
                 skipped = self._skipped
+            with self._limit_lock:
+                limited = self._limited
             # Positioned twice on purpose. This first one is what a failure reports and
             # returns if the sink cannot even be entered; the one inside is the record that
             # is written, built on a tail no other writer can move.
@@ -1193,6 +1429,7 @@ class AuditTrail:
                 sequence=self._sequence,
                 dropped_since_last_write=self._dropped,
                 skipped_since_last_write=skipped,
+                limited_since_last_write=limited,
             )
             try:
                 with _exclusively(sink) as shared:
@@ -1203,6 +1440,7 @@ class AuditTrail:
                             sequence=self._sequence,
                             dropped_since_last_write=self._dropped,
                             skipped_since_last_write=skipped,
+                            limited_since_last_write=limited,
                         )
                     sink.write(chained)
             except AuditUnavailable as exc:
@@ -1212,7 +1450,7 @@ class AuditTrail:
                 # the caller needs — and that is exactly the loss this count exists to carry.
                 self._dropped += 1
                 self._report_failure(chained, exc)
-                if self._strict:
+                if strict:
                     raise
                 return chained
             except Exception as exc:
@@ -1222,7 +1460,7 @@ class AuditTrail:
                 failure = AuditUnavailable(getattr(sink, "name", "unknown"), str(exc) or repr(exc))
                 self._dropped += 1
                 self._report_failure(chained, failure)
-                if self._strict:
+                if strict:
                     raise failure from exc
                 return chained
             # Advanced only on success: a record the sink refused is not in the log, so the
@@ -1235,6 +1473,9 @@ class AuditTrail:
             if skipped:
                 with self._skip_lock:
                     self._skipped -= skipped
+            if limited:
+                with self._limit_lock:
+                    self._limited -= limited
         return chained
 
     def _follow(self, sink: AuditSink) -> None:

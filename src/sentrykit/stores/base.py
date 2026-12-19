@@ -652,7 +652,7 @@ class AuditWindow(BaseModel):
         action: Match this action, as either a full uid or a bare id.
         resource: Match this resource uid exactly.
         decision: ``allow`` or ``deny``.
-        kind: ``decision`` or ``mutation``.
+        kind: ``decision``, ``mutation`` or ``completion``.
         limit: Stop after this many records.
     """
 
@@ -664,7 +664,7 @@ class AuditWindow(BaseModel):
     action: str | None = None
     resource: str | None = None
     decision: Literal["allow", "deny"] | None = None
-    kind: Literal["decision", "mutation"] | None = None
+    kind: Literal["decision", "mutation", "completion"] | None = None
     limit: int | None = Field(default=None, ge=1)
 
     def matches(self, record: AuthzAuditRecord) -> bool:

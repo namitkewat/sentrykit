@@ -29,6 +29,11 @@ def _clean(monkeypatch: pytest.MonkeyPatch) -> None:
         "AUDIT_SINK",
         "HMAC_KEY",
         "MASK_DEFAULT",
+        "AUDIT_SCOPE",
+        "AUDIT_DETAIL",
+        "AUDIT_UNAUTHENTICATED",
+        "AUDIT_UNAUTHENTICATED_LIMIT",
+        "AUDIT_COMPLETION",
     ):
         monkeypatch.delenv(f"SENTRYKIT_{name}", raising=False)
     reset_settings()
@@ -43,6 +48,11 @@ def test_every_setting_can_be_set_from_the_environment(monkeypatch: pytest.Monke
     monkeypatch.setenv("SENTRYKIT_AUDIT_SINK", "jsonl://./audit.jsonl")
     monkeypatch.setenv("SENTRYKIT_HMAC_KEY", "k3y")
     monkeypatch.setenv("SENTRYKIT_MASK_DEFAULT", "redact")
+    monkeypatch.setenv("SENTRYKIT_AUDIT_SCOPE", "exceptions")
+    monkeypatch.setenv("SENTRYKIT_AUDIT_DETAIL", "compact")
+    monkeypatch.setenv("SENTRYKIT_AUDIT_UNAUTHENTICATED", "true")
+    monkeypatch.setenv("SENTRYKIT_AUDIT_UNAUTHENTICATED_LIMIT", "60")
+    monkeypatch.setenv("SENTRYKIT_AUDIT_COMPLETION", "failures")
 
     settings = Settings()
 
@@ -55,6 +65,17 @@ def test_every_setting_can_be_set_from_the_environment(monkeypatch: pytest.Monke
     assert settings.hmac_key is not None
     assert settings.hmac_key.get_secret_value() == "k3y"
     assert settings.mask_default == "redact"
+    assert settings.audit_scope == "exceptions"
+    assert settings.audit_detail == "compact"
+    assert settings.audit_unauthenticated is True
+    assert settings.audit_unauthenticated_limit == 60
+    assert settings.audit_completion == "failures"
+    # Nothing was left at its default, so no setting is missing from this test.
+    assert not {
+        name
+        for name, value in settings.model_dump().items()
+        if value == Settings.model_fields[name].default
+    }
 
 
 def test_a_variable_name_is_matched_whatever_its_case(monkeypatch: pytest.MonkeyPatch) -> None:

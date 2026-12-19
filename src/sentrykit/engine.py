@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -46,7 +47,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from sentrykit.audit import AuditOutcome, AuditTrail, build_facts
 from sentrykit.cedar import CedarDecision, CedarRequest, Entity, EntityRef, PolicyEngine
-from sentrykit.config import Settings, apply_overrides, get_settings
+from sentrykit.config import AuditCompletion, Settings, apply_overrides, get_settings
 from sentrykit.constraints import ConstraintSet, RejectedArgument
 from sentrykit.context import Invocation, Principal, current_environment
 from sentrykit.envelope import (
@@ -643,6 +644,10 @@ class Plan:
             folding them together would lose the distinction. Names only.
         obligations: Obligations the policy attached.
         trace: Debug detail, populated only at ``debug`` verbosity.
+        probe: Whether this answers a question rather than a call — it was made with
+            ``record=False``, so the audit trail holds no decision for it. Invoking a probe
+            runs the callable and writes no completion record, because a record that
+            completes a decision the trail never held would complete nothing.
     """
 
     invocation: Invocation
@@ -655,6 +660,7 @@ class Plan:
     signature_defaults: tuple[str, ...] = ()
     obligations: tuple[str, ...] = ()
     trace: dict[str, object] = field(default_factory=dict)
+    probe: bool = False
 
     @property
     def allowed(self) -> bool:
@@ -1130,7 +1136,10 @@ class Governor:
                 call somebody is making always is. A *probe* is not: filtering a tool
                 manifest asks "would this be refused" about a call nobody has proposed, and
                 recording the answer as ``allowed`` would put a call that never happened into
-                the trail, indistinguishable from one that did.
+                the trail, indistinguishable from one that did. For the same reason a probe
+                the gate refuses publishes no deny envelope: a boundary counting the
+                decisions made while serving a request does not count it, and has no refusal
+                of a call nobody made to report.
 
         Returns:
             The decided plan.
@@ -1424,7 +1433,9 @@ class Governor:
             notes.decision = decision
         rejected: tuple[RejectedArgument, ...] = ()
         try:
-            self._gate(decision, settings, action, resource, principal, context, env)
+            self._gate(
+                decision, settings, action, resource, principal, context, env, publish=record
+            )
 
             obligations = self._obligations(decision, allowed=True)
             granted = principal.constraints_for(action)
@@ -1553,6 +1564,7 @@ class Governor:
             signature_defaults=signature_defaults,
             obligations=obligations,
             trace=trace,
+            probe=not record,
         )
         if record:
             self._audit_decision(plan)
@@ -1567,6 +1579,8 @@ class Governor:
         principal: Principal,
         context: Mapping[str, str],
         environment: Mapping[str, object],
+        *,
+        publish: bool = True,
     ) -> None:
         """Apply the coarse Cedar gate, refusing unless the call may proceed.
 
@@ -1606,6 +1620,8 @@ class Governor:
             principal: Who is acting.
             context: Pre-built log context.
             environment: The merged Cedar request context, for the debug trace.
+            publish: Whether a refusal leaves a deny envelope behind for a boundary to
+                render. False for a probe, which is a question and not a call.
 
         Raises:
             AuthzDenied: If the gate denied; if the engine failed under
@@ -1646,6 +1662,7 @@ class Governor:
                 invocation_id=context["invocation_id"],
                 reason=reason,
                 engine_errors=list(decision.errors),
+                publish=publish,
             )
 
         if decision.allowed:
@@ -1673,6 +1690,7 @@ class Governor:
                 else "No policy permits this action"
             ),
             engine_errors=None,
+            publish=publish,
         )
 
     @staticmethod
@@ -1687,12 +1705,18 @@ class Governor:
         invocation_id: str,
         reason: str,
         engine_errors: list[str] | None,
+        publish: bool = True,
     ) -> NoReturn:
         """Record the deny envelope and raise.
 
         The envelope is recorded even though nothing is returned to the caller: a framework
         provider rendering the 403 reads it from :func:`~sentrykit.envelope.last_envelope`,
         so a denial is as reportable as an allow.
+
+        A probe is the exception. Nobody made the call it asks about, so there is no 403 to
+        render, and recording an envelope would have the boundary's
+        :class:`~sentrykit.envelope.EnvelopeRecorder` count a decision about a call that did
+        not happen — once for every tool a manifest hides.
 
         Args:
             decision: What Cedar returned.
@@ -1705,33 +1729,35 @@ class Governor:
             reason: One-sentence explanation for the envelope.
             engine_errors: Cedar errors when this refusal came from an engine failure, and
                 ``None`` when it is an ordinary policy denial.
+            publish: Whether to record the deny envelope. False for a probe.
 
         Raises:
             AuthzDenied: Always.
         """
-        trace: dict[str, object] | None = None
-        if settings.verbosity == "debug":
-            trace = {
-                **decision.as_trace(),
-                "invocation_id": invocation_id,
-                "channel": environment.get("channel", "internal"),
-                "settings": settings.model_dump(),
-            }
-        set_last_envelope(
-            build_envelope(
-                decision="deny",
-                action=str(action),
-                resource=str(resource),
-                principal=str(principal.uid),
-                processed={},
-                rejected=(),
-                defaults_applied={},
-                reason=reason,
-                determining_policies=decision.determining_policies,
-                trace=trace,
-                verbosity=settings.verbosity,
+        if publish:
+            trace: dict[str, object] | None = None
+            if settings.verbosity == "debug":
+                trace = {
+                    **decision.as_trace(),
+                    "invocation_id": invocation_id,
+                    "channel": environment.get("channel", "internal"),
+                    "settings": settings.model_dump(),
+                }
+            set_last_envelope(
+                build_envelope(
+                    decision="deny",
+                    action=str(action),
+                    resource=str(resource),
+                    principal=str(principal.uid),
+                    processed={},
+                    rejected=(),
+                    defaults_applied={},
+                    reason=reason,
+                    determining_policies=decision.determining_policies,
+                    trace=trace,
+                    verbosity=settings.verbosity,
+                )
             )
-        )
         raise AuthzDenied(
             str(action),
             str(resource),
@@ -1951,7 +1977,8 @@ class Governor:
     #
     # What a host chose to record -- ``audit_scope``, ``audit_detail`` -- is handed to the
     # trail with the facts and decided there. Nothing in the pipeline asks whether a decision
-    # will be written.
+    # will be written. ``audit_completion`` is the one setting read here, by ``invoke`` and
+    # ``ainvoke``, because it decides whether the callable is timed and wrapped at all.
 
     def _ceilings(self, decision: CedarDecision) -> tuple[ConstraintSet, ...]:
         """The argument ceilings declared by the policies that permitted this call.
@@ -2130,7 +2157,9 @@ class Governor:
         writes nothing unless a sink is wired and the action's effective
         ``audit_unauthenticated`` is on, and what it writes is built from the callable's own
         declaration: the action, the callable's name and the resource. The call's arguments
-        are not passed in and are not read.
+        are not passed in and are not read. Where the action's effective
+        ``audit_unauthenticated_limit`` is set, the trail writes at most that many of these
+        records for the action in any sixty seconds and counts the rest.
 
         A resource that is resolved from the arguments is recorded as empty. Resolving it
         would mean running the application's resolver on input nobody has vouched for, and
@@ -2168,6 +2197,7 @@ class Governor:
                 channel=channel,
                 reason=str(error),
                 scope=settings.audit_scope,
+                limit=settings.audit_unauthenticated_limit,
             )
         except (AuditUnavailable, ConfigurationError) as failure:
             error.audit_failure = (
@@ -2184,6 +2214,15 @@ class Governor:
     def invoke(self, fn: Callable[..., T], plan: Plan) -> T:
         """Perform a planned call and attach its envelope.
 
+        Where the action's effective ``audit_completion`` asks for it, a second audit record
+        says how the call ended: under ``all`` whether ``fn`` returned or raised, under
+        ``failures`` only that it raised. "Returned" means the call to ``fn`` came back. A
+        callable that returns a generator, an awaitable or a stream has returned, and
+        whatever happens while the caller consumes that object is not part of the record.
+
+        Whatever ``fn`` raises is raised from here unchanged, and nothing about writing that
+        second record can take its place or the place of a result.
+
         Args:
             fn: The protected callable.
             plan: The :class:`Plan` produced by :meth:`plan` for this call.
@@ -2193,7 +2232,20 @@ class Governor:
             is a mapping and ``envelope_on_success`` is set.
         """
         positional, keyword = plan.spec.split(plan.processed)
-        result = fn(*positional, **keyword)
+        completion = self._completion(plan)
+        if completion == "off":
+            result = fn(*positional, **keyword)
+            return attach_envelope(result, self._success_envelope(plan))
+        started = time.perf_counter()
+        try:
+            result = fn(*positional, **keyword)
+        except BaseException as raised:
+            # ``BaseException``: an interrupt is as much "did not run to the end" as an
+            # error is. The bare ``raise`` hands on the very object the callable raised.
+            self._audit_completion(plan, started, raised)
+            raise
+        if completion != "failures":
+            self._audit_completion(plan, started, None)
         return attach_envelope(result, self._success_envelope(plan))
 
     async def ainvoke(self, fn: Callable[..., Awaitable[T]], plan: Plan) -> T:
@@ -2204,6 +2256,10 @@ class Governor:
         decision off the event loop wrap it with
         :func:`~sentrykit.context.bind_context`.
 
+        A completion record is written on the terms :meth:`invoke` describes, once the
+        awaited call has resolved or raised. A task cancelled while it waits is recorded as
+        raised, and the cancellation is then handed on.
+
         Args:
             fn: The protected coroutine function.
             plan: The :class:`Plan` produced by :meth:`plan` for this call.
@@ -2212,8 +2268,79 @@ class Governor:
             Whatever ``fn`` resolved to, with the envelope attached where applicable.
         """
         positional, keyword = plan.spec.split(plan.processed)
-        result = await fn(*positional, **keyword)
+        completion = self._completion(plan)
+        if completion == "off":
+            result = await fn(*positional, **keyword)
+            return attach_envelope(result, self._success_envelope(plan))
+        started = time.perf_counter()
+        try:
+            result = await fn(*positional, **keyword)
+        except BaseException as raised:
+            # A cancelled task arrives here as ``CancelledError``, which is not an
+            # ``Exception``. Nothing below awaits, so the cancellation is handed on at once.
+            self._audit_completion(plan, started, raised)
+            raise
+        if completion != "failures":
+            self._audit_completion(plan, started, None)
         return attach_envelope(result, self._success_envelope(plan))
+
+    def _completion(self, plan: Plan) -> AuditCompletion:
+        """Which completion records this call writes: ``off``, ``failures`` or ``all``.
+
+        ``off`` whenever there is nowhere to write one, and for a probe, so the path a call
+        takes with the setting unset is the path it always took: no clock is read and
+        nothing is wrapped around the callable.
+
+        Args:
+            plan: The plan about to be invoked.
+
+        Returns:
+            The action's effective ``audit_completion``, or ``off``.
+        """
+        trail = self._audit
+        if trail is None or not trail.enabled or plan.probe:
+            return "off"
+        return plan.settings.audit_completion
+
+    def _audit_completion(self, plan: Plan, started: float, raised: BaseException | None) -> None:
+        """Record how an allowed call ended, without letting the record change how it ends.
+
+        Called after the callable has run, so there is no refusing the call from here: the
+        side effect has happened. A record that cannot be written is counted by the trail,
+        which reports it on the next record that lands, and is logged; the caller still gets
+        the callable's result, or the callable's own exception.
+
+        Only the invocation and the exception are handed over, and the trail reads the
+        exception's type alone. The arguments and the result never reach it.
+
+        Args:
+            plan: The plan that was invoked.
+            started: The reading of the clock taken immediately before the callable ran.
+            raised: What the callable raised, or ``None`` when it returned.
+        """
+        trail = self._audit
+        if trail is None:  # pragma: no cover - ``_completion`` answered ``off``
+            return
+        try:
+            trail.record_completion(
+                plan.invocation,
+                policy_set_hash=plan.decision.policy_set_hash,
+                raised=raised,
+                duration_ms=max(0, round((time.perf_counter() - started) * 1000)),
+            )
+        except Exception as failure:
+            # Deliberately broad. The trail already absorbs a sink that refuses the record;
+            # this is for whatever else could go wrong building one. An error raised here
+            # would replace the result of a call that ran, and a caller who is told a call
+            # failed makes it again.
+            _LOGGER.error(
+                "A completion record could not be written; the call's own outcome stands",
+                extra={
+                    "invocation_id": plan.invocation.id,
+                    "action": str(plan.invocation.action),
+                    "error": type(failure).__name__,
+                },
+            )
 
     @staticmethod
     def _success_envelope(plan: Plan) -> AuthzEnvelope | None:
