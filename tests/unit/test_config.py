@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from sentrykit.config import (
     Settings,
+    SettingsOverrides,
     apply_overrides,
     clear_action_overrides,
     configure,
@@ -27,6 +28,19 @@ def test_defaults_are_the_conservative_ones_when_nothing_is_set() -> None:
     assert settings.fail_mode == "closed"
     assert settings.redaction is True
     assert settings.envelope_on_success is True
+    assert settings.audit_scope == "all"
+    assert settings.audit_detail == "full"
+    assert settings.audit_unauthenticated is False
+    assert settings.audit_unauthenticated_limit is None
+    assert settings.audit_completion == "off"
+
+
+@pytest.mark.unit
+def test_every_setting_can_be_overridden_by_name_and_nothing_else_can() -> None:
+    # ``configure`` and ``override_action`` are typed by one dictionary and validated by the
+    # model. A setting present in one and missing from the other is either unreachable or
+    # untyped.
+    assert set(SettingsOverrides.__annotations__) == set(Settings.model_fields)
 
 
 @pytest.mark.unit

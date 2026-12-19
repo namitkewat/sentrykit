@@ -56,9 +56,22 @@ The knobs and their meaning:
 ``audit_unauthenticated``
     Whether a call refused for having no principal writes a record. Off by default, because
     such a call can be made by anybody, as often as they like, and the log is append-only.
+``audit_unauthenticated_limit``
+    The most such records one audit trail writes for one action in any sixty seconds. Unset,
+    the default, means no limit. A record over the limit is not written; it is counted, and
+    the count is carried on the next record the trail writes. Each process counts its own, so
+    several worker processes allow that many times the limit between them. Zero and negative
+    numbers are refused: writing none is what turning ``audit_unauthenticated`` off is for.
+``audit_completion``
+    Whether a second record says how an allowed call ended. ``off``, the default, writes
+    none: the trail then says a call was allowed and not whether it ran to the end.
+    ``failures`` writes one when the callable raised, and ``all`` writes one when it returned
+    as well. The record names the exception's type and how long the callable ran, and never
+    its message, its arguments or its result. It answers to this setting alone, whatever
+    ``audit_scope`` and ``audit_detail`` say about the decision it completes.
 
-Note that ``verbosity`` and the three ``audit_*`` settings are unrelated: the first decides
-what a *caller* is shown in the envelope, the others what the *record* holds.
+Note that ``verbosity`` and the ``audit_*`` settings are unrelated: the first decides what a
+*caller* is shown in the envelope, the others what the *record* holds.
 
 Note that ``redaction`` governs the caller-facing envelope and the operational logs only. It
 does **not** reach the audit path: masking before an immutable write is not configurable,
@@ -73,7 +86,14 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Final, Literal, TypedDict, cast
 
-from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Unpack
 
 from sentrykit.errors import ConfigurationError
@@ -81,6 +101,7 @@ from sentrykit.errors import ConfigurationError
 __all__ = [
     "ENV_PREFIX",
     "ArgHandling",
+    "AuditCompletion",
     "AuditDetail",
     "AuditScope",
     "FailMode",
@@ -124,6 +145,10 @@ AuditDetail = Literal["full", "compact"]
 """How much a written decision record carries: the whole snapshot, or the principal's uid
 with no proposal and no provenance."""
 
+AuditCompletion = Literal["off", "failures", "all"]
+"""Whether an allowed call gets a second record saying how it ended: never, only when the
+callable raised, or whenever it ran."""
+
 ENV_PREFIX: Final = "SENTRYKIT_"
 """Environment-variable prefix, e.g. ``SENTRYKIT_VERBOSITY=debug``."""
 
@@ -155,6 +180,8 @@ class SettingsOverrides(TypedDict, total=False):
     audit_scope: AuditScope
     audit_detail: AuditDetail
     audit_unauthenticated: bool
+    audit_unauthenticated_limit: int | None
+    audit_completion: AuditCompletion
 
 
 def _from_environment(names: Iterable[str]) -> dict[str, str]:
@@ -205,6 +232,47 @@ class Settings(BaseModel):
     audit_scope: AuditScope = "all"
     audit_detail: AuditDetail = "full"
     audit_unauthenticated: bool = False
+    audit_unauthenticated_limit: int | None = None
+    audit_completion: AuditCompletion = "off"
+
+    @field_validator("audit_unauthenticated_limit", mode="before")
+    @classmethod
+    def _limit_is_a_positive_count(cls, value: object) -> object:
+        """Refuse a limit that is not a count of at least one.
+
+        Zero is refused rather than read as "write none": that is already spelled
+        ``audit_unauthenticated=False``, and two spellings of off is one more than a reader
+        of a deployment's configuration should have to know. A boolean is refused because
+        ``True`` would otherwise be read as a limit of one.
+
+        Args:
+            value: The limit as it was passed or as the environment spelled it.
+
+        Returns:
+            The value unchanged, for the field's own validation to read as a whole number.
+
+        Raises:
+            ValueError: If the value is a boolean, or a number below one.
+        """
+        if isinstance(value, bool):
+            raise ValueError(
+                "expected a whole number of records per minute, not a flag; whether such "
+                "records are written at all is audit_unauthenticated"
+            )
+        if not isinstance(value, int | float | str):
+            return value
+        try:
+            # Whatever spells a number is compared as one. Anything else is left for the
+            # field's own validation to refuse, in its own words.
+            below_one = float(value) < 1
+        except ValueError:
+            return value
+        if below_one:
+            raise ValueError(
+                "expected a positive number of records per minute; to write no record for "
+                "a call with no principal, turn audit_unauthenticated off instead"
+            )
+        return value
 
     @model_validator(mode="before")
     @classmethod

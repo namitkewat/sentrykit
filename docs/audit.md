@@ -5,8 +5,9 @@ refusal — and per admin grant mutation. The yearly audit report is meant to be
 that stream, not an afternoon of reading logs.
 
 "By default" is doing work in that sentence. A host can say, per action, that less is
-written — and when it does, the log says so itself. See
-[Choosing what is recorded](#choosing-what-is-recorded).
+written — and when it does, the log says so itself. It can also ask for more: a second record
+saying whether a call that was allowed then [ran to the end](#whether-the-call-ran-to-the-end).
+See [Choosing what is recorded](#choosing-what-is-recorded).
 
 The audit log is **not** the operational log. `logging` output is ephemeral, may be verbose,
 and never contains sensitive values. The audit stream is a data product: masked before it is
@@ -52,13 +53,13 @@ record = sink.records[-1]
 
 | Group | Fields | Why it is there |
 | --- | --- | --- |
-| Identity | `record_id`, `sequence`, `timestamp`, `invocation_id`, `kind`, `detail` | `invocation_id` is shared with the Cedar result, the `_authz` envelope and the operational logs, so the three cross-reference by id and never by copying payloads. `detail` is `full` unless the action was configured to keep a [compact](#how-much-a-record-keeps) record. |
+| Identity | `record_id`, `sequence`, `timestamp`, `invocation_id`, `kind`, `detail` | `invocation_id` is shared with the Cedar result, the `_authz` envelope and the operational logs, so the three cross-reference by id and never by copying payloads. `kind` is `decision`, `mutation`, or `completion` for the [second record](#whether-the-call-ran-to-the-end) of a call that was allowed. `detail` is `full` unless the action was configured to keep a [compact](#how-much-a-record-keeps) record. |
 | Principal | `principal` (a `PrincipalSnapshot`: uid, roles, parents, attributes, constraints) | A **snapshot**, not a reference. Roles get revoked and attributes get corrected; a record that merely pointed at a principal would silently start describing a different one. |
 | Request | `action`, `resource`, `callable_name`, `channel`, `environment` | |
-| Outcome | `decision`, `outcome`, `reason` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, `engine-error` for a refusal because a policy could not be evaluated, and `unauthenticated` for a call refused because it had no principal, written only [where you ask for it](#a-call-with-no-principal). All are denials to the caller and completely different events to an auditor. |
+| Outcome | `decision`, `outcome`, `reason`, `error_type`, `duration_ms` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, `engine-error` for a refusal because a policy could not be evaluated, and `unauthenticated` for a call refused because it had no principal, written only [where you ask for it](#a-call-with-no-principal). All are denials to the caller and completely different events to an auditor. `error_type` and `duration_ms` belong to a [completion record](#whether-the-call-ran-to-the-end), whose outcome is `completed` or `raised`, and are absent from every other record. |
 | Arguments | `proposed`, `processed`, `rejected`, `defaults_applied`, `signature_defaults` | What was asked for, what the policy decided and passed, what it refused and why. A narrowed call is recorded as completely as a refused one, because "it ran, with these arguments rather than those" is a different fact from "it ran". `signature_defaults` names the governed parameters the *callable's* own default filled — policy checked that value and accepted it, and `processed` does not carry it, so the two sources stay distinguishable. |
 | Policy | `obligations`, `determining_policies`, `provenance`, `policy_set_hash`, `engine_errors` | `policy_set_hash` pins the logic so a decision replays; `provenance` says which source and which artifact each determining policy came from. |
-| Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write`, `skipped_since_last_write` | `verify_chain` recomputes `record_hash` over the whole record, then checks `prev_hash` and `sequence` against the record before. `masked` says which fields were masked and how. The last two are what the chain cannot tell you: how many records were built and then refused by the sink before this one landed, and how many decisions were [left out on purpose](#a-skipped-decision-is-admitted). |
+| Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write`, `skipped_since_last_write`, `limited_since_last_write` | `verify_chain` recomputes `record_hash` over the whole record, then checks `prev_hash` and `sequence` against the record before. `masked` says which fields were masked and how. The last three are what the chain cannot tell you: how many records were built and then refused by the sink before this one landed, how many decisions were [left out on purpose](#a-skipped-decision-is-admitted), and how many records of a call with no principal a [limit](#limiting-records-of-calls-with-no-principal) left unwritten. |
 
 For the call above:
 
@@ -300,13 +301,16 @@ record it sits on, and `audit-report` sums it over the window:
 
 A record with nothing to admit omits the field from the data it hashes, so logs written before
 this existed verify unchanged. The reverse is not true: a record carrying a count cannot be read
-by an older install, so upgrade readers before writers. The same goes for the two fields
-[Choosing what is recorded](#choosing-what-is-recorded) adds — a skipped count and a `detail`
-of `compact` — which appear only on records that set them.
+by an older install, so upgrade readers before writers. The same goes for everything
+[Choosing what is recorded](#choosing-what-is-recorded) adds — a skipped count, a limited
+count, a `detail` of `compact`, and a completion record with its `error_type` and
+`duration_ms` — which appear only in a log whose host chose the setting that writes them.
 
-A record the sink *refused* and a decision the host chose to *leave out* are different facts
-with different counts. `dropped_since_last_write` is the first: something went wrong.
-`skipped_since_last_write` is the second: something was configured.
+A record the sink *refused*, a decision the host chose to *leave out*, and a record a limit
+*turned away* are different facts with different counts. `dropped_since_last_write` is the
+first: something went wrong. `skipped_since_last_write` is the second: something was
+configured. `limited_since_last_write` is the third: somebody without credentials called
+faster than the host said it would record.
 
 One limit worth knowing: the count lives in memory until a record lands, so a process that dies
 while its sink is down takes its unreported count with it. This narrows the window in which a
@@ -372,27 +376,34 @@ loses it.
 
 A full record of every decision is the right default and the wrong fit for some actions. A
 read that runs thousands of times a minute and is allowed every time fills the log with
-records nobody will query, each repeating the same principal snapshot. Three settings let a
-host say what the trail carries. Each is an ordinary setting — process-wide, by environment
-variable, or per action — and each defaults to what this page has described so far.
+records nobody will query, each repeating the same principal snapshot. And for some actions
+it is not enough: the record says a payment was allowed and not whether it went through. Five
+settings let a host say what the trail carries. Each is an ordinary setting — process-wide,
+by environment variable, or per action — and each defaults to what this page has described
+so far.
 
 | Setting | Values | Default |
 | --- | --- | --- |
 | `audit_scope` | `all`, `exceptions`, `none` | `all` |
 | `audit_detail` | `full`, `compact` | `full` |
+| `audit_completion` | `off`, `failures`, `all` | `off` |
 | `audit_unauthenticated` | `true`, `false` | `false` |
+| `audit_unauthenticated_limit` | a whole number of at least 1, or unset | unset |
 
 ```python
 from sentrykit import configure, override_action
 
 override_action("orders.search", audit_scope="exceptions", audit_detail="compact")
-configure(audit_unauthenticated=True)
+override_action("payments.charge", audit_completion="all")
+configure(audit_unauthenticated=True, audit_unauthenticated_limit=60)
 ```
 
 ```bash
 SENTRYKIT_AUDIT_SCOPE=exceptions
 SENTRYKIT_AUDIT_DETAIL=compact
+SENTRYKIT_AUDIT_COMPLETION=failures
 SENTRYKIT_AUDIT_UNAUTHENTICATED=true
+SENTRYKIT_AUDIT_UNAUTHENTICATED_LIMIT=60
 ```
 
 A value that is not one of those, or a misspelled setting name, is refused when it is
@@ -424,7 +435,9 @@ That is not a quieter log, it is no log: nobody will be able to show from the tr
 action was called, by whom, or that it was refused. It exists for an action a host has
 decided, in writing, not to audit, and setting it is that decision.
 
-Admin mutations are written whatever `audit_scope` says. A grant is never left out.
+Admin mutations are written whatever `audit_scope` says. A grant is never left out. So are
+[completion records](#whether-the-call-ran-to-the-end), which answer to `audit_completion`
+alone.
 
 ### A skipped decision is admitted
 
@@ -519,6 +532,103 @@ Masking is unchanged. Everything a compact record keeps is masked exactly as in 
 with the same plan; what it leaves out is never rendered at all. Mutation records are always
 written in full.
 
+### Whether the call ran to the end
+
+A decision record is written *before* the callable runs. It says the call was allowed, and
+it says nothing about what happened next: whether the function returned or raised, the log
+reads the same.
+
+`audit_completion` adds a second record, written after the callable finishes:
+
+- `off`, the default, writes none.
+- `failures` writes one when the callable raised.
+- `all` writes one when it returned as well.
+
+```python
+decision, completion = sink.records[-2:]
+
+completion.kind             # 'completion'
+completion.invocation_id == decision.invocation_id    # True
+completion.outcome          # 'raised'
+completion.decision         # 'allow'
+completion.error_type       # 'billing.errors.CardDeclined'
+completion.reason           # 'The callable raised billing.errors.CardDeclined'
+completion.duration_ms      # 412
+completion.principal.uid    # 'User::"alice"'
+```
+
+The two records are joined by `invocation_id`. They are not always next to each other: the
+callable ran in between, and on a busy log other calls were recorded while it did.
+
+A completion record always has the same small shape, whatever `audit_detail` says about the
+decision:
+
+- the identity fields, with `kind` of `completion`;
+- the principal's **uid only**;
+- `action`, `resource`, `callable_name`, `channel`, `policy_set_hash`;
+- `decision`, which is always `allow`, and `outcome`, which is `completed` or `raised`;
+- `duration_ms`, how long the callable ran, in whole milliseconds;
+- for `raised`, `error_type` and a `reason` that names it;
+- the chain fields.
+
+Every other field is present and empty. `error_type` and `duration_ms` appear on a completion
+record only; they are left out of every other record and out of the data it hashes, so a log
+written with `audit_completion` off has the keys it always had.
+
+**It never holds the exception's message, the arguments, or the result.** A message is free
+to quote the value it failed on — `card 4111 1111 1111 1111 was declined` — and nothing
+unmasked may reach a write that cannot be undone, so the record names the exception's *type*
+and nothing else about it. The type is your application's own code. What the call was made
+with is in the decision record, masked; what it returned is not recorded anywhere.
+
+Three things about what "completed" and "raised" mean:
+
+- **Completed means the callable returned.** A function that returns a generator, an
+  awaitable or a stream has returned, and the record is written then. Whatever happens while
+  the caller reads that object is not in the trail. For an `async def` callable the record is
+  written once the awaited call has resolved.
+- **Anything raised counts**, not only errors. A cancelled task and a `KeyboardInterrupt` are
+  recorded as `raised` — the call did not run to the end — and then raised on, as the very
+  exception they were.
+- **A refusal has no completion record.** Nothing ran. Neither does `Governor.explain`, nor a
+  `plan(record=False)` probe, even if what it returned is then invoked.
+
+**The setting is independent of the other two.** `audit_scope` thins *decision* records and
+`audit_completion` is its own switch, so a completion record is written even where the
+decision it completes was left out — under `exceptions`, and under `none`. That makes one
+combination worth naming:
+
+```python
+configure(audit_scope="exceptions", audit_completion="failures")
+```
+
+A log of refusals and failed calls. A call that was allowed cleanly and returned leaves no
+record at all — it is counted, and the count rides on the next record as
+[`skipped_since_last_write`](#a-skipped-decision-is-admitted). A call that was refused leaves
+its refusal. A call that was allowed cleanly and then raised leaves its completion record
+alone: the uid, the action, the resource and the exception's type, and not the arguments,
+because the decision record that would have held them was left out. Use `audit_scope="all"`
+for an action where a failure has to be read beside what it was called with.
+
+**A sink that is down cannot change how the call ends.** The decision record is written
+before the side effect, so under `fail_mode="closed"` a sink that refuses it refuses the
+call. The completion record is written after, and refusing then would prevent nothing: it
+would hand the caller an error for a call that ran, and a caller who is told a call failed
+makes it again. So a completion record the sink refuses is never raised. The caller gets the
+callable's result, or the callable's own exception, under either fail mode. The loss is
+logged at `ERROR` and counted like any other refused write, so the next record to land admits
+it in [`dropped_since_last_write`](#an-intact-chain-is-not-a-complete-log).
+
+To read them back, filter on `kind`:
+
+```python
+failed = [
+    record
+    for record in sink.query(window)
+    if record.kind == "completion" and record.outcome == "raised"
+]
+```
+
 ### A call with no principal
 
 A protected call with no principal is refused before any decision exists: there is nobody to
@@ -559,9 +669,10 @@ It is **off by default, and this is why**: an unauthenticated caller decides how
 requests to make. With this on, each one appends a record to a log that cannot be trimmed, so
 anybody who can reach a protected route can make the audit log grow at a rate they choose.
 The record is small and fixed in size, which bounds the cost of each request and not the
-number of them. Turn it on where something upstream limits that number. A deployment behind an
-authenticating gateway rarely sees these records at all — the gateway turns such requests
-away before they arrive — and there a non-zero count is itself the finding.
+number of them. Turn it on where something limits that number: something upstream, or the
+[limit below](#limiting-records-of-calls-with-no-principal). A deployment behind an authenticating
+gateway rarely sees these records at all — the gateway turns such requests away before they
+arrive — and there a non-zero count is itself the finding.
 
 The rest follows the other settings. `audit_scope="none"` for the action suppresses the
 record and counts it as skipped. Under `exceptions` it is written, because it is a refusal.
@@ -577,6 +688,53 @@ Three things that look similar are not recorded either: `require_principal()` ca
 own code, which is your check and not a protected call; a tool manifest that shows an
 anonymous caller nothing, which is a listing and not a call; and asking
 `sentrykit.testing.explain` why a call would be refused.
+
+### Limiting records of calls with no principal
+
+`audit_unauthenticated_limit` is the most of these records written for one action in any
+sixty seconds:
+
+```python
+configure(audit_unauthenticated=True, audit_unauthenticated_limit=60)
+override_action("health.check", audit_unauthenticated_limit=5)
+```
+
+Unset, the default, there is no limit. With a limit of 60, the sixty-first call inside a
+minute is refused exactly as the first was — the caller gets the same `NoContext` — and
+leaves no record. It is counted instead, and the next record the sink accepts, of any kind,
+carries the count:
+
+```python
+record.limited_since_last_write   # 1940
+```
+
+One thousand nine hundred and forty calls with no principal were refused and not written
+since the previous record. So a limit cannot make a flood look like a trickle: each process
+writes at most sixty records a minute for that action and says how many more there were. The
+count
+is inside `record_hash` whenever it is not zero, so setting it to zero breaks the record it
+sits on, and a record with nothing to admit omits the field, so a log written with no limit
+has the keys it always had.
+
+What the limit is, exactly:
+
+- **Per action.** Each protected action has its own count, so a flood against one route does
+  not use up the records of another. The action is the one `@protect` declares, never
+  anything the caller sent.
+- **A sliding minute.** What is compared with the limit is how many records were let through
+  in the sixty seconds ending now. It is not a quota that refills on the minute.
+- **Per process.** Each process counts its own, in memory. Four worker processes writing one
+  log allow four times the limit between them, so divide the figure you want by the number of
+  workers. The count of what was left unwritten is per process too, and like the other counts
+  one that no record has carried when the process exits is lost.
+- **It counts attempts.** A record that was let through and then refused by the sink has
+  still used one of the minute's sixty. That one is admitted by `dropped_since_last_write`.
+
+A record that `audit_scope="none"` leaves out is not counted against the limit; it is counted
+as skipped, as before. Zero and negative numbers are refused as a configuration error: writing
+no such record is what `audit_unauthenticated=False` is for, and one spelling of off is
+enough. When a limit starts to apply for an action the operational log says so at
+`WARNING` — once each time it starts, and not once per call.
 
 ## The yearly report is a query
 
@@ -679,6 +837,11 @@ happened is an action that should not have happened. Under `open` the failure is
 One asymmetry worth knowing: a sink failure while recording a *refusal* is logged and
 swallowed. The call is already being refused, and replacing a precise `AuthzDenied` with an
 operational error would take away the answer the caller actually needs.
+
+A second: a sink failure while writing a
+[completion record](#whether-the-call-ran-to-the-end) is logged and counted, and never raised,
+under either mode. That record is written after the callable has run, when there is no longer
+a side effect to refuse.
 
 And one consequence of [choosing what is recorded](#choosing-what-is-recorded): all of this is
 about a decision the trail writes. A decision an action's `audit_scope` leaves out never
