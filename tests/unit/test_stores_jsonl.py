@@ -313,6 +313,61 @@ def test_a_dsn_with_a_mistyped_fsync_flag_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_from_dsn_reads_the_rotation_setting(
+    tmp_path: Path,
+    make_record: RecordFactory,
+    chained: ChainBuilder,
+) -> None:
+    dsn = parse_dsn(f"jsonl://{_log(tmp_path).as_posix()}?rotate=1B&fsync=false")
+
+    with JsonlAuditSink.from_dsn(dsn) as sink:
+        _write_all(sink, chained([make_record(), make_record()]))
+
+        assert [path.name for path in sink.segments()] == ["audit.0000000000-0000000000.jsonl"]
+        assert sink.path == _log(tmp_path)
+        assert sink.verify().ok
+
+
+@pytest.mark.unit
+def test_a_dsn_with_a_mistyped_rotation_is_refused(tmp_path: Path) -> None:
+    dsn = parse_dsn(f"jsonl://{_log(tmp_path).as_posix()}?rotate=64MG")
+
+    with pytest.raises(ConfigurationError):
+        JsonlAuditSink.from_dsn(dsn)
+
+
+@pytest.mark.unit
+def test_a_dsn_without_a_rotation_setting_keeps_one_file(
+    tmp_path: Path,
+    make_record: RecordFactory,
+    chained: ChainBuilder,
+) -> None:
+    dsn = parse_dsn(f"jsonl://{_log(tmp_path).as_posix()}")
+
+    with JsonlAuditSink.from_dsn(dsn) as sink:
+        _write_all(sink, chained([make_record() for _ in range(10)]))
+
+        assert sink.segments() == ()
+
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["audit.jsonl", "audit.jsonl.lock"]
+
+
+@pytest.mark.unit
+def test_a_closed_sink_can_still_be_read(
+    tmp_path: Path,
+    make_record: RecordFactory,
+    chained: ChainBuilder,
+) -> None:
+    written = chained([make_record(), make_record()])
+    sink = JsonlAuditSink(_log(tmp_path))
+    _write_all(sink, written)
+    sink.close()
+
+    assert tuple(sink.query(AuditWindow())) == written
+    assert sink.verify().ok
+
+
+@pytest.mark.unit
 def test_a_dsn_that_names_no_file_is_refused() -> None:
     with pytest.raises(ConfigurationError):
         JsonlAuditSink.from_dsn(parse_dsn("jsonl://"))
@@ -390,6 +445,7 @@ def test_verification_reports_a_line_it_cannot_read_at_all(
     assert verdict.ok is False
     assert verdict.broken_at == 1
     assert verdict.reason is not None
+    assert "line 2 of audit.jsonl" in verdict.reason
 
 
 @pytest.mark.unit

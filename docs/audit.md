@@ -251,8 +251,10 @@ they are given, because every record that remains still links to its neighbour.
 `verify()` closes the front end: it treats the file as a whole log, so the first record must
 be sequence zero, linked to the genesis hash. Delete the first hundred records and it fails
 at the first one left. `verify_chain(records)` on its own does not assume that, because a
-window is often a slice of a longer log; pass `whole=True` when it is not, and
-`sink.verify(whole=False)` for one segment of a log you rotated.
+window is often a slice of a longer log; pass `whole=True` when it is not. A log that
+[rotates](plugins.md#rotating-the-log) is still one log — `verify()` walks its segments in
+order — and `sink.verify(whole=False)` is for one whose oldest segments
+[were deleted](plugins.md#retention-deleting-old-segments).
 
 | Tampering | Detected |
 | --- | --- |
@@ -362,7 +364,9 @@ record that landed. Opening a sink only to read or verify a log changes nothing 
 *complete* final line that will not parse is a different thing — nothing sentrykit writes
 looks like that — and the sink still refuses to open over it.
 
-The sink holds one handle open, serializes writes behind a lock, and opens with
+The sink holds one handle open — unless it [rotates](plugins.md#rotating-the-log), when it
+opens the file under the lock for each write so that a segment can be renamed — serializes
+writes behind a lock, and opens with
 `newline="\n"`. All three are forced by measurement rather than taste — on Windows,
 `open(path, "a")` per write is not atomic (8 threads × 200 records produced 1346 of 1600
 lines, three of them malformed), and default text mode writes CRLF, which would make the same
