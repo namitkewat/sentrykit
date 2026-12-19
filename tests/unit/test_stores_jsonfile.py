@@ -33,10 +33,11 @@ from sentrykit.constraints import ArgumentConstraint
 from sentrykit.errors import ConfigurationError
 from sentrykit.registry import build_grant_store, parse_dsn
 from sentrykit.stores import jsonfile
-from sentrykit.stores.base import GrantSpec, GrantStore, SupportsClose
+from sentrykit.stores.base import GrantSpec, GrantStore, SupportsClose, SupportsGrantListing
 from sentrykit.stores.jsonfile import JsonFileGrantStore
 
 ALICE = EntityRef("User", "alice")
+BOB = EntityRef("User", "bob")
 SEARCH = EntityRef("Action", "tool.search_orders")
 
 MONDAY = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
@@ -340,6 +341,59 @@ def test_revoking_an_already_revoked_grant_does_not_rewrite_the_file(tmp_path: P
     assert again.revoked_by == "root"
     assert again.revoked_at == TUESDAY
     assert path.read_bytes() == before
+
+
+# --- listing every grant ---------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_the_store_can_list_its_grants(tmp_path: Path) -> None:
+    assert isinstance(JsonFileGrantStore(_grants(tmp_path)), SupportsGrantListing)
+
+
+@pytest.mark.unit
+def test_every_principals_grants_are_listed_oldest_first_after_a_reopen(tmp_path: Path) -> None:
+    path = _grants(tmp_path)
+    store = JsonFileGrantStore(path)
+    first = store.grant(_role("support"), now=MONDAY)
+    second = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    third = store.grant(_role("oncall"), now=MONDAY)
+
+    listed = JsonFileGrantStore(path).all_grants()
+
+    assert [record.id for record in listed] == [first.id, second.id, third.id]
+
+
+@pytest.mark.unit
+def test_a_revoked_and_an_expired_grant_are_left_out_of_the_listing_by_default(
+    tmp_path: Path,
+) -> None:
+    path = _grants(tmp_path)
+    store = JsonFileGrantStore(path)
+    revoked = store.grant(_role("support"), now=MONDAY)
+    expired = store.grant(_role("oncall", expires_at=TUESDAY), now=MONDAY)
+    standing = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    store.revoke(revoked.id, revoked_by="root", now=TUESDAY)
+
+    with freeze_time(FRIDAY):
+        reopened = JsonFileGrantStore(path)
+        active = reopened.all_grants()
+        history = reopened.all_grants(include_inactive=True)
+
+    assert [record.id for record in active] == [standing.id]
+    # The history keeps the order the grants were made in, not the order they ended in.
+    assert [record.id for record in history] == [revoked.id, expired.id, standing.id]
+
+
+@pytest.mark.unit
+def test_the_listing_sees_a_grant_another_process_made(tmp_path: Path) -> None:
+    path = _grants(tmp_path)
+    reader = JsonFileGrantStore(path)
+    assert reader.all_grants() == ()
+
+    made = JsonFileGrantStore(path).grant(_role(), now=MONDAY)
+
+    assert [record.id for record in reader.all_grants()] == [made.id]
 
 
 # --- cross-process visibility ----------------------------------------------------------------

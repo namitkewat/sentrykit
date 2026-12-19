@@ -19,10 +19,17 @@ from sentrykit.cedar import Entity, EntityRef
 from sentrykit.constraints import ArgumentConstraint
 from sentrykit.errors import ConfigurationError
 from sentrykit.registry import parse_dsn
-from sentrykit.stores.base import AuditSink, AuditWindow, GrantSpec, GrantStore
+from sentrykit.stores.base import (
+    AuditSink,
+    AuditWindow,
+    GrantSpec,
+    GrantStore,
+    SupportsGrantListing,
+)
 from sentrykit.stores.memory import InMemoryAuditSink, InMemoryGrantStore, InMemoryTokenVault
 
 ALICE = EntityRef("User", "alice")
+BOB = EntityRef("User", "bob")
 MONDAY = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 TUESDAY = datetime(2026, 8, 18, 12, 0, tzinfo=UTC)
 FRIDAY = datetime(2026, 8, 21, 12, 0, tzinfo=UTC)
@@ -231,6 +238,78 @@ def test_revoking_a_grant_that_does_not_exist_is_refused() -> None:
         InMemoryGrantStore().revoke("no-such-grant")
 
     assert "no-such-grant" in str(raised.value)
+
+
+# --- listing every grant -------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_the_store_can_list_its_grants() -> None:
+    assert isinstance(InMemoryGrantStore(), SupportsGrantListing)
+
+
+@pytest.mark.unit
+def test_every_principals_grants_are_listed_oldest_first() -> None:
+    store = InMemoryGrantStore()
+    first = store.grant(_role("support"), now=MONDAY)
+    second = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=TUESDAY)
+    third = store.grant(_role("oncall"), now=FRIDAY)
+
+    listed = store.all_grants()
+
+    assert [record.id for record in listed] == [first.id, second.id, third.id]
+    assert [str(record.spec.principal) for record in listed] == [
+        'User::"alice"',
+        'User::"bob"',
+        'User::"alice"',
+    ]
+
+
+@pytest.mark.unit
+def test_a_revoked_and_an_expired_grant_are_left_out_of_the_listing_by_default() -> None:
+    store = InMemoryGrantStore()
+    standing = store.grant(_role("support"), now=MONDAY)
+    revoked = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    expired = store.grant(_role("oncall", expires_at=TUESDAY), now=MONDAY)
+    store.revoke(revoked.id, now=TUESDAY)
+
+    with freeze_time(FRIDAY):
+        listed = store.all_grants()
+
+    assert [record.id for record in listed] == [standing.id]
+    assert expired.id not in {record.id for record in listed}
+
+
+@pytest.mark.unit
+def test_the_whole_history_is_listed_in_its_original_order_when_asked_for() -> None:
+    """A revocation marks a record where it stands; it does not move it to the end."""
+    store = InMemoryGrantStore()
+    revoked = store.grant(_role("support"), now=MONDAY)
+    expired = store.grant(_role("oncall", expires_at=TUESDAY), now=MONDAY)
+    standing = store.grant(GrantSpec(principal=BOB, kind="role", subject="auditor"), now=MONDAY)
+    store.revoke(revoked.id, now=TUESDAY)
+
+    with freeze_time(FRIDAY):
+        listed = store.all_grants(include_inactive=True)
+
+    assert [record.id for record in listed] == [revoked.id, expired.id, standing.id]
+    assert listed[0].revoked_at == TUESDAY
+
+
+@pytest.mark.unit
+def test_a_grant_that_has_not_yet_expired_is_listed() -> None:
+    store = InMemoryGrantStore()
+    record = store.grant(_role(expires_at=FRIDAY), now=MONDAY)
+
+    with freeze_time(TUESDAY):
+        listed = store.all_grants()
+
+    assert [entry.id for entry in listed] == [record.id]
+
+
+@pytest.mark.unit
+def test_an_empty_store_lists_nothing() -> None:
+    assert InMemoryGrantStore().all_grants(include_inactive=True) == ()
 
 
 # --- entities ------------------------------------------------------------------------------

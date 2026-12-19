@@ -228,6 +228,26 @@ class InMemoryGrantStore:
             return held
         return tuple(record for record in held if record.is_active(moment))
 
+    def all_grants(self, *, include_inactive: bool = False) -> tuple[GrantRecord, ...]:
+        """List every grant in the store, for every principal, oldest first.
+
+        What :meth:`grants_for` is to one principal, for all of them: the listing a check
+        across principals needs, and the one
+        :class:`~sentrykit.stores.base.SupportsGrantListing` describes.
+
+        Args:
+            include_inactive: Whether to include revoked and expired grants.
+
+        Returns:
+            The grants, in the order they were made.
+        """
+        moment = _now(None)
+        with self._lock:
+            held = tuple(self._grants.values())
+        if include_inactive:
+            return held
+        return tuple(record for record in held if record.is_active(moment))
+
     def grant(self, spec: GrantSpec, *, now: datetime | None = None) -> GrantRecord:
         """Confer a grant.
 

@@ -295,11 +295,62 @@ A callable that takes `**kwargs` accepts any name. A parameter the framework sup
 marked `Injected` — is reported as an error of its own kind: the parameter exists, no caller
 proposes it, and a rule never sees it.
 
-The comparison covers the ceilings in reviewed policy text. A principal's own constraints are
-grant data in a store, and this command does not read them.
-
 `sentrykit policy starter argument-ceilings` prints two annotated ceilings to start from. See
 [Starters](#starters).
+
+The same mistake can be made in the other place a constraint lives. A principal's own
+constraints are [grant data](#per-argument-grants) in a store, and a `constraint` grant on
+`limt` is stored, passes the check the store runs at the write — which asks whether any value
+could satisfy the constraint, not whether the name is real — and bounds nothing. With the
+ceiling above corrected, name the store as well and the command reads it:
+
+```bash
+sentrykit policy validate ./policies --app myservice.api --grants jsonfile://./var/grants.json
+```
+
+```text
+policy validate: policies
+  policies: 1 file(s) matching '*.cedar'
+  schema:   desk.cedarschema
+  app:      myservice.api (2 protected callable(s))
+  store:    jsonfile (2 active constraint grant(s))
+  error: grant 8d3f6c1e2a4b4f0e9c7a5b1d2e3f4a5b to User::"ana" for desk.search: the constraint names 'limt', but myservice.api.search_orders (Action::"desk.search") has no parameter of that name, so it bounds nothing (parameters: limit, query, status)
+  validation: passed
+  arguments:  passed - every ceiling argument is one a callable accepts
+  grants:     failed - 1 constraint grant argument(s) no protected callable accepts
+```
+
+`--grants` takes a grant store DSN, the same one `sentrykit grants` takes as `--store`, and it
+needs `--app`: a grant names an argument, and only an application says which arguments exist,
+so `--grants` alone is a usage error. The command reads every `constraint` grant in the store,
+for every principal, that is neither revoked nor expired at that moment, and compares the
+argument each one names with the callables a governed call would apply that grant to:
+
+| The grant's action | Compared with | A name nothing there accepts |
+| --- | --- | --- |
+| one action, as a uid or a bare id | the callables protected as that action | an error; a warning when the application protects no callable as that action, since one store can serve two applications |
+| `*`, every action | every protected callable | an error |
+
+`**kwargs` and `Injected` are read exactly as they are for a ceiling. The command exits
+non-zero when any grant names an argument nothing accepts.
+
+A finding names the principal, the grant's id — the one `sentrykit revoke` takes — the action
+and the argument. It never prints the constraint's rules: an allow-set can list the very
+values it fences off, and this report is written into build logs. With `--json` the findings
+are `unbound_grant_arguments` and `grant_warnings`, beside `grant_store` and
+`constraint_grants`; the four keys are present when `--grants` was given.
+
+What the check does not do:
+
+- **It reads the store as it is at that moment.** A grant made a minute later is not covered
+  until the command runs again. Constraint grants are written by your own code, through
+  `store.grant(...)`, so run the check after the step that writes them as well as in the
+  build.
+- **It needs a store that can list its grants.** The shipped stores can. One that cannot
+  fails the command by name rather than passing as though it held nothing; see
+  [What a backend can rely on](plugins.md#what-a-backend-can-rely-on).
+- **It compares names, not rules.** Whether a constraint could be satisfied at all is the
+  store's check, at the write.
 
 ### Ceilings and the fail-open path
 
@@ -828,9 +879,10 @@ Use `action="*"` for a constraint that applies to every action; an action-specif
 refines it. See [Concepts](concepts.md) for how the filter and default injection behave.
 
 The store checks the constraint before it stores it. Inverted bounds, an uncompilable pattern,
-a permitted value the constraint's own other rules reject, and a default the constraint would
-refuse are all `ConfigurationError` at the `grant()` call rather than a refusal of every call
-later:
+a `pattern` or a `max_length` beside a numeric bound — the first two govern a string and a
+bound a number, so nothing satisfies both — a permitted value the constraint's own other rules
+reject, and a default the constraint would refuse are all `ConfigurationError` at the
+`grant()` call rather than a refusal of every call later:
 
 ```python
 store.grant(
@@ -844,6 +896,11 @@ store.grant(
 # ConfigurationError: the constraint on argument 'region' cannot be satisfied:
 # the configured default does not satisfy the constraint's own rules: ...
 ```
+
+What the store cannot check is the argument's *name*. It holds grants and knows nothing about
+signatures, so a grant on `regoin` is stored and bounds nothing.
+`sentrykit policy validate --app ... --grants` compares the names with your callables; see
+[What is checked, and when](#what-is-checked-and-when).
 
 ## Administering grants
 

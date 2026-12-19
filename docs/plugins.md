@@ -295,3 +295,13 @@ you start the process, not when an auditor runs a report.
   the built-in stores run, and a third-party store should run it at the write too: left to the
   call path, an unsatisfiable constraint is a refusal of everything, found by whoever calls
   next.
+- **A grant store may list its grants.** One optional method, not part of the Protocol:
+  `all_grants(*, include_inactive=False)` returns every grant the store holds, for every
+  principal, oldest first, leaving out revoked and expired ones unless asked.
+  `SupportsGrantListing` in `sentrykit.stores.base` describes it, and the shipped stores and
+  their composite have it. A store without it is still a complete grant store, since a
+  decision only ever asks about one principal. What it cannot serve is a check across
+  principals: `sentrykit policy validate --app ... --grants`, which
+  [reads every constraint grant](policies.md#what-is-checked-and-when), fails on such a store
+  by name rather than passing as though it held nothing, and a composite with such a member
+  refuses to list rather than return part of the answer.

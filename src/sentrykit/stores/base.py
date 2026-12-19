@@ -60,6 +60,7 @@ __all__ = [
     "PolicyProvenance",
     "PolicySource",
     "SupportsClose",
+    "SupportsGrantListing",
 ]
 
 PolicyEffect = Literal["permit", "forbid"]
@@ -579,11 +580,12 @@ class GrantStore(Protocol):
 
         A store refuses a grant it could not honour, and an
         :class:`~sentrykit.constraints.ArgumentConstraint` that contradicts itself is one of
-        those: inverted bounds, an uncompilable pattern, a permitted value the constraint's
-        own other rules reject, or a default it would refuse. Left to be discovered at call
-        time, each of those is a refusal of everything, found by whoever calls next. The
-        check is :meth:`~sentrykit.constraints.ArgumentConstraint.inconsistencies` and it
-        belongs at the write, where the operator who wrote it is still present.
+        those: inverted bounds, an uncompilable pattern, a pattern beside a numeric bound, a
+        permitted value the constraint's own other rules reject, or a default it would
+        refuse. Left to be discovered at call time, each of those is a refusal of everything,
+        found by whoever calls next. The check is
+        :meth:`~sentrykit.constraints.ArgumentConstraint.inconsistencies` and it belongs at
+        the write, where the operator who wrote it is still present.
 
         Args:
             spec: What to confer.
@@ -631,6 +633,36 @@ class GrantStore(Protocol):
         Roles, teams and projects that grants point at — the nodes a parent edge needs to
         resolve. Principals are *not* included: they are per-request deltas, so one
         principal's snapshot can never leak into another's decision.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsGrantListing(Protocol):
+    """A grant store that can list every grant it holds, whoever holds it.
+
+    Kept separate from :class:`GrantStore` on purpose. A decision only ever asks about one
+    principal, so a store over a directory that can look a person up and cannot enumerate
+    everybody is a complete grant store, and requiring this of it would be contract for
+    contract's sake. What needs the whole population is a check *across* principals:
+    ``sentrykit policy validate --app ... --grants`` reads every constraint grant to find one
+    that names an argument no protected callable accepts. A store without this method is
+    refused there by name, never passed over as though it held nothing.
+    """
+
+    def all_grants(self, *, include_inactive: bool = False) -> tuple[GrantRecord, ...]:
+        """List every grant in the store, for every principal.
+
+        Args:
+            include_inactive: Whether to include revoked and expired grants. Left out by
+                default, as of the moment of the call, because a grant that no longer applies
+                no longer governs anything.
+
+        Returns:
+            The grants, oldest first.
+
+        Raises:
+            ConfigurationError: If the store cannot be read.
         """
         ...
 

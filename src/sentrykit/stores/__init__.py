@@ -35,6 +35,7 @@ from sentrykit.stores.base import (
     PolicyProvenance,
     PolicySource,
     SupportsClose,
+    SupportsGrantListing,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - the type checker resolves what __getattr__ defers
@@ -77,6 +78,7 @@ __all__ = [
     "SqliteAuditSink",
     "SqliteGrantStore",
     "SupportsClose",
+    "SupportsGrantListing",
 ]
 
 _LAZY: Final[dict[str, str]] = {

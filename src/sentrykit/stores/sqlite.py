@@ -1291,6 +1291,22 @@ class SqliteGrantStore(InMemoryGrantStore):
             self._current()
             return super().grants_for(principal, include_inactive=include_inactive)
 
+    def all_grants(self, *, include_inactive: bool = False) -> tuple[GrantRecord, ...]:
+        """List every grant in the database, oldest first, checking the database first.
+
+        Args:
+            include_inactive: Whether to include revoked and expired grants.
+
+        Returns:
+            The grants, in the order they were made.
+
+        Raises:
+            ConfigurationError: If the database cannot be read or holds an unreadable grant.
+        """
+        with self._lock:
+            self._current()
+            return super().all_grants(include_inactive=include_inactive)
+
     def entities(self) -> tuple[Entity, ...]:
         """Return the stable entities this store contributes, checking the database first.
 

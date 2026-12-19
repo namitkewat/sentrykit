@@ -17,8 +17,10 @@ a constraint set can also be built in code without a store ever seeing it.
 
 from __future__ import annotations
 
+import enum
 import json
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -26,7 +28,7 @@ import pytest
 from sentrykit.audit import AuditTrail
 from sentrykit.cedar import Entity, EntityRef, PolicyEngine
 from sentrykit.config import configure
-from sentrykit.constraints import ArgumentConstraint, ConstraintSet
+from sentrykit.constraints import ArgumentConstraint, ConstraintSet, parse_ceiling
 from sentrykit.context import Principal
 from sentrykit.engine import ArgumentSpec, Governor
 from sentrykit.errors import ArgumentRejected, ConfigurationError, DefaultUnavailable
@@ -39,6 +41,18 @@ SEARCH_ACTION = EntityRef("Action", "tool.search_orders")
 ORDERS_TOOL = EntityRef("Tool", "orders")
 
 POLICY = '@id("anyone-may-search")\npermit (principal, action, resource);'
+
+
+class Digits(enum.Enum):
+    """A typed value a grant spells as text."""
+
+    FIVE = "5"
+
+
+class Level(enum.IntEnum):
+    """A typed value a grant spells as a number."""
+
+    FIVE = 5
 
 
 def search_orders(
@@ -227,6 +241,121 @@ def test_an_uncompilable_pattern_is_reported() -> None:
     (problem,) = ArgumentConstraint(pattern="[unclosed").inconsistencies()
 
     assert "not a valid regular expression" in problem
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("bounds", "named"),
+    [
+        ({"minimum": 1}, "minimum"),
+        ({"maximum": 10}, "maximum"),
+        ({"minimum": 1, "maximum": 10}, "minimum, maximum"),
+    ],
+)
+def test_a_pattern_beside_a_numeric_bound_is_reported(bounds: dict[str, int], named: str) -> None:
+    """A pattern is matched against text and a bound compares a number: nothing is both."""
+    (problem,) = ArgumentConstraint(pattern=r"\d+", **bounds).inconsistencies()
+
+    assert problem == (
+        f"pattern governs a string and {named} a number, so no value can satisfy both"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value",
+    [
+        "5",
+        "",
+        5,
+        5.0,
+        Decimal("5"),
+        Fraction(5),
+        True,
+        None,
+        b"5",
+        ["5"],
+        (5,),
+        {"5": 5},
+        Digits.FIVE,
+        Level.FIVE,
+        Path("5"),
+    ],
+)
+@pytest.mark.parametrize(
+    "bounds",
+    [{"minimum": float("-inf")}, {"maximum": float("inf")}],
+)
+def test_no_value_satisfies_a_pattern_beside_a_numeric_bound(
+    value: object, bounds: dict[str, float]
+) -> None:
+    """The fact the report rests on, asked of the filter itself.
+
+    The pattern matches every string and the bound admits every number, so a value refused
+    here is refused for being the wrong kind of thing, not for what it holds.
+    """
+    constraint = ArgumentConstraint(pattern=r"(?s).*", **bounds)
+
+    rejection = constraint.check("value", value)
+
+    assert rejection is not None
+    assert rejection.rule == "not-comparable"
+
+
+@pytest.mark.unit
+def test_a_pattern_and_a_bound_are_each_coherent_alone() -> None:
+    assert ArgumentConstraint(pattern=r"\d+").inconsistencies() == ()
+    assert ArgumentConstraint(minimum=1, maximum=10).inconsistencies() == ()
+
+
+@pytest.mark.unit
+def test_a_pattern_beside_a_bound_is_one_fault_and_silences_the_value_probes() -> None:
+    """An allow-set and a default would each fail under it, and saying so adds nothing."""
+    problems = ArgumentConstraint(
+        pattern=r"\d+", maximum=10, allow=("5", 5), default="5"
+    ).inconsistencies()
+
+    assert problems == (
+        "pattern governs a string and maximum a number, so no value can satisfy both",
+    )
+
+
+@pytest.mark.unit
+def test_a_pattern_beside_a_bound_is_reported_on_an_element_rule_too() -> None:
+    (problem,) = ArgumentConstraint(
+        each=ArgumentConstraint(pattern="[a-z]+", minimum=0)
+    ).inconsistencies()
+
+    assert problem == (
+        "each: pattern governs a string and minimum a number, so no value can satisfy both"
+    )
+
+
+@pytest.mark.unit
+def test_a_grant_store_refuses_a_pattern_beside_a_numeric_bound() -> None:
+    store = InMemoryGrantStore()
+
+    with pytest.raises(ConfigurationError) as caught:
+        store.grant(
+            GrantSpec(
+                principal=ALICE,
+                kind="constraint",
+                subject="amount",
+                constraint=ArgumentConstraint(pattern=r"\d+", maximum=500),
+            )
+        )
+
+    assert "pattern governs a string and maximum a number" in str(caught.value)
+    assert store.grants_for(ALICE) == ()
+
+
+@pytest.mark.unit
+def test_a_ceiling_that_sets_a_pattern_beside_a_bound_does_not_load() -> None:
+    """A reviewed ceiling runs the same check, so the same contradiction fails at load."""
+    with pytest.raises(ConfigurationError) as caught:
+        parse_ceiling('{"amount": {"pattern": "[0-9]+", "maximum": 500}}', policy="refunds")
+
+    assert "pattern governs a string and maximum a number" in str(caught.value)
 
 
 @pytest.mark.unit
