@@ -7,6 +7,94 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+### Added
+
+- **Rules for a list argument.** `each` holds every element of a list, tuple or set to a
+  nested constraint, `min_items` and `max_items` bound how many items a collection holds, and
+  `max_length` bounds a string. One element that fails rejects the whole argument and the
+  principal's default refills it; elements are never filtered out, because dropping an entry
+  from an exclusion list would widen what the callable does. The rules work in grants and in
+  `@constraints` ceilings, intersect in the tightening direction, and a combination nothing
+  can satisfy is refused when it is written. A constraint that uses none of them behaves
+  exactly as before: an allow-set, a pattern or a bound still rejects a list outright.
+- **`Governor.explain` answers "why was this refused, and what may this principal pass?"** It
+  runs the whole decision for a call and returns an `Explanation` — outcome, determining
+  policies, what was rejected and why, the defaults that would apply, and the effective
+  constraints — without invoking the callable, without writing an audit record, and without
+  raising on a refusal. Sensitive values are always redacted in it. It names policies and
+  rules whatever `verbosity` is set to, so it is for a terminal and a test, never a response.
+- **`sentrykit.testing`, for testing your own policies in a line per claim**: `as_principal`,
+  `explain`, `assert_allowed`, `assert_refused`, `assert_narrowed`, `assert_not_narrowed` and
+  `recorded`. A failing assertion prints the explanation. The module imports no test
+  framework. See the new "Testing your policies" page.
+- **Five more patterns in the policy pack**, each a `forbid` adopted by putting an attribute on
+  an entity and inert without it: `tenant-isolation` (a resource's `tenant` must be the
+  principal's), `suspension` (a suspended principal, or one acting for a suspended delegator,
+  is refused everything), `step-up` (a resource's `max_auth_age` or `required_acr` against
+  the `auth_time` and `acr` the host established), `approval` (a resource that
+  `requires_approval` needs `approved_by` in the context, optionally holding an
+  `approver_role`) and `channel` (a resource's `channels` lists where it may be called from,
+  which is how an action is offered to the web and not to an agent). They out-vote every
+  permit, break-the-glass included.
+- **Two starters to copy and edit**: `admin-actions` (who may grant and revoke through the
+  admin CLI) and `argument-ceilings` (reviewed ceilings for a search-like and a write-like
+  action). They name things only you know, so they are files for your own policy directory
+  and are never loaded by `pack://`. `sentrykit policy starter` lists, prints or writes them.
+- **You can choose what the audit trail carries, per action.** Three settings, set globally,
+  by environment variable or with `override_action`; the defaults record everything, exactly
+  as before, and existing logs verify unchanged.
+  - `audit_scope`: `all`, `exceptions` or `none`. `exceptions` leaves out only a clean allow —
+    the call was allowed, nothing was rejected, the engine reported no error and no policy
+    attached an obligation. Every refusal and every narrowed call is still written. `none`
+    writes no decision for that action at all. Admin mutations are always written.
+  - `audit_detail`: `full` or `compact`. A compact record keeps the principal's uid and drops
+    their snapshot, the proposal and the provenance, and says so in a `detail` field. It
+    cannot be replayed from its own snapshot.
+  - A decision left out is counted, and the count is carried — inside the hash — on the next
+    record written, as `skipped_since_last_write`. A reader can tell a quiet log from a
+    thinned one, and `sentrykit audit report` prints the total.
+  - **What you are choosing with it:** a decision that is left out never reaches the sink, so
+    under `exceptions` or `none` those calls proceed while the sink is down, where `all`
+    would refuse them. A count not yet carried when a process exits is lost.
+- **`audit_unauthenticated` records a call refused for having no principal.** Off by default.
+  When on, such a refusal writes one record with the outcome `unauthenticated`, a sentinel
+  principal, and the action the application declared — and nothing the caller sent, so its
+  size cannot be chosen by an anonymous caller. It is opt-in because it still lets anyone who
+  can reach a protected callable make an append-only log grow.
+
+- **`sqlite://` backends for several worker processes on one host**, on the standard library
+  alone: `SqliteAuditSink` and `SqliteGrantStore`, by DSN (`audit_sink="sqlite://./var/app.db"`,
+  `grant_store="sqlite://./var/app.db"`) or by class. The database orders the chain — the tail
+  is read and the next record appended in one transaction — so any number of processes share
+  one verifiable log, and an acknowledged record has been committed to disk. The audit table
+  refuses `UPDATE` and `DELETE`, which guards against accidents; the hash chain is what
+  detects someone who can write the file. Every grant is its own transaction, so two
+  processes granting at once both land. It is a local file, not a network database.
+- **Python 3.14 is supported** and is in the test matrix.
+
+### Changed
+
+- **`pydantic-settings` is no longer a dependency.** Settings are read from `SENTRYKIT_*`
+  exactly as before — same names in any case, same spellings of a flag, same refusal of a
+  value that is not one of the choices — by a small reader of our own. Importing sentrykit
+  is about a sixth faster for it. If a full environment still imports slowly, the usual
+  cause is `logfire` loading itself as a pydantic plugin; `PYDANTIC_DISABLE_PLUGINS` is
+  pydantic's switch for that.
+- **The pack's text, and so `policy_set_hash`, changes for anyone loading `pack://`.** The five
+  new patterns are part of the default set. They read only attributes and context keys that
+  did not exist before, so no existing decision changes. The pack schema now declares a
+  `Tenant` entity type; a host schema combined with it must not declare its own.
+
+### Fixed
+
+- **The PDF build no longer runs without end.** With thirteen patterns, the value of
+  `sentrykit.policy.loader.PATTERNS` printed in its API-reference heading was taller than a
+  page, and the PDF builder retries such a block on a new page for ever rather than failing.
+  A constant's value is now left out of its heading once it is longer than a thousand
+  characters — in the HTML, the PDF and `llms-full.txt` alike — and the build has a time
+  limit: fifteen minutes for `pixi run docs-pdf`, and `timeout-minutes` on the two workflow
+  jobs that build the PDF.
+
 ### Security
 
 - **A masking obligation on a permit now holds when the call is refused after the gate.** A
