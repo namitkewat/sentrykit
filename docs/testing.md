@@ -259,6 +259,78 @@ assert [item.name for item in records[0].rejected] == ["limit"]
 One record, from the one real call. The helpers ask and record nothing, which is why a suite
 full of them leaves the trail empty.
 
+## Budgets
+
+A [budget](policies.md#budgets) is tested with the same helpers and an in-memory counter
+store, wired for the test the way the sink above is. This example installs a policy of its
+own, with one budget on it:
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from sentrykit.errors import BudgetExceeded
+from sentrykit.stores import InMemoryCounterStore
+from sentrykit.testing import as_principal, assert_allowed, assert_refused, charge
+
+install(
+    r"""
+    @id("refunds-daily")
+    @budget("{\"limit\": 500, \"per\": \"day\", \"of\": \"amount\"}")
+    permit (principal in Role::"support", action == Action::"refunds.issue", resource);
+    """,
+    entities=[Entity(EntityRef("Role", "support"))],
+    counters=InMemoryCounterStore(),
+)
+
+
+@protect(action="refunds.issue")
+def issue_refund(order_id: str, amount: int) -> dict[str, object]:
+    return {"order_id": order_id, "amount": amount}
+
+
+noon = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+with as_principal(alice, now=noon):
+    assert_allowed(issue_refund, order_id="o-1", amount=500)
+    charge(issue_refund, order_id="o-1", amount=500)
+    assert_refused(issue_refund, order_id="o-2", amount=1, error=BudgetExceeded)
+
+with as_principal(alice, now=noon + timedelta(days=1)):
+    assert_allowed(issue_refund, order_id="o-2", amount=1)
+```
+
+The assertions ask and spend nothing: they read the budget and say whether the call would
+fit. Reaching a limit takes spending, and doing that through the callable would mean issuing
+every refund on the way there. `charge` spends what a call would spend — the same amounts,
+against the same budgets, all of them or none — and does nothing else: the callable is not
+invoked and no audit record is written. It raises `AssertionError` when the call would be
+refused, and `ConfigurationError` when no budget applies to it at all.
+
+The clock is the request's own `now`, which `as_principal` takes like any other part of the
+environment. A window is read from it, so moving `now` is how a test crosses into the next
+one; nothing has to be patched. An explanation shows the budget as it stands:
+
+```python
+with as_principal(alice, now=noon + timedelta(days=1)):
+    charge(issue_refund, order_id="o-2", amount=300)
+    print(explain(issue_refund, order_id="o-3", amount=120).render())
+```
+
+```text
+allowed: Action::"refunds.issue" on Resource::"refunds.issue"
+  principal:            User::"alice"
+  outcome:              allowed
+  determining policies: refunds-daily
+  proposed:             order_id='o-3', amount=120
+  arguments:            order_id='o-3', amount=120
+  budgets:
+    refunds-daily: 500 of amount per day, for each principal; 300 used, 200 left; this call charges 120
+  may pass:             (anything: no argument is constrained)
+```
+
+Build a fresh `InMemoryCounterStore` for each test, or call its `reset()` between two cases,
+so one test's spending is not another's starting point.
+
 ## What the helpers ask of your test runner
 
 Nothing. They raise `AssertionError` and import no test framework, so pytest and unittest both

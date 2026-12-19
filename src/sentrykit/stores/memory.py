@@ -1,4 +1,4 @@
-"""In-memory backends: a grant store, an audit sink, and a token vault.
+"""In-memory backends: a grant store, an audit sink, a counter store, and a token vault.
 
 The zero-dependency defaults. They exist for three audiences at once — a test that needs a
 grant store without a database, an example app that should run from a clone, and a host that
@@ -20,27 +20,43 @@ Two properties are worth stating plainly, because "in-memory" invites the wrong 
 Nothing here is durable. :class:`InMemoryAuditSink` is a fine target for a test asserting
 what was written and a bad one for anything that has to survive a restart — that is what
 :class:`~sentrykit.stores.jsonl.JsonlAuditSink` and the durable backends are for.
+
+And nothing here is shared. :class:`InMemoryCounterStore` counts what **one process** spent:
+two worker processes each holding one would each allow a declared budget in full, so it is
+for a test, an example and a deployment that really is a single process.
 """
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
+from sentrykit.budgets import BudgetCharge, ChargeResult, spend
 from sentrykit.cedar import Entity, EntityRef
 from sentrykit.constraints import ArgumentConstraint, ConstraintSet
 from sentrykit.context import WILDCARD_ACTION, Principal, action_key
 from sentrykit.errors import ConfigurationError
-from sentrykit.registry import DSN, register_audit_sink, register_grant_store
+from sentrykit.registry import (
+    DSN,
+    register_audit_sink,
+    register_counter_store,
+    register_grant_store,
+)
 from sentrykit.stores.base import AuditWindow, GrantRecord, GrantSpec
 
 if TYPE_CHECKING:  # pragma: no cover - the sink only needs the type for its annotations
     from sentrykit.audit import AuthzAuditRecord
 
-__all__ = ["InMemoryAuditSink", "InMemoryGrantStore", "InMemoryTokenVault"]
+__all__ = [
+    "InMemoryAuditSink",
+    "InMemoryCounterStore",
+    "InMemoryGrantStore",
+    "InMemoryTokenVault",
+]
 
 DEFAULT_PRINCIPAL_TYPE: Final = "User"
 """Entity type assumed when a principal is named by a bare id, matching
@@ -403,6 +419,126 @@ class InMemoryAuditSink:
             if window.limit is not None and len(matched) >= window.limit:
                 break
         return iter(matched)
+
+
+@register_counter_store("memory")
+class InMemoryCounterStore:
+    """Budget usage held in a dict, for one process.
+
+    Satisfies the whole :class:`~sentrykit.stores.base.CounterStore` contract: a charge is
+    applied to every budget or to none, under one lock, so the threads of one process cannot
+    both spend the last unit of a budget.
+
+    **One process, and only one.** The count lives in this object. Several worker processes
+    each build their own, and each then allows every declared budget in full — so behind a
+    server that runs more than one worker this is the wrong store, and
+    :class:`~sentrykit.stores.sqlite.SqliteCounterStore` or one the host supplies is the
+    right one. It also forgets everything when the process ends, which starts every window
+    again.
+
+    Args:
+        name: Short name for this store, used in error reporting.
+
+    Example:
+        ```python
+        install(policies, counters=InMemoryCounterStore())
+        ```
+    """
+
+    __slots__ = ("_lock", "_name", "_next_expiry", "_usage")
+
+    def __init__(self, *, name: str = "memory") -> None:
+        self._name = name
+        # ``(key, subject, window_start)`` to the usage and the second the window ends.
+        self._usage: dict[tuple[str, str, int], tuple[Decimal, int]] = {}
+        # The earliest window end held, so a charge looks for expired windows only once
+        # there is one to find rather than on every call.
+        self._next_expiry: int | None = None
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_dsn(cls, dsn: DSN) -> InMemoryCounterStore:
+        """Build from ``memory://<name>``. Each call is a separate store that has counted nothing.
+
+        Args:
+            dsn: The parsed address.
+
+        Returns:
+            The store.
+        """
+        return cls(name=dsn.option("name") or dsn.target.strip() or dsn.scheme)
+
+    @property
+    def name(self) -> str:
+        """Short name for this store, used in error reporting."""
+        return self._name
+
+    def charge(self, charges: Sequence[BudgetCharge], *, now: datetime) -> ChargeResult:
+        """Spend every charge, or none of them.
+
+        Args:
+            charges: The budgets one call is counted against.
+            now: The moment the call was decided at. Windows that ended at or before it are
+                dropped.
+
+        Returns:
+            Whether the charges were applied, and each window's usage: including this call
+            when they were, as it stood when they were not.
+        """
+        with self._lock:
+            self._prune(now)
+            # Worked out on the side first, so a charge that does not fit leaves nothing
+            # behind. Two charges against one counter add up, in the order given.
+            pending: dict[tuple[str, str, int], tuple[Decimal, int]] = {}
+            fits = True
+            for charge in charges:
+                key = (charge.key, charge.subject, charge.window_start)
+                held = pending.get(key) or self._usage.get(key)
+                total = spend(held[0] if held is not None else Decimal(0), charge.amount)
+                fits = fits and total <= charge.limit
+                pending[key] = (total, charge.window_end)
+            if not fits:
+                return ChargeResult(False, self._read(charges))
+            self._usage.update(pending)
+            earliest = min(end for _, end in pending.values())
+            if self._next_expiry is None or earliest < self._next_expiry:
+                self._next_expiry = earliest
+            return ChargeResult(True, self._read(charges))
+
+    def usage(self, charges: Sequence[BudgetCharge]) -> tuple[Decimal, ...]:
+        """Read each window's current usage, changing nothing.
+
+        Args:
+            charges: The budgets to read.
+
+        Returns:
+            One number per charge, in order; zero for a window nothing has been spent in.
+        """
+        with self._lock:
+            return self._read(charges)
+
+    def reset(self) -> None:
+        """Forget every count, so each budget starts again. For a test between two cases."""
+        with self._lock:
+            self._usage.clear()
+            self._next_expiry = None
+
+    def _read(self, charges: Sequence[BudgetCharge]) -> tuple[Decimal, ...]:
+        """Read the held usage of each charge's window. The caller holds the lock."""
+        return tuple(
+            self._usage.get((charge.key, charge.subject, charge.window_start), (Decimal(0), 0))[0]
+            for charge in charges
+        )
+
+    def _prune(self, now: datetime) -> None:
+        """Drop the windows that ended at or before ``now``. The caller holds the lock."""
+        if self._next_expiry is None:
+            return
+        moment = (now if now.tzinfo is not None else now.replace(tzinfo=UTC)).timestamp()
+        if moment < self._next_expiry:
+            return
+        self._usage = {key: held for key, held in self._usage.items() if held[1] > moment}
+        self._next_expiry = min((end for _, end in self._usage.values()), default=None)
 
 
 class InMemoryTokenVault:

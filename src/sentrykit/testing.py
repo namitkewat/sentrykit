@@ -4,7 +4,9 @@ A policy set is code, and the questions worth asking of it are short: *may this 
 make this call*, *what happens to the arguments they pass*, and *is the answer still the one
 it was last week*. Everything here asks one of those of a callable guarded with
 :func:`~sentrykit.decorator.protect`, and none of it runs the callable or writes an audit
-record — a test about a refund policy must not issue a refund to find out.
+record — a test about a refund policy must not issue a refund to find out. One helper,
+:func:`charge`, changes something: it spends a call's declared budgets, so that a test can
+bring a budget to its limit without making the calls that would.
 
 ```python
 from sentrykit.testing import as_principal, assert_narrowed, assert_refused
@@ -35,6 +37,8 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import copy_context
+from datetime import UTC, datetime
 from itertools import islice
 from typing import overload
 
@@ -42,8 +46,8 @@ from sentrykit.audit import AuthzAuditRecord
 from sentrykit.cedar import EntityRef
 from sentrykit.context import Principal, principal_context
 from sentrykit.decorator import AS_KEYWORD, ProtectedMeta, protected_meta, resolve_call
-from sentrykit.engine import Explanation, Governor, get_governor
-from sentrykit.errors import ConfigurationError, NoContext
+from sentrykit.engine import Explanation, Governor, Plan, get_governor
+from sentrykit.errors import ConfigurationError, NoContext, SentrykitError
 from sentrykit.stores.base import AuditSink, AuditWindow
 
 __all__ = [
@@ -52,6 +56,7 @@ __all__ = [
     "assert_narrowed",
     "assert_not_narrowed",
     "assert_refused",
+    "charge",
     "explain",
     "recorded",
 ]
@@ -179,6 +184,96 @@ def explain(
         resource=meta.resource,
         proposed=proposed,
     )
+
+
+def charge(
+    fn: Callable[..., object],
+    /,
+    *args: object,
+    _as: Principal | str | None = None,
+    **kwargs: object,
+) -> Explanation:
+    """Spend what a call would spend from its budgets, without making the call.
+
+    For a test about a declared budget: what happens at the limit, who shares it, when it
+    comes back. Reaching the limit through the callable would mean issuing every refund on
+    the way there, so this counts the call against each budget its permitting policies
+    declare — exactly the amounts a real call would be charged, in one all-or-nothing step —
+    and does nothing else. The callable is not invoked and no audit record is written.
+
+    ```python
+    with as_principal(alice):
+        charge(issue_refund, order_id="o-1", amount=500)
+        assert_refused(issue_refund, order_id="o-2", amount=1, error=BudgetExceeded)
+    ```
+
+    The window a charge lands in follows the ambient ``now``, so
+    ``as_principal(alice, now=tomorrow)`` is how a test moves to the next one.
+
+    Args:
+        fn: The protected callable.
+        *args: The positional arguments the call would pass.
+        _as: Who the call acts as, or their id, overriding the ambient principal.
+        **kwargs: The keyword arguments the call would pass.
+
+    Returns:
+        The explanation of the call as it stood before it was charged.
+
+    Raises:
+        AssertionError: If the call would be refused, or a budget has no room for it. Nothing
+            was spent. The message is the explanation.
+        ConfigurationError: If the question cannot be asked — see :func:`explain` — or no
+            policy that permits the call declares a budget, so there is nothing to spend.
+    """
+    __tracebackhide__ = True
+    explanation = explain(fn, *args, _as=_as, **kwargs)
+    if not explanation.allowed:
+        raise _failure(
+            "expected the call to be allowed so that its budgets could be charged, and it "
+            "would be refused",
+            explanation,
+        )
+    meta = _meta(fn)
+    if inspect.ismethod(fn):
+        args = (fn.__self__, *args)
+    call = dict(kwargs)
+    if _as is not None:
+        call[AS_KEYWORD] = _principal(_as)
+    governor, principal, _, proposed = resolve_call(fn, meta, args, call)
+
+    def probe() -> Plan:
+        return governor.plan(
+            meta.spec,
+            principal=principal,
+            action=meta.action,
+            resource=meta.resource,
+            proposed=proposed,
+            record=False,
+        )
+
+    try:
+        # In a copy of the context, as an explanation is made, so nothing the probe leaves
+        # behind is read as the result of a call the test made.
+        plan = copy_context().run(probe)
+    except SentrykitError as refused:  # pragma: no cover - the explanation said allowed
+        raise _failure(f"the call could not be charged: {refused}", explanation) from refused
+    counters = governor.counters
+    if not plan.budgets or counters is None:
+        raise ConfigurationError(
+            f"charge() spends the budgets a call to {meta.spec.name} is counted against, and "
+            "no policy that permits this call declares one"
+        )
+    uid = str(principal.uid)
+    result = counters.charge(
+        [use.charge(uid) for use in plan.budgets],
+        now=plan.invocation.now or datetime.now(UTC),
+    )
+    if not result.charged:
+        raise _failure(
+            "expected the call's budgets to have room for it, and one of them does not",
+            explanation,
+        )
+    return explanation
 
 
 def _failure(expectation: str, explanation: Explanation) -> AssertionError:

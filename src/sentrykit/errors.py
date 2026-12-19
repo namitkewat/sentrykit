@@ -278,6 +278,52 @@ class ValidationFailed(SentrykitError):
         super().__init__(f"argument validation failed with {len(errors)} error(s)")
 
 
+class BudgetExceeded(SentrykitError):
+    """Raised when a call is permitted and a declared budget has no room left for it.
+
+    Everything else about the call was in order: a policy permitted it and its arguments
+    were decided and validated. What refused it is a count — the reviewed permit says how
+    much of the action may be spent in a window, and this call would take the window past
+    that. Nothing was spent by the attempt, on this budget or on any other the call would
+    have been charged against.
+
+    The error says when to try again and nothing else about the budget's state. How much has
+    been spent is, for a shared budget, other callers' activity, so it is not carried here at
+    all; the audit record holds it for the operator.
+
+    Attributes:
+        action: The full Cedar uid of the refused action.
+        resource: The full Cedar uid of the resource.
+        retry_after_seconds: Whole seconds until the window that is full has ended. Where
+            more than one budget has no room it is the longest of their waits. A call that
+            asks for more than a budget's whole limit is refused in every window, and this is
+            still when the current one ends.
+        budgets: The budgets with no room, each as the id of the policy that declares it,
+            its limit, its window in seconds, its scope and the argument it sums where it
+            sums one. A boundary shows the limit from ``verbose`` and the policy id only at
+            ``debug``.
+    """
+
+    def __init__(
+        self,
+        action: str,
+        resource: str | None,
+        retry_after_seconds: int,
+        budgets: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.action = action
+        self.resource = resource
+        self.retry_after_seconds = retry_after_seconds
+        self.budgets = budgets or []
+        # What was refused and when to come back. The policy ids stay on the attribute, for
+        # the reason a denial's do: a message is what a framework prints when nothing renders
+        # the error, and that would print them at every verbosity.
+        super().__init__(
+            f"budget exceeded: action={action!r} resource={resource!r}; the window resets "
+            f"in {retry_after_seconds} second(s)"
+        )
+
+
 class AuditUnavailable(SentrykitError):
     """Raised when an audit record could not be written to its sink.
 
@@ -297,3 +343,23 @@ class AuditUnavailable(SentrykitError):
         self.reason = reason
         self.failures = failures or []
         super().__init__(f"audit sink {sink!r} could not accept the record: {reason}")
+
+
+class CounterUnavailable(SentrykitError):
+    """Raised by a counter store that could not read or apply a budget charge.
+
+    An operational failure, like :class:`AuditUnavailable`, and the engine never lets it out
+    as it stands. A charge that could not be made is an engine failure: under
+    ``fail_mode="closed"`` the governed call is refused with an :class:`AuthzDenied` that
+    carries the failure among its engine errors, and under ``"open"`` the call goes ahead
+    with the budget recorded as not charged.
+
+    Attributes:
+        store: The name of the counter store that failed.
+        reason: Why, as the store reported it.
+    """
+
+    def __init__(self, store: str, reason: str) -> None:
+        self.store = store
+        self.reason = reason
+        super().__init__(f"counter store {store!r} could not charge the budget: {reason}")

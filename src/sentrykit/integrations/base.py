@@ -84,6 +84,7 @@ from sentrykit.errors import (
     ArgumentRejected,
     AuditUnavailable,
     AuthzDenied,
+    BudgetExceeded,
     ConfigurationError,
     DefaultUnavailable,
     NoContext,
@@ -104,6 +105,7 @@ __all__ = [
     "DEFAULT_STATUS",
     "NARROWED_ARGUMENTS_HEADER",
     "NARROWED_HEADER",
+    "RETRY_AFTER_HEADER",
     "STATUS_BY_ERROR",
     "STATUS_PHRASES",
     "BaseContextProvider",
@@ -113,6 +115,7 @@ __all__ = [
     "Identity",
     "action_of",
     "error_envelope",
+    "error_headers",
     "error_payload",
     "narrowing_headers",
     "reason_for",
@@ -230,6 +233,9 @@ STATUS_BY_ERROR: Final[Mapping[type[BaseException], int]] = {
     SignatureDefaultRejected: 400,
     # Well-formed request, arguments that do not satisfy the callable's model.
     ValidationFailed: 422,
+    # Permitted, and over a declared budget for now. The one refusal that waiting fixes, so
+    # it is the one that says how long: see :func:`error_headers`.
+    BudgetExceeded: 429,
     # Ours, not theirs.
     AuditUnavailable: 500,
     ConfigurationError: 500,
@@ -244,6 +250,7 @@ STATUS_PHRASES: Final[Mapping[int, str]] = {
     400: "Bad Request",
     403: "Forbidden",
     422: "Unprocessable Entity",
+    429: "Too Many Requests",
     500: "Internal Server Error",
 }
 """Generic reason phrases, used as the whole body when verbosity is ``off``."""
@@ -324,6 +331,13 @@ def reason_for(error: Exception) -> str:
             return f"Argument {error.name!r} is required and no policy default is configured."
         case ValidationFailed():
             return f"Argument validation failed with {len(error.errors)} error(s)."
+        case BudgetExceeded():
+            # When to come back, and nothing about what was spent: for a shared budget that
+            # is other callers' activity.
+            return (
+                f"The budget for action {error.action} is spent for now; it resets in "
+                f"{error.retry_after_seconds} second(s)."
+            )
         case _:
             # Configuration and audit failures are operator problems. The caller gets a
             # refusal, the operator gets the exception in the logs.
@@ -342,12 +356,16 @@ def error_envelope(error: Exception, *, verbosity: Verbosity) -> dict[str, objec
         No envelope at all.
     ``summary``
         The decision, the action and resource where the error names them, the reason, and the
-        *names* and reasons of rejected arguments. No values.
+        *names* and reasons of rejected arguments. No values. A refusal over a budget adds
+        how many seconds until it resets.
     ``verbose``
-        Adds the offending values, the allowed set a caller needs in order to retry, and the
-        raw input pydantic rejected.
+        Adds the offending values, the allowed set a caller needs in order to retry, the raw
+        input pydantic rejected, and the limit and window of a budget that had no room.
     ``debug``
-        Adds the determining policies and the engine errors behind a refusal.
+        Adds the determining policies and the engine errors behind a refusal, and the id of
+        the policy that declares a budget.
+
+    How much of a budget has been spent appears at no verbosity: the error does not carry it.
 
     Args:
         error: The raised exception.
@@ -403,10 +421,60 @@ def error_envelope(error: Exception, *, verbosity: Verbosity) -> dict[str, objec
             envelope["errors"] = [
                 _validation_error(item, with_values, error.sensitive) for item in error.errors
             ]
+        case BudgetExceeded():
+            envelope["action"] = error.action
+            if error.resource is not None:
+                envelope["resource"] = error.resource
+            envelope["retry_after_seconds"] = error.retry_after_seconds
+            if with_values:
+                # What the caller may spend, which is theirs to know and still a shape worth
+                # withholding by default. The declaring policy's id waits for ``debug``, as
+                # a denial's determining policies do.
+                envelope["budgets"] = [
+                    {key: value for key, value in budget.items() if with_trace or key != "policy"}
+                    for budget in error.budgets
+                ]
         case _:
             pass
 
     return envelope
+
+
+RETRY_AFTER_HEADER: Final = "Retry-After"
+"""The response header a refusal over a budget carries: whole seconds until the window resets."""
+
+
+def error_headers(error: Exception, *, settings: Settings | None = None) -> dict[str, str]:
+    """Build the response headers a refusal carries, for any framework.
+
+    One header today: :data:`RETRY_AFTER_HEADER` on a
+    :class:`~sentrykit.errors.BudgetExceeded`, which is what makes a 429 actionable for a
+    client that never reads the body.
+
+    At ``verbosity="off"`` there are none, on the rule the narrowing headers follow: an
+    application that turned reporting off tells a caller the status and nothing else.
+
+    Args:
+        error: The raised exception.
+        settings: Effective settings, resolved as :func:`error_payload` resolves them when
+            omitted.
+
+    Returns:
+        The headers to add, empty for every other refusal.
+    """
+    if not isinstance(error, BudgetExceeded):
+        return {}
+    stamped = getattr(error, "verbosity", None)
+    verbosity: Verbosity = (
+        settings.verbosity
+        if settings is not None
+        else stamped
+        if stamped is not None
+        else settings_for(action_of(error)).verbosity
+    )
+    if verbosity == "off":
+        return {}
+    return {RETRY_AFTER_HEADER: str(max(1, error.retry_after_seconds))}
 
 
 _VALUE_RULES: Final = ("allow", "deny", "pattern")
@@ -738,6 +806,21 @@ class BaseContextProvider(Generic[RequestT]):
             ``(status, body)``.
         """
         return status_for(error), error_payload(error)
+
+    def error_headers(self, error: Exception) -> dict[str, str]:
+        """Resolve the response headers for a refusal.
+
+        The header half of :meth:`error_response`, kept apart from it because only a boundary
+        that speaks HTTP has anywhere to put one.
+
+        Args:
+            error: The raised exception.
+
+        Returns:
+            The headers to add: ``Retry-After`` for a refusal over a budget, and none
+            otherwise.
+        """
+        return error_headers(error)
 
     def identity_of(self, request: RequestT) -> Identity | None:
         """Run the app's auth callback, or fall back to the principal header.

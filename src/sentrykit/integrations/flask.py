@@ -162,11 +162,15 @@ class FlaskProvider(BaseContextProvider[Request]):
 
         Returns:
             ``(response, status)`` — the pair Flask accepts from an error handler, at the
-            status :func:`~sentrykit.integrations.base.status_for` maps the error to.
+            status :func:`~sentrykit.integrations.base.status_for` maps the error to. A
+            refusal over a budget is a 429 whose response carries ``Retry-After``.
         """
         status, body = self.error_response(error)
         # ``jsonify`` needs an application context; an error handler always runs inside one.
-        return jsonify(body), status
+        response = jsonify(body)
+        for name, value in self.error_headers(error).items():
+            response.headers[name] = value
+        return response, status
 
     def before_request(self) -> None:
         """Establish ambient context for the current request, parking the scope on ``g``.

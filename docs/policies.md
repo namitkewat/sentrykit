@@ -360,6 +360,198 @@ engine failure under **either** fail mode, rather than proceeding on some other 
 without the bound at the moment the engine is least trustworthy. See
 [Fail modes](concepts.md#fail-modes).
 
+## Budgets
+
+Cedar answers a boolean question about one request, and it keeps nothing between requests. So
+no policy can say *five hundred a day* or *twenty calls a minute*: the evaluator cannot count.
+A budget is that statement, written on the permit it bounds, and sentrykit does the counting.
+
+```
+@id("refunds-daily")
+@budget("{\"limit\": 500, \"per\": \"day\", \"of\": \"amount\"}")
+permit (principal in Role::"support", action == Action::"refunds.issue", resource);
+
+@id("search-rate")
+@budget("{\"limit\": 20, \"per\": \"minute\"}")
+permit (principal, action == Action::"orders.search", resource);
+```
+
+The first says anyone in support may issue refunds, up to 500 of `amount` a day each. The
+second says anyone may search orders, twenty calls a minute each. The value of `@budget` is one
+JSON object:
+
+| Key | Value | Meaning |
+| --- | --- | --- |
+| `limit` | a positive number | The most that may be spent in one window. Required. |
+| `per` | `"minute"`, `"hour"`, `"day"`, or a positive whole number of seconds | The window. Required. |
+| `of` | an argument name | The budget is the sum of that argument. Left out, it counts calls. |
+| `scope` | `"principal"` or `"everyone"` | `principal`, the default, gives each principal a budget of their own. `everyone` is one budget shared by every caller the permit matches. |
+
+A budget needs two things beside it. The policy must declare an `@id`, because the count is
+kept under it: editing the file, or adding a policy above this one, then leaves the count where
+it is, and renaming the policy starts it again. And the deployment must name a **counter
+store**, which is where the count lives:
+
+```python
+install(policy_source="file://./policies", counters="sqlite://./var/sentrykit.db")
+```
+
+or `SENTRYKIT_COUNTER_STORE=sqlite://./var/sentrykit.db`. A policy set that declares a budget
+does not load without one, and no in-memory counter is assumed in its place: a counter kept in
+each of four worker processes is four times the budget. See
+[the counter store](plugins.md#the-counter-store) for the two that ship and
+[Deployment](deployment.md#which-backend-fits-which-shape) for which fits where.
+
+Nothing changes in the application:
+
+```python
+@protect(action="refunds.issue")
+def issue_refund(order_id: str, amount: int) -> dict[str, object]: ...
+
+with establish(alice):
+    issue_refund(order_id="o-1", amount=300)   # runs: 300 of 500 spent
+    issue_refund(order_id="o-2", amount=200)   # runs: 500 of 500 spent
+    issue_refund(order_id="o-3", amount=50)    # BudgetExceeded: nothing is spent, nothing runs
+```
+
+### What is counted, and when
+
+A call is counted **last**: after the gate has allowed it and after its arguments have been
+filtered, defaulted and validated. Two things follow. A call that some other rule refuses
+spends nothing. And what is summed is the value the callable is about to receive — the decided
+value, after any narrowing, or the callable's own signature default where sentrykit passes
+nothing for that parameter. A proposal of 400 that is rejected and refilled with the
+principal's default of 25 spends 25.
+
+A budget that sums an argument needs a number to sum. If the value is not a number, is a
+`bool`, is NaN or infinite, or is negative, or if the call has no value for that argument at
+all, the call is refused with `ArgumentRejected`: a call that cannot be counted is not let
+through uncounted, and a negative amount must never add room. So is a number too fine or too
+large to be summed exactly — one with more than eighteen decimal places, or with more than
+thirty-one digits before them.
+
+When several permits decide a call, **each one's budget is charged, and all of them must have
+room**. The charge is all-or-nothing: if any budget has no room, none is spent. A second
+permit never buys room the first did not leave — the rule ceilings follow, and inverted
+relative to Cedar for the same reason.
+
+A probe and an explanation spend nothing. `Governor.plan(..., record=False)` and
+`Governor.explain(...)` read each budget and answer from what is there, so
+[the testing helpers](testing.md#budgets) can ask whether a call would fit without making it.
+An explanation says how much is left:
+
+```text
+allowed: Action::"refunds.issue" on Resource::"refunds.issue"
+  principal:            User::"alice"
+  outcome:              allowed
+  determining policies: refunds-daily
+  proposed:             order_id='o-2', amount=120
+  arguments:            order_id='o-2', amount=120
+  budgets:
+    refunds-daily: 500 of amount per day, for each principal; 300 used, 200 left; this call charges 120
+  may pass:             (anything: no argument is constrained)
+```
+
+### When a budget has no room
+
+The call is refused with `BudgetExceeded`, whose `retry_after_seconds` says how long until the
+window resets. A web boundary renders it as a
+[429 with `Retry-After`](web-frameworks.md#refusals); an agent boundary renders it as it
+renders any refusal, with the same number in the envelope.
+
+The caller is told when to come back and nothing about what has been spent. For a shared
+budget that is other callers' activity, so the error does not carry it at all. The
+[audit record](audit.md#budgets) does, for the operator.
+
+A call that asks for more than a budget's whole limit is refused in every window. The error is
+the same one, and `retry_after_seconds` is still when the current window ends.
+
+### What a budget does and does not promise
+
+- **Windows are fixed, and aligned to the clock in UTC.** `day` is a calendar day in UTC and
+  `minute` starts on the minute, so every worker computes the same window with nothing to
+  coordinate. The price is the boundary: a caller who spends a whole budget in the last
+  seconds of one window and another in the first seconds of the next has spent **twice the
+  limit** in a short span. If the limit is a hard ceiling on any twenty-four hours, declare
+  half of it.
+- **Amounts are summed exactly.** A limit and an amount are read as decimal numbers, so `0.1`
+  three times fits a limit of `0.3`. Count money in **whole minor units** all the same —
+  cents, not dollars: a float that already carries a rounding error arrives carrying it.
+- **A call is counted when it is allowed, before it runs.** This is pre-action authorization,
+  so a callable that then raises has still spent its share. Likewise, if the audit record of
+  an allowed call cannot be written and the call is refused for that, the budget stays spent.
+  There is no refund path, and counting a call that did not happen is the safe way to be
+  wrong.
+- **A budget belongs to its policy.** A permit that names several actions has one budget
+  across all of them, and two permits for one action each have their own.
+- **A budget counts principals.** A call with no principal is refused before any policy is
+  consulted, so a budget is not a defence against anonymous traffic. That belongs in front of
+  the application.
+- **A per-principal budget keeps one counter for each principal that calls, per window.**
+  Counters for windows that have ended are dropped by the store.
+
+### When the counter store fails
+
+A counter store that cannot be reached is an engine failure, and
+[`fail_mode`](concepts.md#fail-modes) arbitrates it. Under `closed`, the default, the call is
+refused, with an `engine-error` outcome. Under `open` the call goes ahead, the failure is
+logged, and the record of the call says so: its `engine_errors` names the store and each
+budget is listed with a `status` of `not-charged`.
+
+One case is refused under either mode, as it is for ceilings. A budget binds through the
+permit that declares it, so where a policy fails to *evaluate* the engine cannot say which
+budgets apply — and a governor whose policies declare any budget refuses that engine failure
+rather than let the call through on another permit with nothing counted.
+
+### What is checked at load
+
+Cedar does not read an annotation's value, so every check is sentrykit's and each one fails
+the load:
+
+- The value is one JSON object, with no key repeated and no key a budget does not have.
+- `limit` is a positive, finite number and `per` is a named window or a positive whole number
+  of seconds.
+- The annotation is on a `permit`. A `forbid` that is determining has already refused the
+  call, so there is nothing left to count.
+- The policy declares an `@id`, and no other budget is declared under the same one.
+- The annotation is spelled `@budget`. `@budgets` and `@Budget` parse, mean nothing to Cedar,
+  and are refused by name.
+- A counter store is wired.
+
+`sentrykit policy validate` runs the same load and says each budget back in words. Given your
+application it also compares the argument a budget sums with the callables its policy reaches,
+by [the rule a ceiling's arguments are compared by](#what-is-checked-and-when). The mistake
+costs more here than it does for a ceiling: a ceiling on a misspelled argument bounds nothing,
+while a budget that sums one cannot be counted, so every call its policy permits is refused.
+
+```bash
+sentrykit policy validate ./policies --app myservice.api
+```
+
+```text
+policy validate: policies
+  policies: 1 file(s) matching '*.cedar'
+  schema:   desk.cedarschema
+  app:      myservice.api (2 protected callable(s))
+  budget:   refunds-daily: 500 of amuont per day, for each principal
+  budget:   search-rate: 20 calls per minute, shared by everyone
+  error: policy 'refunds-daily': the budget meters 'amuont', but myservice.api.refund (Action::"desk.refund") has no parameter of that name, so every call it permits is refused (parameters: amount, order_id)
+  validation: passed
+  arguments:  passed - every ceiling argument is one a callable accepts
+  budgets:    failed - 1 budget argument(s) no protected callable accepts
+```
+
+With `--json` the budgets are listed under `budgets`, and the findings are
+`unbound_budget_arguments` and `budget_warnings`; the three keys are present when a policy
+declares a budget.
+
+Where [several sources are composed](#composing-several-sources), a policy's id carries its
+source's name — `policies/refunds-daily` — and that is the id the count is kept under, so two
+sources may each declare a `refunds-daily` and keep separate counts.
+
+`sentrykit policy starter budgets` prints both shapes, annotated, to start from. See
+[Starters](#starters).
+
 ## Composing several sources
 
 ```python
@@ -764,10 +956,11 @@ audited and revoked like any other.
 
 ### Starters
 
-Two things do not ship as policy, because each has to name something only you know: a permit
-for the admin actions names your admin role, and an [argument ceiling](#argument-ceilings)
-names the arguments of your callables. They ship as **starters** instead — complete, valid,
-commented Cedar files to copy into your own reviewed policy directory and edit.
+Three things do not ship as policy, because each has to name something only you know: a permit
+for the admin actions names your admin role, an [argument ceiling](#argument-ceilings) names
+the arguments of your callables, and a [budget](#budgets) names your own actions and the
+argument it sums. They ship as **starters** instead — complete, valid, commented Cedar files
+to copy into your own reviewed policy directory and edit.
 
 ```bash
 sentrykit policy starter                       # list them
@@ -779,6 +972,7 @@ sentrykit policy starter admin-actions --out ./policies/00-admin.cedar
 | --- | --- |
 | `admin-actions` | Who may `sentrykit grant` and who may `sentrykit revoke`, and four forbids worth having: the admin actions only from the command line, no grant without a reason, the admin role handed out only from a break-glass role, and a named operator who does not grant to themself. |
 | `argument-ceilings` | A ceiling for a search-like action and one for a write-like action — a numeric range, an allow-set, a deny-set and a pattern — each annotated with what the reviewed file states and what a principal's grant may still narrow. |
+| `budgets` | How much of an argument each principal may spend in a day on a write-like action, and how many calls a minute everyone together may make of a search-like one, annotated with what a budget needs beside it and what to expect at a window's edge. |
 
 A starter is never loaded as policy. It sits outside the `*.cedar` glob, `pack://` cannot
 select it, and every name you must replace begins `REPLACE_ME_` — a role nobody holds, an
@@ -924,6 +1118,10 @@ sentrykit revoke <grant-id> --reason "shift ended" \
 `--as` names the operator (or set `SENTRYKIT_ACTOR`). They are resolved through the grant
 store like anyone else, so **an operator the store has never heard of is refused**, and
 forgetting to configure the store surfaces immediately rather than as a silent hole.
+
+The command loads the policy set the service loads, so where that set declares a
+[budget](#budgets) it needs the counter store too: `--counters sqlite://./var/sentrykit.db`,
+or `SENTRYKIT_COUNTER_STORE`.
 
 Be clear about what that does and does not establish. `--as`, `--policy`, `--store` and
 `--sink` are all chosen by whoever runs the command, and nothing verifies that the person

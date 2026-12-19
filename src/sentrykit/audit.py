@@ -46,6 +46,7 @@ from pydantic import (
     model_serializer,
 )
 
+from sentrykit.budgets import BudgetUse
 from sentrykit.cedar import CedarDecision
 from sentrykit.config import AuditDetail, AuditScope, get_settings
 from sentrykit.constraints import RejectedArgument
@@ -101,6 +102,7 @@ AuditOutcome = Literal[
     "default-unavailable",
     "signature-default-rejected",
     "validation-failed",
+    "budget-exceeded",
     "unauthenticated",
     "granted",
     "revoked",
@@ -112,6 +114,9 @@ AuditOutcome = Literal[
 Finer-grained than ``decision`` on purpose. "Cedar permitted the call but every argument the
 caller proposed was refused" and "no policy permitted the call" are both denials to the
 caller and completely different events to an auditor.
+
+``budget-exceeded`` is a refusal of a call that was otherwise in order: a policy permitted it,
+its arguments were decided, and a budget the permit declares had no room left for it.
 
 ``unauthenticated`` is the one outcome no decision produced: the call was refused because it
 had no principal, before any policy was consulted. It is written only where
@@ -311,7 +316,18 @@ class AuthzAuditRecord(BaseModel):
         determining_policies: The policies that decided it.
         provenance: Where each determining policy came from.
         policy_set_hash: Digest of the policy logic evaluated, so the decision replays.
-        engine_errors: Cedar errors, when the engine failed rather than decided.
+        engine_errors: Cedar errors, when the engine failed rather than decided. A counter
+            store that could not charge a budget is reported here too.
+        budgets: The declared budgets this call met, one small mapping each, every value
+            text. On a call that was allowed: the declaring policy's id, a ``status`` of
+            ``charged``, what was charged, the window's usage after it, the limit, the window
+            in seconds and where it started. On a ``budget-exceeded`` refusal: the budgets
+            with no room, with a ``status`` of ``exhausted`` and the usage as it stood. A
+            ``status`` of ``not-charged`` marks a budget the counter store could not charge
+            on a call that went ahead under ``fail_mode="open"``. Where the metered argument
+            is sensitive, the charged amount and the usage are masked as that argument is.
+            Left out of the record, and of what :attr:`record_hash` covers, when the call met
+            no budget.
         masked: Which fields were masked and with which strategy. Without this an auditor
             cannot tell an ``hmac:...`` string from a value that genuinely looked like one.
         grant: The grant record, for ``kind="mutation"``.
@@ -365,6 +381,7 @@ class AuthzAuditRecord(BaseModel):
     provenance: tuple[dict[str, object], ...] = ()
     policy_set_hash: str = ""
     engine_errors: tuple[str, ...] = ()
+    budgets: tuple[dict[str, str], ...] = ()
 
     masked: dict[str, MaskStrategyName] = Field(default_factory=dict)
     grant: dict[str, object] | None = None
@@ -380,7 +397,8 @@ class AuthzAuditRecord(BaseModel):
         """Leave out each field that only a chosen setting fills, where it is not set.
 
         Those are :attr:`detail`, :attr:`skipped_since_last_write`,
-        :attr:`limited_since_last_write`, :attr:`error_type` and :attr:`duration_ms`.
+        :attr:`limited_since_last_write`, :attr:`error_type` and :attr:`duration_ms` — and
+        :attr:`budgets`, which only a policy that declares a budget fills.
 
         Every rendering of a record goes through here — the payload the hash covers and the
         line a sink writes alike — so a record made under the default settings is, key for
@@ -399,6 +417,8 @@ class AuthzAuditRecord(BaseModel):
             rendered.pop("error_type", None)
         if self.duration_ms is None:
             rendered.pop("duration_ms", None)
+        if not self.budgets:
+            rendered.pop("budgets", None)
         return rendered
 
     def payload(self) -> dict[str, object]:
@@ -409,13 +429,14 @@ class AuthzAuditRecord(BaseModel):
 
         :attr:`dropped_since_last_write`, :attr:`signature_defaults`,
         :attr:`skipped_since_last_write`, :attr:`limited_since_last_write`,
-        :attr:`error_type`, :attr:`duration_ms` and a :attr:`detail` other than ``full`` are
-        covered only when they are set, and that asymmetry is deliberate. A log written before a
-        field existed hashed a payload without the key, so a key that always appeared — even
-        at its default — would change every one of those digests and make an existing log
-        fail re-verification. Omitting an unset one is still tamper-evident in both directions:
-        forging a count to zero drops the key and forging one onto a clean record adds it, and
-        either way the payload, and so the hash, is no longer the one that was written.
+        :attr:`error_type`, :attr:`duration_ms`, :attr:`budgets` and a :attr:`detail` other
+        than ``full`` are covered only when they are set, and that asymmetry is deliberate. A
+        log written before a field existed hashed a payload without the key, so a key that
+        always appeared — even at its default — would change every one of those digests and
+        make an existing log fail re-verification. Omitting an unset one is still
+        tamper-evident in both directions: forging a count to zero drops the key and forging
+        one onto a clean record adds it, and either way the payload, and so the hash, is no
+        longer the one that was written.
 
         Any field added here from now on follows the same rule, and the reason is worth
         keeping in mind rather than re-deriving: this method is the canonical pre-image, so
@@ -445,6 +466,8 @@ class AuthzAuditRecord(BaseModel):
             rendered.pop("error_type", None)
         if self.duration_ms is None:
             rendered.pop("duration_ms", None)
+        if not self.budgets:
+            rendered.pop("budgets", None)
         return rendered
 
     def compute_hash(self) -> str:
@@ -699,6 +722,8 @@ class DecisionFacts:
         declared_sensitive: :func:`~sentrykit.masking.sensitive_fields` for the protected
             callable, so a signature-level ``Sensitive`` marker is honored.
         engine_errors: Cedar errors, when the engine failed.
+        budgets: The declared budgets the call met and what came of each. Unmasked here; the
+            trail masks the amount and the usage of a budget that sums a sensitive argument.
         argument_types: Each parameter's declared type, by name. A value that never became
             an instance of its type — a body that failed validation — has no markers of its
             own to read, so the declared type says where its sensitive fields are.
@@ -727,6 +752,7 @@ class DecisionFacts:
     argument: str | None = None
     scope: AuditScope = "all"
     detail: AuditDetail = "full"
+    budgets: tuple[BudgetUse, ...] = ()
 
 
 def _is_left_out(facts: DecisionFacts) -> bool:
@@ -1306,6 +1332,17 @@ class AuditTrail:
         if reason is not None and facts.argument is not None and facts.argument in plan:
             reason = withhold_pattern(reason)
 
+        def masking(argument: str | None) -> Callable[[str, object], object] | None:
+            # A budget that sums a sensitive argument holds that argument's values: the
+            # amount is one, and the usage is a running sum of them. Both are masked under
+            # the argument's own name and strategy, before the write like everything else.
+            if argument is None or argument not in plan:
+                return None
+            strategy = plan[argument]
+            return lambda name, value: masker.mask_value(name, value, strategy)
+
+        budgets = tuple(use.as_record(masking(use.budget.of)) for use in facts.budgets)
+
         provenance: tuple[dict[str, object], ...] = ()
         if self._bundle is not None and not compact:
             provenance = tuple(
@@ -1353,6 +1390,7 @@ class AuditTrail:
             provenance=provenance,
             policy_set_hash=decision.policy_set_hash,
             engine_errors=facts.engine_errors,
+            budgets=budgets,
             # The top-level plan, plus the path of every marked field found inside a value.
             masked={**plan, **nested},
         )
@@ -1542,6 +1580,7 @@ def build_facts(
     argument: str | None = None,
     scope: AuditScope = "all",
     detail: AuditDetail = "full",
+    budgets: Sequence[BudgetUse] = (),
 ) -> DecisionFacts:
     """Assemble :class:`DecisionFacts`, filling the engine-error list from ``decision``.
 
@@ -1564,6 +1603,7 @@ def build_facts(
         argument: The argument a refusal is about, when it is about one.
         scope: The effective ``audit_scope`` of the action.
         detail: The effective ``audit_detail`` of the action.
+        budgets: The declared budgets the call met.
 
     Returns:
         The assembled facts, with every collection copied so a later mutation of the
@@ -1586,4 +1626,5 @@ def build_facts(
         argument=argument,
         scope=scope,
         detail=detail,
+        budgets=tuple(budgets),
     )

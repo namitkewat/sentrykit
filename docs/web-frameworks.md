@@ -232,13 +232,38 @@ Every sentrykit error maps to one status, identically on both frameworks:
 | `AuthzDenied`, `NoContext`, `ReservedKey` | **403** |
 | `ArgumentRejected`, `NoValidArguments`, `DefaultUnavailable`, `SignatureDefaultRejected`, `UnrepresentableValue` | **400** |
 | `ValidationFailed` | **422** |
+| `BudgetExceeded` | **429**, with a `Retry-After` header |
 | `ConfigurationError`, `AuditUnavailable`, any other `SentrykitError` | **500** |
 
 A missing principal is a 403 rather than a 401 on purpose: sentrykit is not the authenticator
 and has no `WWW-Authenticate` challenge to offer, so claiming otherwise would send callers to a
 scheme it knows nothing about.
 
-The body is:
+A call over a [declared budget](policies.md#budgets) is the one refusal that waiting fixes,
+so it is the one that says how long. The response is a 429 whose `Retry-After` header is the
+number of whole seconds until the budget's window resets, and the same number is in the body
+as `retry_after_seconds`:
+
+```json
+{
+  "detail": "The budget for action Action::\"refunds.issue\" is spent for now; it resets in 43200 second(s).",
+  "error": "BudgetExceeded",
+  "_authz": {
+    "decision": "deny",
+    "reason": "The budget for action Action::\"refunds.issue\" is spent for now; it resets in 43200 second(s).",
+    "action": "Action::\"refunds.issue\"",
+    "resource": "Resource::\"refunds.issue\"",
+    "retry_after_seconds": 43200
+  }
+}
+```
+
+Nothing in it says how much of the budget has been spent, at any verbosity: for a shared
+budget that is other callers' activity. `verbose` adds the limit and the window, and `debug`
+adds the id of the policy that declares the budget. With `verbosity="off"` the body is the
+status phrase and the header is left out too.
+
+For every other refusal the body is:
 
 ```json
 {

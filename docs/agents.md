@@ -109,7 +109,9 @@ and nothing would report it.
 What the manifest decides is *entitlement*, because that is the only question answerable before
 the model has proposed anything. `AuthzDenied` and `NoContext` hide a tool. Argument-level
 refusals — `DefaultUnavailable`, `NoValidArguments`, `ArgumentRejected`, `ValidationFailed` —
-do not, and are enforced on dispatch instead. That split matters: a tool with a required
+do not, and are enforced on dispatch instead. Neither does `BudgetExceeded`: a tool whose
+[budget](policies.md#budgets) is spent for now is one the principal is entitled to, so it
+stays listed, and listing it spends nothing. That split matters: a tool with a required
 parameter and no policy default raises `DefaultUnavailable` for *everybody*, so treating it as
 a denial would hide every such tool from every principal. Hiding is a usability affordance,
 never a control: the dispatch path re-runs the identical decision, so a client that skips the
@@ -269,6 +271,10 @@ never happened, and the model is told *why* in a form it can act on: pick a diff
 the user for authorization, or explain the refusal. Letting the error propagate would abort the
 run and tell the user's agent nothing useful. Pass `on_refusal="raise"` to fail the run
 instead.
+
+A call over a [declared budget](policies.md#budgets) comes back the same way, on both agent
+boundaries. Its `error` is `BudgetExceeded` and its envelope carries `retry_after_seconds`,
+which is the one fact a model needs in order to stop retrying a call that cannot succeed yet.
 
 ## Omitted arguments, and why the tool signature changes
 

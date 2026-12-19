@@ -46,6 +46,7 @@ def test_every_setting_can_be_set_from_the_environment(monkeypatch: pytest.Monke
     monkeypatch.setenv("SENTRYKIT_REDACTION", "false")
     monkeypatch.setenv("SENTRYKIT_ENVELOPE_ON_SUCCESS", "0")
     monkeypatch.setenv("SENTRYKIT_AUDIT_SINK", "jsonl://./audit.jsonl")
+    monkeypatch.setenv("SENTRYKIT_COUNTER_STORE", "sqlite://./counters.db")
     monkeypatch.setenv("SENTRYKIT_HMAC_KEY", "k3y")
     monkeypatch.setenv("SENTRYKIT_MASK_DEFAULT", "redact")
     monkeypatch.setenv("SENTRYKIT_AUDIT_SCOPE", "exceptions")
@@ -62,6 +63,7 @@ def test_every_setting_can_be_set_from_the_environment(monkeypatch: pytest.Monke
     assert settings.redaction is False
     assert settings.envelope_on_success is False
     assert settings.audit_sink == "jsonl://./audit.jsonl"
+    assert settings.counter_store == "sqlite://./counters.db"
     assert settings.hmac_key is not None
     assert settings.hmac_key.get_secret_value() == "k3y"
     assert settings.mask_default == "redact"

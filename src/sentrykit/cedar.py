@@ -229,7 +229,9 @@ class CedarDecision:
             decision is joined to its policies by; the name above is what a reader sees.
         errors: Cedar parse or evaluation errors. Cedar folds these into the result instead
             of raising; a non-empty list is an *engine failure*, distinct from a policy
-            denial, and is what ``fail_mode`` arbitrates.
+            denial, and is what ``fail_mode`` arbitrates. The governor adds one failure of
+            its own to a decision it carries on: a budget counter store that could not be
+            consulted.
         correlation_id: Echoed from the request.
         policy_set_hash: Digest of the policy text the decision was evaluated against, so a
             decision can be replayed later against the same logic.

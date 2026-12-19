@@ -1,4 +1,4 @@
-"""The three store contracts, and lazy access to the backends that ship with sentrykit.
+"""The store contracts, and lazy access to the backends that ship with sentrykit.
 
 The contracts are imported eagerly; the **backends are not**. Two reasons, and the second is
 the one that matters:
@@ -15,7 +15,8 @@ the one that matters:
 ``from sentrykit.stores import JsonlAuditSink`` still works: PEP 562 resolves it on first
 access, importing the one module it needs. There are three contracts rather than one because
 they guarantee different things: a policy source is fetched and never written, a grant store
-is mutable data, and an audit sink is append-only.
+is mutable data, and an audit sink is append-only. A counter store is the fourth, wired only
+where a policy declares a budget: it holds how much of each budget has been spent.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from sentrykit.stores.base import (
     AuditSink,
     AuditWindow,
     ContextProvider,
+    CounterStore,
     GrantKind,
     GrantRecord,
     GrantSpec,
@@ -49,10 +51,11 @@ if TYPE_CHECKING:  # pragma: no cover - the type checker resolves what __getattr
     from sentrykit.stores.jsonl import JsonlAuditSink
     from sentrykit.stores.memory import (
         InMemoryAuditSink,
+        InMemoryCounterStore,
         InMemoryGrantStore,
         InMemoryTokenVault,
     )
-    from sentrykit.stores.sqlite import SqliteAuditSink, SqliteGrantStore
+    from sentrykit.stores.sqlite import SqliteAuditSink, SqliteCounterStore, SqliteGrantStore
 
 __all__ = [
     "AuditSink",
@@ -61,12 +64,14 @@ __all__ = [
     "CompositeGrantStore",
     "CompositePolicySource",
     "ContextProvider",
+    "CounterStore",
     "FilesystemPolicySource",
     "GrantKind",
     "GrantRecord",
     "GrantSpec",
     "GrantStore",
     "InMemoryAuditSink",
+    "InMemoryCounterStore",
     "InMemoryGrantStore",
     "InMemoryTokenVault",
     "JsonFileGrantStore",
@@ -76,6 +81,7 @@ __all__ = [
     "PolicyProvenance",
     "PolicySource",
     "SqliteAuditSink",
+    "SqliteCounterStore",
     "SqliteGrantStore",
     "SupportsClose",
     "SupportsGrantListing",
@@ -87,11 +93,13 @@ _LAZY: Final[dict[str, str]] = {
     "CompositePolicySource": "sentrykit.stores.composite",
     "FilesystemPolicySource": "sentrykit.stores.filesystem",
     "InMemoryAuditSink": "sentrykit.stores.memory",
+    "InMemoryCounterStore": "sentrykit.stores.memory",
     "InMemoryGrantStore": "sentrykit.stores.memory",
     "InMemoryTokenVault": "sentrykit.stores.memory",
     "JsonFileGrantStore": "sentrykit.stores.jsonfile",
     "JsonlAuditSink": "sentrykit.stores.jsonl",
     "SqliteAuditSink": "sentrykit.stores.sqlite",
+    "SqliteCounterStore": "sentrykit.stores.sqlite",
     "SqliteGrantStore": "sentrykit.stores.sqlite",
 }
 """Backend name to the module that defines it, imported on first access."""

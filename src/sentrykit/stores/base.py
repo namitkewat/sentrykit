@@ -12,6 +12,12 @@ change profiles and three different guarantees:
 * :class:`AuditSink` — the decision log. **Append-only and hash-chained.** Multiple sinks
   fan out.
 
+A fourth contract sits beside them, for a deployment whose policies declare a budget:
+
+* :class:`CounterStore` — how much of each budget has been spent in the current window. The
+  one store the decision path *writes*, one small atomic update per budgeted call. Exactly
+  one is wired, because a charge that must be all-or-nothing cannot span two.
+
 They are :class:`~typing.Protocol` s, not base classes, so a third-party backend satisfies
 them structurally without importing anything from sentrykit — the discovery half of the
 plugin mechanism.
@@ -29,10 +35,12 @@ import logging
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sentrykit.budgets import BUDGET_ANNOTATION, Budget, BudgetCharge, ChargeResult, parse_budget
 from sentrykit.cedar import Entity, EntityRef, PolicyAnnotation, PolicyEngine, policy_annotations
 from sentrykit.constraints import ArgumentConstraint, ConstraintSet, parse_ceiling
 from sentrykit.context import Principal
@@ -50,6 +58,7 @@ __all__ = [
     "AuditSink",
     "AuditWindow",
     "ContextProvider",
+    "CounterStore",
     "GrantKind",
     "GrantRecord",
     "GrantSpec",
@@ -117,6 +126,9 @@ class PolicyProvenance:
         ceiling: The parsed ``@constraints`` annotation -- the argument bounds this policy
             declares -- or ``None`` when it declares none. Parsed once at load, never at
             decision time, so a malformed declaration fails at wiring.
+        budget: The parsed ``@budget`` annotation -- how much of the action this policy lets
+            be spent in a window -- or ``None`` when it declares none. Parsed once at load,
+            like the ceiling.
     """
 
     cedar_id: str
@@ -127,6 +139,7 @@ class PolicyProvenance:
     annotations: Mapping[str, str | None] = field(default_factory=dict)
     obligations: tuple[str, ...] = ()
     ceiling: ConstraintSet | None = None
+    budget: Budget | None = None
 
     def as_record(self) -> dict[str, object]:
         """Render for the audit record's ``provenance`` list.
@@ -323,6 +336,64 @@ class PolicyBundle:
         """
         return any(entry.ceiling is not None for entry in self.provenance)
 
+    def budgets_for(
+        self, determining: Sequence[str], *, cedar_ids: Sequence[str] | None = None
+    ) -> tuple[tuple[str, Budget], ...]:
+        """Collect the budgets declared by the policies that permitted a call.
+
+        Every determining permit that declares a budget contributes it, and a call is
+        charged against all of them: a second permit never buys room the first did not
+        leave, which is the rule ceilings follow.
+
+        Args:
+            determining: The determining policy names from the decision.
+            cedar_ids: The same policies by Cedar's positional id, as for
+                :meth:`provenance_for`.
+
+        Returns:
+            One ``(policy id, budget)`` pair per contributing policy, in the order reported.
+            The id is the entry's :attr:`~PolicyProvenance.policy_id`, which is what a
+            counter is kept under.
+        """
+        return tuple(
+            (entry.policy_id, entry.budget)
+            for entry in self.provenance_for(determining, cedar_ids=cedar_ids)
+            if entry.effect == "permit" and entry.budget is not None
+        )
+
+    @property
+    def budgets(self) -> tuple[tuple[str, Budget], ...]:
+        """Every budget this bundle declares, with the id of the policy that declares it."""
+        return tuple(
+            (entry.policy_id, entry.budget) for entry in self.provenance if entry.budget is not None
+        )
+
+    @property
+    def declares_budgets(self) -> bool:
+        """Whether any policy in this bundle declares a budget.
+
+        Read at wiring, where a bundle that declares one needs a counter store, and on the
+        fail-open path for the reason :attr:`declares_ceilings` is: a budget binds through
+        the permit that declares it, so one whose permit failed to evaluate would stop being
+        charged while the call went ahead on some other permit.
+        """
+        return any(entry.budget is not None for entry in self.provenance)
+
+    def shared_budget_ids(self) -> tuple[str, ...]:
+        """Name every policy id that more than one budget in this bundle is declared under.
+
+        A counter is kept under the declaring policy's id, so two budgets under one id would
+        be charged to one counter and each would read the other's spending as its own. A
+        governor refuses to be built over a bundle where this is not empty.
+
+        Returns:
+            The ids, sorted.
+        """
+        seen: dict[str, int] = {}
+        for policy_id, _ in self.budgets:
+            seen[policy_id] = seen.get(policy_id, 0) + 1
+        return tuple(sorted(name for name, count in seen.items() if count > 1))
+
     @classmethod
     def from_text(
         cls,
@@ -351,9 +422,9 @@ class PolicyBundle:
 
         Raises:
             ConfigurationError: If the policy text does not parse, or if a policy declares a
-                malformed ``@constraints`` ceiling. Cedar type-checks annotation values not
-                at all, so a bad one would otherwise sit in a validated policy set enforcing
-                nothing.
+                malformed ``@constraints`` ceiling or a malformed ``@budget``. Cedar
+                type-checks annotation values not at all, so a bad one would otherwise sit in
+                a validated policy set enforcing nothing.
         """
         # One parse of one string produces both halves: the annotation index is keyed by
         # Cedar's *positional* generated ids, so deriving it from anything other than the
@@ -797,6 +868,73 @@ class NullAuditSink:
         return iter(())
 
 
+# --- counter store ------------------------------------------------------------------------
+
+
+@runtime_checkable
+class CounterStore(Protocol):
+    """Where the usage of each declared budget is counted.
+
+    One number per budget, per subject, per window, and two operations on it. The engine
+    works out everything else — which budgets apply to a call, which window the call falls
+    in, how much it spends — and hands the store finished
+    :class:`~sentrykit.budgets.BudgetCharge` lines, so a backend holds no policy and does no
+    arithmetic beyond one sum and one comparison per line.
+
+    What a backend owes is **atomicity**. :meth:`charge` reads, compares and writes as one
+    step that no other charge can interleave with, across every process sharing the store:
+    two calls racing for the last unit of a budget must not both be told it was theirs.
+    That is the whole reason this is a store and not a dictionary, and it is why a
+    deployment of several workers cannot use a counter that lives in one of them.
+
+    Implementations are addressed by DSN and registered under the
+    ``sentrykit.counter_stores`` entry-point group.
+    """
+
+    @property
+    def name(self) -> str:
+        """Short name for this store, used in error reporting."""
+        ...
+
+    def charge(self, charges: Sequence[BudgetCharge], *, now: datetime) -> ChargeResult:
+        """Spend every charge, or none of them.
+
+        Each charge is applied only if its window's usage plus its amount does not exceed
+        its limit, and all of them are applied only if every one can be. Add with
+        :func:`~sentrykit.budgets.spend`, so that every backend makes the same exact sum.
+
+        Args:
+            charges: The budgets one call is counted against. Never empty.
+            now: The moment the call was decided at. A window whose end is at or before it
+                is over, and a store may drop its counter.
+
+        Returns:
+            Whether the charges were applied, and each window's usage: including this call
+            when they were, as it stood when they were not.
+
+        Raises:
+            Exception: If the store cannot be read or written. Whatever is raised, the
+                engine treats it as an engine failure: the call is refused under
+                ``fail_mode="closed"`` and goes ahead uncharged, on the record, under
+                ``"open"``. A store must not report a failure as "no room".
+        """
+        ...
+
+    def usage(self, charges: Sequence[BudgetCharge]) -> tuple[Decimal, ...]:
+        """Read each window's current usage, changing nothing.
+
+        What an explanation and an unrecorded probe are answered from: how much is left,
+        with nothing spent finding out.
+
+        Args:
+            charges: The budgets to read, as :meth:`charge` would be given them.
+
+        Returns:
+            One number per charge, in order; zero for a window nothing has been spent in.
+        """
+        ...
+
+
 # --- context provider ---------------------------------------------------------------------
 
 
@@ -804,8 +942,8 @@ class NullAuditSink:
 class ContextProvider(Protocol):
     """How a framework establishes ambient context and renders sentrykit's refusals.
 
-    Declared here, with the other three contracts, so the plugin machinery is uniform across
-    all four entry-point groups. The implementations live under ``sentrykit/integrations/``,
+    Declared here, with the store contracts, so the plugin machinery is uniform across
+    every entry-point group. The implementations live under ``sentrykit/integrations/``,
     behind optional extras, and the core must not import them to know the contract.
     Registered under the ``sentrykit.context_providers`` entry-point group.
     """
@@ -885,6 +1023,8 @@ _NEAR_MISSES: Final = {
     "constraint": CONSTRAINTS_ANNOTATION,
     "obligations": OBLIGATIONS_ANNOTATION,
     "obligation": OBLIGATIONS_ANNOTATION,
+    "budget": BUDGET_ANNOTATION,
+    "budgets": BUDGET_ANNOTATION,
 }
 """Annotation names, lower-cased, that are one slip away from one sentrykit reads."""
 
@@ -927,12 +1067,13 @@ def _provenance_of(
 
     Returns:
         The entry, with the ``@obligations`` annotation split on commas and stripped (an
-        empty segment is dropped, so a trailing comma is not an obligation named ``""``) and
-        the ``@constraints`` annotation parsed into a ceiling.
+        empty segment is dropped, so a trailing comma is not an obligation named ``""``),
+        the ``@constraints`` annotation parsed into a ceiling and the ``@budget`` annotation
+        parsed into a budget.
 
     Raises:
-        ConfigurationError: If a ``@constraints`` declaration is malformed, or is attached to
-            a ``forbid``.
+        ConfigurationError: If a ``@constraints`` or ``@budget`` declaration is malformed or
+            is attached to a ``forbid``, or if a policy declares a budget and no ``@id``.
     """
     declared = annotation.declared_id
     policy_id = f"{namespace}/{declared}" if namespace else declared
@@ -963,6 +1104,25 @@ def _provenance_of(
                 "a ceiling narrows a call that proceeds"
             )
         ceiling = parse_ceiling(annotation.annotations[CONSTRAINTS_ANNOTATION], policy=policy_id)
+    budget: Budget | None = None
+    if BUDGET_ANNOTATION in annotation.annotations:
+        if annotation.effect == "forbid":
+            # The same silent no-op a ceiling on a forbid would be: a forbid that is
+            # determining has already refused the call, so there is nothing left to count.
+            raise ConfigurationError(
+                f"policy {policy_id!r} is a forbid and cannot declare a budget; a budget "
+                "meters a call that proceeds"
+            )
+        if annotation.annotation("id") is None:
+            # The counter is kept under the declared id. Cedar's generated one is positional,
+            # so a policy inserted above this one would move the count to a different budget
+            # and start this one again from nothing.
+            raise ConfigurationError(
+                f"policy {policy_id!r} declares a budget and no @id; a budget is counted "
+                "under its policy's declared id, so that editing the file does not move or "
+                "reset the count"
+            )
+        budget = parse_budget(annotation.annotations[BUDGET_ANNOTATION], policy=policy_id)
     return PolicyProvenance(
         cedar_id=annotation.cedar_id,
         policy_id=policy_id,
@@ -972,4 +1132,5 @@ def _provenance_of(
         annotations=dict(annotation.annotations),
         obligations=obligations,
         ceiling=ceiling,
+        budget=budget,
     )

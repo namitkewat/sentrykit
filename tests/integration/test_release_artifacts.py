@@ -39,6 +39,7 @@ EXPECTED_ENTRY_POINTS = {
     "sentrykit.policy_sources": {"file", "pack"},
     "sentrykit.grant_stores": {"jsonfile", "memory", "sqlite"},
     "sentrykit.audit_sinks": {"jsonl", "memory", "sqlite"},
+    "sentrykit.counter_stores": {"memory", "sqlite"},
     "sentrykit.context_providers": {"fastapi", "flask", "mcp", "pydantic-ai"},
 }
 """Every discovery group and the names it must advertise.

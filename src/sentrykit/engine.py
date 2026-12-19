@@ -13,6 +13,11 @@ leaving a hole. Validation runs last, on the final argument set, so the callable
 a value that policy did not sanction — and so a validation failure is genuinely about types,
 not about authorization.
 
+Where a policy that permitted the call declares a budget, the call is also *counted*, between
+validation and the invocation. It comes after everything else has allowed the call and
+settled the values it will run on, so a call that was going to be refused anyway spends
+nothing, and what is summed is what the callable receives.
+
 The split between :meth:`Governor.plan` and :meth:`Governor.invoke` exists so the decision
 can be made without performing the side effect. Agent-side ``list_tools`` filtering plans a
 call it never invokes, to decide whether to show the tool to a model at all.
@@ -22,12 +27,14 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from types import UnionType
 from typing import (
     Annotated,
@@ -46,6 +53,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from sentrykit.audit import AuditOutcome, AuditTrail, build_facts
+from sentrykit.budgets import Budget, BudgetUse, amount_of, decimal_text, spend
 from sentrykit.cedar import CedarDecision, CedarRequest, Entity, EntityRef, PolicyEngine
 from sentrykit.config import AuditCompletion, Settings, apply_overrides, get_settings
 from sentrykit.constraints import ConstraintSet, RejectedArgument
@@ -61,6 +69,7 @@ from sentrykit.errors import (
     ArgumentRejected,
     AuditUnavailable,
     AuthzDenied,
+    BudgetExceeded,
     ConfigurationError,
     DefaultUnavailable,
     NoContext,
@@ -83,12 +92,14 @@ from sentrykit.registry import (
     Configured,
     build_audit_sink,
     build_context_provider,
+    build_counter_store,
     build_grant_store,
     build_policy_source,
 )
 from sentrykit.stores.base import (
     AuditSink,
     ContextProvider,
+    CounterStore,
     GrantStore,
     PolicyBundle,
     PolicySource,
@@ -228,6 +239,7 @@ _REFUSAL_OUTCOMES: Final[dict[type[BaseException], AuditOutcome]] = {
     DefaultUnavailable: "default-unavailable",
     SignatureDefaultRejected: "signature-default-rejected",
     ValidationFailed: "validation-failed",
+    BudgetExceeded: "budget-exceeded",
 }
 """How each typed refusal is classified in the audit trail.
 
@@ -643,6 +655,10 @@ class Plan:
             decided and passed, and a signature-sourced value is one it declined to fill, so
             folding them together would lose the distinction. Names only.
         obligations: Obligations the policy attached.
+        budgets: The declared budgets this call met and what came of each. For a call that
+            is being made, every one was charged — or, where the counter store failed under
+            ``fail_mode="open"``, is marked as not charged. For a probe they were read and
+            nothing was spent.
         trace: Debug detail, populated only at ``debug`` verbosity.
         probe: Whether this answers a question rather than a call — it was made with
             ``record=False``, so the audit trail holds no decision for it. Invoking a probe
@@ -661,6 +677,7 @@ class Plan:
     obligations: tuple[str, ...] = ()
     trace: dict[str, object] = field(default_factory=dict)
     probe: bool = False
+    budgets: tuple[BudgetUse, ...] = ()
 
     @property
     def allowed(self) -> bool:
@@ -822,12 +839,15 @@ class _Notes:
         constraints: The grant intersected with every contributing ceiling, once the gate
             let the call through.
         rejected: Every rejection made before the call was refused.
+        budgets: The declared budgets the call met, once it had been metered, with the usage
+            the counter store reported for each.
     """
 
     invocation: Invocation | None = None
     decision: CedarDecision | None = None
     constraints: ConstraintSet | None = None
     rejected: tuple[RejectedArgument, ...] = ()
+    budgets: tuple[BudgetUse, ...] = ()
 
 
 _SHAPE_RULES: Final = frozenset({"minimum", "maximum", "policy", "required", "has_default"})
@@ -886,7 +906,8 @@ class Explanation:
             when it was refused before one could be settled.
         determining_policies: The policies that decided the gate, by their ``@id``. Empty on
             a default deny, which means no policy matched.
-        engine_errors: Cedar's own errors, when a policy failed to evaluate. Present on an
+        engine_errors: Cedar's own errors, when a policy failed to evaluate, and the failure
+            of a budget counter store that could not be consulted. Present on an
             ``engine-error`` refusal and beside an allow that ``fail_mode="open"`` let
             through.
         proposed: The arguments as proposed, brought to the callable's declared types —
@@ -906,6 +927,12 @@ class Explanation:
             as an error payload describes it. ``None`` when the call was refused before its
             constraints were read, and empty when nothing is constrained.
         obligations: The obligations the determining policies attached.
+        budgets: Each declared budget the call would be counted against, as a small mapping:
+            the declaring ``policy``, the ``budget`` in words, its ``limit``, how much is
+            ``used`` and how much is ``left`` in the current window, what this call would
+            ``charge``, and whether that ``fits``. Read from the counter store and never
+            charged to it. The amounts of a budget that sums a sensitive argument are
+            replaced, and a usage the store could not report is ``None``.
         redacted: The name or dotted path of every value this explanation hid.
         error: The name of the exception a real call would raise, when refused.
         message: That exception's message, with each field error named for a validation
@@ -930,6 +957,7 @@ class Explanation:
     redacted: tuple[str, ...] = ()
     error: str | None = None
     message: str | None = None
+    budgets: tuple[Mapping[str, object], ...] = ()
 
     def render(self) -> str:
         """Render the explanation as a few lines of plain text.
@@ -974,6 +1002,19 @@ class Explanation:
             row("signature defaults", ", ".join(self.signature_defaults))
         if self.obligations:
             row("obligations", ", ".join(self.obligations))
+        if self.budgets:
+            lines.append("  budgets:")
+            for budget in self.budgets:
+                state = (
+                    "usage unknown"
+                    if budget.get("used") is None
+                    else f"{budget['used']} used, {budget['left']} left"
+                )
+                verdict = "" if budget.get("fits") else ", which does not fit"
+                lines.append(
+                    f"    {budget['policy']}: {budget['budget']}; {state}; "
+                    f"this call charges {budget['charge']}{verdict}"
+                )
         if self.constraints is None:
             row("may pass", "(not resolved: refused before the constraints were read)")
         elif not self.constraints:
@@ -1047,9 +1088,25 @@ class Governor:
             way of :func:`~sentrykit.context.establish` — but the admin surface needs to
             reach the store it is governing, and holding the wiring in one object beats a
             second process-global.
+        context_provider: The framework provider wired for this process, if one was.
+        counters: The counter store declared budgets are charged against. Required when
+            ``bundle`` declares a budget, and never defaulted: a counter kept in this process
+            is one of as many as there are workers, and each would allow the budget in full.
+
+    Raises:
+        ConfigurationError: If ``bundle`` declares a budget and ``counters`` is ``None``, or
+            if two policies in it declare a budget under one id.
     """
 
-    __slots__ = ("_audit", "_bundle", "_grants", "_policy", "_provider", "_settings")
+    __slots__ = (
+        "_audit",
+        "_bundle",
+        "_counters",
+        "_grants",
+        "_policy",
+        "_provider",
+        "_settings",
+    )
 
     def __init__(
         self,
@@ -1060,13 +1117,32 @@ class Governor:
         bundle: PolicyBundle | None = None,
         grants: GrantStore | None = None,
         context_provider: ContextProvider | None = None,
+        counters: CounterStore | None = None,
     ) -> None:
+        if bundle is not None and bundle.declares_budgets:
+            # Checked where a governor is built, which is every place a policy set starts
+            # deciding: the first wiring and each reload alike.
+            shared = bundle.shared_budget_ids()
+            if shared:
+                raise ConfigurationError(
+                    f"more than one policy declares a budget under @id({shared[0]!r}); a "
+                    "budget is counted under its policy's id, so two under one id would be "
+                    "charged to one counter"
+                )
+            if counters is None:
+                raise ConfigurationError(
+                    f"policy {bundle.budgets[0][0]!r} declares a budget and no counter store "
+                    "is wired; pass install(counters=...) or set SENTRYKIT_COUNTER_STORE. "
+                    "None is assumed, because a counter kept in each worker process would "
+                    "allow the budget once per worker"
+                )
         self._policy = policy
         self._settings = settings
         self._audit = audit
         self._bundle = bundle
         self._grants = grants
         self._provider = context_provider
+        self._counters = counters
 
     @property
     def policy(self) -> PolicyEngine:
@@ -1100,6 +1176,11 @@ class Governor:
         """
         return self._provider
 
+    @property
+    def counters(self) -> CounterStore | None:
+        """The counter store declared budgets are charged against, if one was wired."""
+        return self._counters
+
     def plan(
         self,
         spec: ArgumentSpec,
@@ -1114,7 +1195,8 @@ class Governor:
     ) -> Plan:
         """Decide an invocation without performing it.
 
-        Runs the gate, the argument filter, default injection and validation, in that order.
+        Runs the gate, the argument filter, default injection and validation, in that order,
+        and then charges the call against every budget the permitting policies declare.
 
         Args:
             spec: The target callable's argument spec.
@@ -1139,7 +1221,9 @@ class Governor:
                 the trail, indistinguishable from one that did. For the same reason a probe
                 the gate refuses publishes no deny envelope: a boundary counting the
                 decisions made while serving a request does not count it, and has no refusal
-                of a call nobody made to report.
+                of a call nobody made to report. And a probe spends nothing: a declared
+                budget is read, so the answer says whether the call would fit, and is never
+                charged.
 
         Returns:
             The decided plan.
@@ -1155,6 +1239,8 @@ class Governor:
                 default.
             ValidationFailed: If the final argument set does not satisfy the callable's
                 model.
+            BudgetExceeded: If a budget a permitting policy declares has no room for the
+                call. Nothing was spent.
         """
         return self._decide(
             spec,
@@ -1181,11 +1267,13 @@ class Governor:
     ) -> Explanation:
         """Say what :meth:`plan` would decide about a call, and why, without making it.
 
-        Runs the same pipeline on the same inputs, with three differences. Nothing is
+        Runs the same pipeline on the same inputs, with four differences. Nothing is
         written to the audit trail, because the call is not being made and a record of it
         would be a record of something that did not happen. The callable is never invoked.
-        And a refusal comes back as part of the answer rather than as an exception, so asking
-        why a call is refused does not itself have to be wrapped in a ``try``.
+        Nothing is charged to a budget: each one the call would be counted against is read,
+        and the answer says how much is left and whether the call would fit. And a refusal
+        comes back as part of the answer rather than as an exception, so asking why a call is
+        refused does not itself have to be wrapped in a ``try``.
 
         It also leaves no trace in the ambient state a real decision writes:
         :func:`~sentrykit.envelope.last_envelope` is what it was before, and a boundary that
@@ -1287,6 +1375,27 @@ class Governor:
                 update["reason"] = withhold_pattern(item.reason)
             rejected.append(item.model_copy(update=update) if update else item)
         defaults_applied = shown(plan.defaults_applied) if plan is not None else {}
+        budgets: list[dict[str, object]] = []
+        for use in plan.budgets if plan is not None else notes.budgets:
+            # A budget that sums a sensitive argument holds that argument's values: what
+            # this call would add is one, and the usage is a sum of others.
+            masked = use.budget.of is not None and use.budget.of in sensitive
+            if masked:
+                hidden.setdefault(str(use.budget.of))
+            left = use.remaining
+            budgets.append(
+                {
+                    "policy": use.policy,
+                    "budget": use.budget.describe(),
+                    "limit": decimal_text(use.budget.limit),
+                    "used": (
+                        None if use.used is None else REDACTED if masked else decimal_text(use.used)
+                    ),
+                    "left": None if left is None else REDACTED if masked else decimal_text(left),
+                    "charge": REDACTED if masked else decimal_text(use.amount),
+                    "fits": use.fits,
+                }
+            )
         constraints: dict[str, dict[str, object]] | None = None
         if notes.constraints is not None:
             constraints = {
@@ -1316,6 +1425,7 @@ class Governor:
             redacted=tuple(hidden),
             error=type(refusal).__name__ if refusal is not None else None,
             message=_refusal_message(refusal, sensitive) if refusal is not None else None,
+            budgets=tuple(budgets),
         )
 
     def _decide(
@@ -1432,6 +1542,7 @@ class Governor:
         if notes is not None:
             notes.decision = decision
         rejected: tuple[RejectedArgument, ...] = ()
+        met: tuple[BudgetUse, ...] = ()
         try:
             self._gate(
                 decision, settings, action, resource, principal, context, env, publish=record
@@ -1521,6 +1632,54 @@ class Governor:
 
             processed = spec.validate(arguments)
             self._hold_validated(processed, (granted, *ceilings), context)
+
+            # Last, and only where a permitting policy declares a budget. Everything above
+            # has allowed the call and settled the values it will run on, so what is counted
+            # is what will happen -- and a call some other rule refuses has spent nothing.
+            declared = self._budgets(decision)
+            if declared:
+                met = self._metered(declared, invocation, spec, processed, context)
+                try:
+                    met = self._counted(met, invocation, charge=record)
+                except Exception as failure:
+                    # Deliberately broad: a counter store is third-party code, and whatever
+                    # it raises means the same thing here -- the budget could not be
+                    # consulted. That is an engine failure beside a permit, which is what
+                    # ``fail_mode`` arbitrates.
+                    decision = self._counter_failure(decision, failure, settings, context)
+                    if notes is not None:
+                        notes.decision = decision
+                    if settings.fail_mode == "closed":
+                        self._refuse(
+                            decision,
+                            settings,
+                            action,
+                            resource,
+                            principal,
+                            env,
+                            invocation_id=invocation_id,
+                            reason=(
+                                "The budget counter store failed; refused under fail_mode=closed"
+                            ),
+                            engine_errors=list(decision.errors),
+                            publish=record,
+                        )
+                    if record:
+                        met = tuple(replace(use, status="not-charged") for use in met)
+                if notes is not None:
+                    notes.budgets = met
+                exhausted = tuple(use for use in met if use.status == "exhausted")
+                if exhausted:
+                    _LOGGER.info(
+                        "A declared budget has no room for the call",
+                        extra={**context, "policies": [use.policy for use in exhausted]},
+                    )
+                    raise BudgetExceeded(
+                        str(action),
+                        str(resource),
+                        _retry_after(exhausted, _moment(invocation)),
+                        [_budget_detail(use) for use in exhausted],
+                    )
         except SentrykitError as exc:
             exc.verbosity = settings.verbosity
             if settings.redaction:
@@ -1530,7 +1689,20 @@ class Governor:
             if notes is not None:
                 notes.rejected = rejected
             if record:
-                self._audit_refusal(invocation, decision, spec, exc, settings, rejected=rejected)
+                self._audit_refusal(
+                    invocation,
+                    decision,
+                    spec,
+                    exc,
+                    settings,
+                    rejected=rejected,
+                    # The budgets with no room, on the refusal they caused and on no other.
+                    budgets=(
+                        tuple(use for use in met if use.status == "exhausted")
+                        if isinstance(exc, BudgetExceeded)
+                        else ()
+                    ),
+                )
             raise
 
         trace: dict[str, object] = {}
@@ -1565,8 +1737,12 @@ class Governor:
             obligations=obligations,
             trace=trace,
             probe=not record,
+            budgets=met,
         )
         if record:
+            # After the charge, deliberately. If the record cannot be written and the trail
+            # is strict, the call is refused and the budget stays spent: there is no refund,
+            # and counting a call that did not happen is the safe way to be wrong.
             self._audit_decision(plan)
         return plan
 
@@ -1611,6 +1787,8 @@ class Governor:
         not apply — the call would proceed on some other permit without the bound, at
         exactly the moment the engine is least trustworthy. A governor over a bundle that
         declares any ceiling therefore refuses an engine failure under either fail mode.
+        A budget binds the same way and gets the same answer: one whose permit failed to
+        evaluate would not be charged while the call went ahead on another permit.
 
         Args:
             decision: What Cedar returned.
@@ -1638,12 +1816,18 @@ class Governor:
                 },
             )
             declares_ceilings = self._bundle is not None and self._bundle.declares_ceilings
+            declares_budgets = self._bundle is not None and self._bundle.declares_budgets
             if not decision.allowed:
                 reason = "Authorization engine failed and no policy permitted the call"
             elif declares_ceilings:
                 reason = (
                     "Authorization engine failed and the policy set declares argument "
                     "ceilings, which a failed decision cannot resolve"
+                )
+            elif declares_budgets:
+                reason = (
+                    "Authorization engine failed and the policy set declares budgets, "
+                    "which a failed decision cannot resolve"
                 )
             elif settings.fail_mode == "closed":
                 reason = "Authorization engine failed; refused under fail_mode=closed"
@@ -1999,6 +2183,202 @@ class Governor:
             decision.determining_policies, cedar_ids=decision.determining_ids or None
         )
 
+    def _budgets(self, decision: CedarDecision) -> tuple[tuple[str, Budget], ...]:
+        """The budgets declared by the policies that permitted this call.
+
+        Empty for a governor wired without a bundle, for the reason :meth:`_ceilings` is: a
+        bare :class:`~sentrykit.cedar.PolicyEngine` carries policy text and not the
+        annotation index a budget is read out of.
+
+        Args:
+            decision: The Cedar decision, whose determining policies name the declarants.
+
+        Returns:
+            One ``(policy id, budget)`` pair per contributing policy, in the order Cedar
+            reported them.
+        """
+        if self._bundle is None:
+            return ()
+        return self._bundle.budgets_for(
+            decision.determining_policies, cedar_ids=decision.determining_ids or None
+        )
+
+    @staticmethod
+    def _metered(
+        declared: Sequence[tuple[str, Budget]],
+        invocation: Invocation,
+        spec: ArgumentSpec,
+        processed: Mapping[str, object],
+        context: Mapping[str, object],
+    ) -> tuple[BudgetUse, ...]:
+        """Work out what one call would spend against each budget that applies to it.
+
+        A budget that counts calls is charged one. A budget that sums an argument is charged
+        the value the callable is about to receive for it: the decided value where sentrykit
+        passes one, and the callable's own signature default where it passes none and Python
+        will fill the slot. Nothing is read from the proposal, so a value that was rejected
+        and replaced is never the one counted.
+
+        Args:
+            declared: The budgets the permitting policies declare, by policy id.
+            invocation: The invocation, read for the moment it is decided at.
+            spec: The target callable's argument spec, read for its signature defaults.
+            processed: The validated arguments, as they will be passed.
+            context: Log context for the operational channel.
+
+        Returns:
+            One entry per budget, with its window and amount settled and nothing read from
+            the counter store yet.
+
+        Raises:
+            ArgumentRejected: If a metered argument has no value the call will run on, or a
+                value that is not a finite number of zero or more. A call that cannot be
+                counted is not let through uncounted, and a negative amount would add room.
+        """
+        now = _moment(invocation)
+        uses: list[BudgetUse] = []
+        for policy_id, budget in declared:
+            value: object = None
+            amount = Decimal(1)
+            if budget.of is not None:
+                value = _received(spec, processed, budget.of)
+                metered = None if value is _UNSET else amount_of(value)
+                if metered is None:
+                    if budget.of not in spec.parameters and not spec.accepts_var_keyword:
+                        # The operator's mistake, which the refusal alone does not name: the
+                        # budget sums an argument this callable has no parameter for, so
+                        # every call the policy permits is refused.
+                        _LOGGER.error(
+                            "A budget meters an argument the callable does not accept",
+                            extra={
+                                **context,
+                                "argument": budget.of,
+                                "callable": spec.name,
+                                "policy": policy_id,
+                            },
+                        )
+                    _LOGGER.info(
+                        "A metered argument cannot be counted against its budget",
+                        extra={**context, "argument": budget.of, "policy": policy_id},
+                    )
+                    raise ArgumentRejected(
+                        budget.of,
+                        (
+                            "a budget meters this argument and the call has no value for it"
+                            if value is _UNSET
+                            else "a budget meters this argument, so it must be a finite "
+                            "number that is not negative"
+                        ),
+                        policy_id,
+                    )
+                amount = metered
+            uses.append(
+                BudgetUse(
+                    policy=policy_id,
+                    budget=budget,
+                    window_start=budget.window_start(now),
+                    amount=amount,
+                    value=value,
+                )
+            )
+        return tuple(uses)
+
+    def _counted(
+        self, met: Sequence[BudgetUse], invocation: Invocation, *, charge: bool
+    ) -> tuple[BudgetUse, ...]:
+        """Put one call's budgets to the counter store: charge them, or only read them.
+
+        A call that is being made is charged, all of its budgets in one atomic step, so that
+        either every one is spent or none is. A probe and an explanation only read, and are
+        answered from the usage as it stands.
+
+        Args:
+            met: The budgets the call meets, with their amounts settled.
+            invocation: The invocation, read for the principal and the moment.
+            charge: Whether to spend. False for a probe.
+
+        Returns:
+            The same budgets with what the store reported: ``charged`` with the usage after
+            the call, or ``available`` or ``exhausted`` with the usage as it stood.
+
+        Raises:
+            Exception: Whatever the counter store raised, or a complaint about an answer of
+                the wrong shape. The caller treats either as an engine failure.
+        """
+        counters = self._counters
+        if counters is None:  # pragma: no cover - refused when the governor was built
+            raise ConfigurationError("a budget is declared and no counter store is wired")
+        principal = str(invocation.principal.uid)
+        lines = [use.charge(principal) for use in met]
+        refused = False
+        if charge:
+            result = counters.charge(lines, now=_moment(invocation))
+            reported = _usage(result.usage, len(lines))
+            if result.charged:
+                return tuple(
+                    replace(use, status="charged", used=used)
+                    for use, used in zip(met, reported, strict=True)
+                )
+            refused = True
+        else:
+            reported = _usage(counters.usage(lines), len(lines))
+        counted = tuple(
+            replace(
+                use,
+                used=used,
+                status="available" if spend(used, use.amount) <= use.budget.limit else "exhausted",
+            )
+            for use, used in zip(met, reported, strict=True)
+        )
+        if refused and not any(use.status == "exhausted" for use in counted):
+            # The store said no and its figures do not say why. Its verdict is the one that
+            # was made atomically, so it stands: nothing was spent and the call is refused.
+            counted = tuple(replace(use, status="exhausted") for use in counted)
+        return counted
+
+    def _counter_failure(
+        self,
+        decision: CedarDecision,
+        failure: Exception,
+        settings: Settings,
+        context: Mapping[str, object],
+    ) -> CedarDecision:
+        """Report a counter store that could not be consulted, and put it on the decision.
+
+        The failure joins the decision's errors, which is where an engine failure beside a
+        permit already lives: it reaches the audit record, the debug trace and an
+        explanation by the path a failed policy does.
+
+        The exception's type is recorded and its message is not. A message is the store's to
+        word, and it is free to quote what it was asked to count.
+
+        Args:
+            decision: What Cedar returned.
+            failure: What the counter store raised.
+            settings: The effective settings for this action.
+            context: Log context for the operational channel.
+
+        Returns:
+            The decision, with the failure among its errors.
+        """
+        store = getattr(self._counters, "name", "unknown")
+        _LOGGER.error(
+            "The budget counter store failed",
+            extra={
+                **context,
+                "store": store,
+                "error": type(failure).__name__,
+                "fail_mode": settings.fail_mode,
+            },
+        )
+        return replace(
+            decision,
+            errors=(
+                *decision.errors,
+                f"budget counter store {store!r} failed: {type(failure).__name__}",
+            ),
+        )
+
     def _obligations(self, decision: CedarDecision, *, allowed: bool) -> tuple[str, ...]:
         """Read the obligations the determining policies attached to this decision.
 
@@ -2068,6 +2448,7 @@ class Governor:
                 argument_types=self._argument_types(plan.spec),
                 scope=plan.settings.audit_scope,
                 detail=plan.settings.audit_detail,
+                budgets=plan.budgets,
             )
         )
 
@@ -2080,6 +2461,7 @@ class Governor:
         settings: Settings,
         *,
         rejected: tuple[RejectedArgument, ...] = (),
+        budgets: tuple[BudgetUse, ...] = (),
     ) -> None:
         """Record a decision that refused the call.
 
@@ -2114,6 +2496,7 @@ class Governor:
                     argument=getattr(error, "name", None),
                     scope=settings.audit_scope,
                     detail=settings.audit_detail,
+                    budgets=budgets,
                 )
             )
         except ConfigurationError as misconfigured:
@@ -2372,6 +2755,7 @@ def install(
     audit_sink: str | AuditSink | Sequence[str | AuditSink] | None = None,
     context_provider: str | ContextProvider | None = None,
     masker: Masker | None = None,
+    counters: str | CounterStore | None = None,
 ) -> Governor:
     """Wire a governor and make it the process default.
 
@@ -2405,14 +2789,20 @@ def install(
             could guess which framework an incoming request belongs to.
         masker: How sensitive values are masked before an audit write. Defaults to one built
             from the settings.
+        counters: One DSN (``"sqlite://./var/counters.db"``) or an already-built counter
+            store, which declared budgets are charged against. Defaults to
+            ``SENTRYKIT_COUNTER_STORE``. Exactly one, and never a sequence: a call is charged
+            against every budget that applies or against none, which cannot be promised
+            across two stores. Needed only where a policy declares a budget, and required
+            there.
 
     Returns:
         The installed governor.
 
     Raises:
         ConfigurationError: If neither or both of ``policies``/``policy_source`` were given,
-            if a DSN names an unknown backend, or if the policies, entities or schema fail to
-            parse.
+            if a DSN names an unknown backend, if the policies, entities or schema fail to
+            parse, or if a policy declares a budget and no counter store was configured.
     """
     if (policies is None) == (policy_source is None):
         raise ConfigurationError(
@@ -2451,6 +2841,9 @@ def install(
     provider = _as_backend(
         context_provider, build_context_provider, ContextProvider, "context provider"
     )
+    counter_store = _as_backend(counters, build_counter_store, CounterStore, "counter store")
+    if counter_store is None and effective.counter_store:
+        counter_store = build_counter_store(effective.counter_store)
     governor = Governor(
         bundle.engine(),
         settings,
@@ -2458,6 +2851,7 @@ def install(
         bundle=bundle,
         grants=store,
         context_provider=provider,
+        counters=counter_store,
     )
     set_governor(governor)
     _LOGGER.debug(
@@ -2468,6 +2862,7 @@ def install(
             "policy_set_hash": bundle.bundle_hash,
             "audited": trail.enabled,
             "context_provider": provider.name if provider is not None else None,
+            "counters": getattr(counter_store, "name", None),
         },
     )
     return governor
@@ -2509,9 +2904,124 @@ def _as_backend(
         raise ConfigurationError(
             f"the {label} passed to install() does not satisfy the {protocol.__name__} protocol"
         )
-    # ``Configured`` widens to ``object`` so that one normalization path serves all four
-    # extension points; the isinstance above is the check the cast stands on.
+    # ``Configured`` widens to ``object`` so that one normalization path serves every
+    # extension point; the isinstance above is the check the cast stands on.
     return cast("_B", configured)
+
+
+def _moment(invocation: Invocation) -> datetime:
+    """The moment a call is counted at: the request's own ``now``.
+
+    The clock a budget's window is read from is the one the decision used, so a record's
+    timestamp, a policy's ``context.now`` and the window a call was charged to all agree. An
+    environment that carries ``now`` as epoch seconds is read as such; one that carries
+    something that is not a time falls back to the wall clock.
+
+    Args:
+        invocation: The invocation being decided.
+
+    Returns:
+        The moment, timezone-aware.
+    """
+    established = invocation.environment.get("now")
+    if isinstance(established, datetime):
+        return established if established.tzinfo is not None else established.replace(tzinfo=UTC)
+    if (
+        isinstance(established, int | float)
+        and not isinstance(established, bool)
+        and math.isfinite(established)
+    ):
+        try:
+            return datetime.fromtimestamp(established, UTC)
+        except (OverflowError, OSError, ValueError):
+            pass
+    return datetime.now(UTC)
+
+
+def _received(spec: ArgumentSpec, processed: Mapping[str, object], name: str) -> object:
+    """The value a callable is about to receive for one parameter, or :data:`_UNSET`.
+
+    Args:
+        spec: The target callable's argument spec.
+        processed: The validated arguments sentrykit passes.
+        name: The parameter.
+
+    Returns:
+        The decided value where there is one; otherwise the callable's own signature default,
+        which is what Python fills an unpassed parameter with; otherwise :data:`_UNSET`. A
+        parameter the framework supplies is never read: nobody proposed it and no rule sees
+        it.
+    """
+    if name in processed:
+        return processed[name]
+    if name in spec.injected:
+        return _UNSET
+    parameter = spec.signature.parameters.get(name)
+    # ``*args`` and ``**kwargs`` carry no default, so they fall out here with the rest.
+    if parameter is None or parameter.default is inspect.Parameter.empty:
+        return _UNSET
+    return parameter.default
+
+
+def _usage(reported: Sequence[object], expected: int) -> tuple[Decimal, ...]:
+    """Read the usage figures a counter store answered with, refusing a malformed answer.
+
+    Args:
+        reported: What the store returned, one figure per charge.
+        expected: How many charges it was given.
+
+    Returns:
+        The figures as exact decimals.
+
+    Raises:
+        ValueError: If there are not as many figures as charges, or one is not a finite
+            number of zero or more. A store's answer decides whether a call fits, so one
+            that cannot be read is a failure and never "nothing spent".
+    """
+    if len(reported) != expected:
+        raise ValueError("the counter store did not report one usage for each budget")
+    figures: list[Decimal] = []
+    for value in reported:
+        figure = amount_of(value)
+        if figure is None:
+            raise ValueError("the counter store reported a usage that is not a number")
+        figures.append(figure)
+    return tuple(figures)
+
+
+def _retry_after(exhausted: Sequence[BudgetUse], now: datetime) -> int:
+    """Whole seconds until every budget with no room has begun a new window.
+
+    Args:
+        exhausted: The budgets that refused the call.
+        now: The moment the call was decided at.
+
+    Returns:
+        The wait, rounded up, and at least one second.
+    """
+    latest = max(use.resets_at for use in exhausted)
+    return max(1, math.ceil(latest - now.timestamp()))
+
+
+def _budget_detail(use: BudgetUse) -> dict[str, object]:
+    """Describe one exhausted budget for the refusal, without its usage.
+
+    Args:
+        use: The budget that refused the call.
+
+    Returns:
+        The declaring policy, the limit, the window in seconds, the scope, and the argument
+        summed where there is one.
+    """
+    detail: dict[str, object] = {
+        "policy": use.policy,
+        "limit": decimal_text(use.budget.limit),
+        "per": use.budget.per,
+        "scope": use.budget.scope,
+    }
+    if use.budget.of is not None:
+        detail["of"] = use.budget.of
+    return detail
 
 
 def set_governor(governor: Governor | None) -> None:
