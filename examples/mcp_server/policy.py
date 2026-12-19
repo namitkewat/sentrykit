@@ -7,9 +7,9 @@ visible in the file layout rather than only in prose:
   :class:`~sentrykit.stores.filesystem.FilesystemPolicySource`. Nothing at runtime rewrites
   them. One of them declares an **argument ceiling** in a `@constraints` annotation, so the
   reviewed file states the maximum anybody may pass.
-* :func:`build_grants` seeds *data*. Who holds which role, which team they are on, and which
-  argument values each principal may pass — the only half an admin surface is ever allowed to
-  mutate.
+* :func:`build_grants` seeds *data*. Who holds which role, which team they are on, which
+  project each order on the desk belongs to, and which argument values each principal may
+  pass — the only half an admin surface is ever allowed to mutate.
 
 Nothing here mentions MCP, or a model, or a tool. The same policy files and the same grants
 govern an HTTP service and a background job without a line changing; what the agent boundary
@@ -21,8 +21,13 @@ Run the whole thing with `pixi run -e agent run-mcp`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Final
 
+from sqlalchemy import select
+
+from examples import desk
 from sentrykit import ArgumentConstraint, Entity, EntityRef, GrantSpec
 from sentrykit.stores.memory import InMemoryGrantStore
 
@@ -36,6 +41,45 @@ The files are the source. This constant exists so a reader, a report or a test c
 policy without opening a directory, and it is deliberately *derived* rather than a second copy
 that could drift from what the server actually loads.
 """
+
+PROJECT_OF_REGION: Final[Mapping[str, str]] = {
+    "eu": "orders-eu",
+    "uk": "orders-eu",
+    "us": "orders-us",
+}
+"""Which project holds the orders booked in each of the desk's regions.
+
+``Division::"emea"`` covers the EU and the UK, so both regions' orders sit in its project and
+the US orders sit in the other. This table is the whole rule: :func:`order_entities` turns it
+into one parent edge per order, and the reviewed policies never learn that regions exist.
+"""
+
+
+def order_entities() -> tuple[Entity, ...]:
+    """Place every order on the desk in the project that holds it.
+
+    ``read_order`` is decided against the order a call names, so each order has to be something
+    Cedar can find: one ``Order`` entity per row, whose single parent is the project
+    :data:`PROJECT_OF_REGION` gives its region. That edge is what ``resource in
+    Project::"orders-eu"`` walks, and it is data in the same sense a role grant is — read out of
+    the system of record, never written into a policy.
+
+    An id with no entity here is in no project, so no permit reaches it and reading it is
+    refused exactly as an order in somebody else's project is. A caller cannot tell an order
+    they may not read from one that does not exist.
+
+    Returns:
+        One entity per order the desk holds, lowest id first.
+    """
+    desk.ensure_desk()
+    with desk.session_scope() as session:
+        rows = session.execute(select(desk.Order.id, desk.Order.region).order_by(desk.Order.id))
+        placed = [(order_id, PROJECT_OF_REGION.get(region)) for order_id, region in rows]
+    return tuple(
+        Entity(EntityRef("Order", order_id), parents=(EntityRef("Project", project),))
+        for order_id, project in placed
+        if project is not None
+    )
 
 
 def build_grants(*, severed: bool = False) -> InMemoryGrantStore:
@@ -51,15 +95,21 @@ def build_grants(*, severed: bool = False) -> InMemoryGrantStore:
             the authorization.
 
     Returns:
-        A store holding the multi-hop graph and three principals: ``alice`` as ``support`` on
-        ``eu-support``, ``bob`` as ``auditor`` on ``us-support``, and ``dana`` as ``admin`` on
-        ``eu-support``.
+        A store holding the multi-hop graph, every order on the desk under its project, and
+        three principals: ``alice`` as ``support`` on ``eu-support``, ``bob`` as ``auditor`` on
+        ``us-support``, and ``dana`` as ``admin`` on ``eu-support``.
     """
     store = InMemoryGrantStore()
 
     # The nodes a parent edge points *at* have to exist for Cedar to resolve ``principal in
     # Project::"orders-eu"`` through them, and the resources have to exist to be named by
-    # ``resource ==`` and matched by ``resource in``.
+    # ``resource ==`` and matched by ``resource in``. The two chains meet at a project:
+    #
+    #     User::"alice" -> Team::"eu-support" -> Division::"emea" -> Project::"orders-eu"
+    #     Order::"ord-0003"                                       -> Project::"orders-eu"
+    #
+    #     User::"bob"   -> Team::"us-support" -> Division::"amer" -> Project::"orders-us"
+    #     Order::"ord-0001"                                       -> Project::"orders-us"
     graph: tuple[Entity, ...] = (
         Entity(EntityRef("Tool", "orders")),
         Entity(EntityRef("Tool", "refunds")),
@@ -80,9 +130,10 @@ def build_grants(*, severed: bool = False) -> InMemoryGrantStore:
             parents=() if severed else (EntityRef("Division", "emea"),),
         ),
         Entity(EntityRef("Team", "us-support"), parents=(EntityRef("Division", "amer"),)),
-        Entity(EntityRef("Order", "ord-0003"), parents=(EntityRef("Project", "orders-eu"),)),
     )
-    for entity in graph:
+    # The resource end of both chains: one entity per order, each under its own project. Which
+    # order a read is about is whatever the call names, so all of them have to be here.
+    for entity in (*graph, *order_entities()):
         store.add_entity(entity)
 
     _grant_alice(store)
@@ -181,7 +232,8 @@ def _grant_bob(store: InMemoryGrantStore) -> None:
     bob = EntityRef("User", "bob")
     store.grant(GrantSpec(principal=bob, kind="role", subject="auditor"))
     # Bob's chain is exactly as long as alice's. It simply lands on the other project, which
-    # is why he is refused ``Order::"ord-0003"`` without any policy naming him.
+    # is why he reads ``Order::"ord-0001"`` and is refused ``Order::"ord-0003"`` without any
+    # policy naming him, and why alice's answers to the same two calls are the other way round.
     store.grant(GrantSpec(principal=bob, kind="parent", subject='Team::"us-support"'))
     # deny-set + default. A deny-set names what is out; everything else is in. ``xml`` is
     # rejected and ``csv`` refills the gap, so the export still happens — in a format bob is

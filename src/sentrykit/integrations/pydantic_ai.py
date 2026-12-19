@@ -7,7 +7,7 @@ running on behalf of:
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
-from sentrykit.decorator import protect
+from sentrykit import EntityRef, protect
 from sentrykit.integrations.pydantic_ai import governed_tool
 
 
@@ -19,8 +19,11 @@ class Caller:
 agent = Agent("...", deps_type=Caller)
 
 
-@governed_tool(agent, action="order.read", resource='Order::"o-1"')
-@protect(action="order.read", resource='Order::"o-1"')
+@governed_tool(agent)
+@protect(
+    action="order.read",
+    resource=lambda arguments: EntityRef("Order", arguments["order_id"]),
+)
 def read_order(order_id: str, limit: int = 10) -> dict[str, object]:
     \"\"\"Read an order.\"\"\"
     ...
@@ -102,8 +105,10 @@ from typing import Any, Final, Literal
 
 from pydantic_ai import Agent, RunContext, ToolDefinition, ToolReturn
 
+from sentrykit.cedar import EntityRef
 from sentrykit.context import Channel, Principal
 from sentrykit.decorator import protect, protected_meta
+from sentrykit.engine import ResourceResolver
 from sentrykit.envelope import current_recorder, last_envelope, narrowing_guidance
 from sentrykit.errors import ConfigurationError, SentrykitError
 from sentrykit.integrations.base import (
@@ -687,7 +692,7 @@ def governed_tool(
     agent: Agent[Any, Any],
     *,
     action: str | None = None,
-    resource: str | None = None,
+    resource: str | EntityRef | ResourceResolver | None = None,
     provider: PydanticAIProvider | None = None,
     name: str | None = None,
     description: str | None = None,

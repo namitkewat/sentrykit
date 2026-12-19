@@ -37,8 +37,12 @@ it does not hold comes back as ``None``, and a *write* against one raises. These
 that judgement rather than overruling it — a ``None`` is reported as ``found: False`` and the
 raise is left to propagate — and at this boundary that is worth being deliberate about. mcp
 turns any exception out of a tool body into an error result, which is the same shape a refusal
-has, so converting "there is no such order" into one would blur the single distinction a model
+has, so converting "there is no such row" into one would blur the single distinction a model
 most needs: policy said no, versus nothing is there.
+
+:func:`read_order` is where the two meet, and the gate answers first. It is decided against the
+order the call names, and an id the desk does not hold belongs to no project, so the read is
+refused before the body is asked anything.
 
 ## Where a Python default belongs, and where it does not
 
@@ -62,10 +66,11 @@ Run the whole thing with `pixi run -e agent run-mcp`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 from examples import desk
-from sentrykit import current_principal, protect
+from sentrykit import EntityRef, current_principal, protect
 
 # The desk is reached through the module rather than by importing its functions, for one
 # concrete reason: it exports ``approve_refund`` too, and a bare import of that name would be
@@ -193,21 +198,44 @@ def search_orders(region: str, limit: int, status: str = "open") -> dict[str, ob
     }
 
 
-# The relationship tool. Nothing in this signature, in this body, or in the policy that
-# authorizes it mentions a team or a division. Alice reaches it over four hops and Cedar walks
-# every one of them; bob's chain is exactly as long and lands on the other project.
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    """The resource a read is decided against: the order the call asked for.
+
+    Not a fixed order. Authorizing ``Order::"ord-0003"`` and then reading whichever id the
+    caller sent would check one order and serve another.
+
+    A reference and never text, so what the model wrote supplies the id and cannot supply the
+    type. A call that names no order raises ``KeyError`` here, which the engine reports as
+    ``DefaultUnavailable`` for ``order_id``: nothing can be decided about an order nobody named.
+
+    Args:
+        arguments: The proposed arguments, as the callable would receive them.
+
+    Returns:
+        The ``Order`` entity for the proposed ``order_id``.
+    """
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+# The relationship tool, decided per order. ``resource=`` is a function of the call's arguments,
+# so each call is authorized against the order it names and never against one fixed order.
+# Nothing in this signature, in this body, or in the policies that authorize it mentions a team
+# or a division: alice reaches ``Project::"orders-eu"`` over three hops, bob reaches
+# ``Project::"orders-us"`` over three of his own, every order hangs off one of the two, and
+# Cedar walks all of it.
 #
-# Watch in the envelope: ``resource`` is ``Order::"ord-0003"`` for both principals and ``decision``
-# differs. At ``debug`` verbosity, alice's ``determining_policies`` names
-# ``project-members-may-read-project-orders`` — a policy that mentions neither of them.
-# One fixed order, on purpose, and it is a simplification worth naming. This tool is authorized
-# against ``Order::"ord-0003"`` whatever ``order_id`` it is then called with, because a tool
-# manifest is filtered by asking "would this be refused" before any argument exists -- and a
-# resource that depends on an argument cannot be asked about yet. A real tool that takes an id
-# has to be decided against *that* id: pass ``resource=`` a function of the arguments, as the
-# web examples' ``read_order`` does. Such a tool is then always listed, and each call is
-# decided on the order it names. Copy that shape, not this one.
-@protect(action='Action::"orders.read"', resource='Order::"ord-0003"')
+# This tool is in every signed-in principal's manifest, and that follows from the same fact. A
+# manifest is filtered by asking "would this be refused" before any argument exists, and a
+# resource that depends on an argument cannot be asked about yet -- bob may read ``ord-0001``
+# and may not read ``ord-0003``, so neither "show it" nor "hide it" could be decided for him in
+# advance. It is listed, and the dispatch decides.
+#
+# Watch in the envelope: ``resource`` is the order that was asked for, on an allow and on a
+# refusal alike. ``Order::"ord-0003"`` is an allow for alice and a deny for bob;
+# ``Order::"ord-0001"`` is the other way round. At ``debug`` verbosity alice's
+# ``determining_policies`` names ``project-members-may-read-project-orders`` -- a policy that
+# mentions neither of them.
+@protect(action='Action::"orders.read"', resource=_the_order_named)
 def read_order(order_id: str) -> dict[str, object]:
     """Read one order.
 
@@ -216,9 +244,10 @@ def read_order(order_id: str) -> dict[str, object]:
 
     Returns:
         The order with its customer, its shipping address, its priced lines and its shipment,
-        beside ``found: True``. ``shipment`` is ``null`` for an order not yet dispatched. An id
-        the desk does not hold comes back as ``found: False`` and nothing else — a miss the
-        desk itself answers rather than raises, reported here as what it is.
+        beside ``found: True``. ``shipment`` is ``null`` for an order not yet dispatched. An
+        order whose row has gone from the desk since the graph was seeded comes back as
+        ``found: False`` and nothing else — a miss the desk itself answers rather than raises,
+        reported here as what it is.
     """
     order = desk.order_detail(order_id)
     if order is None:
@@ -279,8 +308,8 @@ def export_orders(fmt: str, scope: str = "open") -> dict[str, object]:
 #
 # Watch in the envelope: both refusals are ``forbid``s, so both are NAMED in
 # ``determining_policies`` at ``debug``. A refusal that names nothing is the other shape
-# entirely: bob on ``orders.read`` or ``orders.search``, where no permit reaches him and the
-# request falls through to Cedar's default deny.
+# entirely: bob on ``orders.search``, or on an order outside his project, where no permit
+# reaches the request and it falls through to Cedar's default deny.
 @protect(action='Action::"refunds.issue"', resource='Tool::"refunds"')
 def issue_refund(order_id: str, amount: int, region: str) -> dict[str, object]:
     """Issue a refund against one order.

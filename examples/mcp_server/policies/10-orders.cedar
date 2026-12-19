@@ -75,6 +75,18 @@ permit (
   resource in Project::"orders-eu"
 );
 
+// The same rule for the other project. `read_order` is decided against the order each call
+// names, so between them these two permits make the answer depend on WHICH order was asked
+// for: bob's chain ends at `Project::"orders-us"`, so he reads the orders there and is refused
+// the ones above, and alice's answers to the same calls are the other way round. Neither
+// permit names either of them.
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
+);
+
 // The bare-`@protect` callable. sentrykit derived this action id from the callable's import
 // path, which is why it reads like one -- substitute your own app's module path. An explicit
 // `action=` is what you want as soon as the policy outlives the module layout, because moving

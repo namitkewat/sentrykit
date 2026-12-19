@@ -7,8 +7,9 @@ The split is policies-as-code, grants-as-data in miniature, and here it is liter
 *logic* is `.cedar` text on disk under `policies/`, loaded by
 :class:`~sentrykit.stores.filesystem.FilesystemPolicySource` — files a reviewer reads in a pull
 request and nothing rewrites at runtime. :func:`build_grants` seeds *data*: who holds which
-role, which team they belong to, and which argument values each principal may pass. Only that
-second half is ever an admin surface's to mutate.
+role, which team they belong to, which project each order on the desk sits in, and which
+argument values each principal may pass. Only that second half is ever an admin surface's to
+mutate.
 
 Read it and notice what is **missing**: there is no agent, no bot, no service account, and no
 ``delegated_by`` anywhere. That absence is the point. An agent acting for alice *is* alice as
@@ -20,8 +21,13 @@ these files are byte-for-byte the kind of policy a web app ships.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Final
 
+from sqlalchemy import select
+
+from examples import desk
 from sentrykit import ArgumentConstraint, Entity, EntityRef, GrantSpec
 from sentrykit.stores.memory import InMemoryGrantStore
 
@@ -35,6 +41,44 @@ The numeric filename prefixes order this concatenation and Cedar's positional nu
 carry no meaning of their own, and a flat ``policies.cedar`` would behave identically.
 """
 
+PROJECT_OF_REGION: Final[Mapping[str, str]] = {
+    "eu": "orders-eu",
+    "uk": "orders-eu",
+    "us": "orders-us",
+}
+"""Which project holds the orders booked in each of the desk's regions.
+
+``Division::"emea"`` covers the EU and the UK, so both regions' orders sit in its project and
+the US orders sit in the other. The reviewed policies name projects and never regions; this
+table is the only place the two are related.
+"""
+
+
+def order_entities() -> tuple[Entity, ...]:
+    """Give every order on the desk an entity, under the project that holds it.
+
+    ``read_order`` is authorized against the order a call names, so each order has to be a node
+    Cedar can find, with the one parent edge ``resource in Project::"orders-eu"`` walks. The
+    edges are read out of the desk through :data:`PROJECT_OF_REGION` — data, in the same sense
+    a role grant is, and never text in a policy.
+
+    An id with no entity here is in no project. No permit reaches it, so a read of it is refused
+    in the same words as a read of somebody else's order, and a refusal does not say whether
+    the order exists.
+
+    Returns:
+        One entity per order the desk holds, lowest id first.
+    """
+    desk.ensure_desk()
+    with desk.session_scope() as session:
+        rows = session.execute(select(desk.Order.id, desk.Order.region).order_by(desk.Order.id))
+        placed = [(order_id, PROJECT_OF_REGION.get(region)) for order_id, region in rows]
+    return tuple(
+        Entity(EntityRef("Order", order_id), parents=(EntityRef("Project", project),))
+        for order_id, project in placed
+        if project is not None
+    )
+
 
 def build_grants() -> InMemoryGrantStore:
     """Seed a fresh grant store with the example's entity graph, roles and argument rules.
@@ -42,8 +86,9 @@ def build_grants() -> InMemoryGrantStore:
     Fresh on every call so two agents in one process (or two tests) never share mutable state.
 
     Returns:
-        A store holding the stable entities the parent edges point at, the three principals,
-        and every argument constraint the demonstration exercises.
+        A store holding the stable entities the parent edges point at, every order on the desk
+        under its project, the three principals, and every argument constraint the
+        demonstration exercises.
     """
     store = InMemoryGrantStore()
 
@@ -64,9 +109,11 @@ def build_grants() -> InMemoryGrantStore:
         Entity(EntityRef("Division", "amer"), parents=(EntityRef("Project", "orders-us"),)),
         Entity(EntityRef("Team", "eu-support"), parents=(EntityRef("Division", "emea"),)),
         Entity(EntityRef("Team", "us-support"), parents=(EntityRef("Division", "amer"),)),
-        # The resource end of the same chain. Reading ord-0003 is a question about two walks
-        # meeting at Project::"orders-eu", not about an access list on the order.
-        Entity(EntityRef("Order", "ord-0003"), parents=(EntityRef("Project", "orders-eu"),)),
+        # The resource end of the same chains: every order, each under its own project. Reading
+        # ord-0003 is a question about two walks meeting at Project::"orders-eu", not about an
+        # access list on the order — and reading ord-0001 is the same question with a different
+        # answer, because that walk ends at Project::"orders-us".
+        *order_entities(),
     ):
         store.add_entity(entity)
 

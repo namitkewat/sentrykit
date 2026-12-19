@@ -5,17 +5,26 @@ call arrived for:
 
 ```python
 from mcp.server.mcpserver import MCPServer
+from sentrykit import EntityRef
 from sentrykit.integrations.mcp import governed_tool, protect_server
 
 server = MCPServer("orders")
 
 
-@governed_tool(server, action="order.read", resource='Order::"o-1"')
+@governed_tool(
+    server,
+    action="order.read",
+    resource=lambda arguments: EntityRef("Order", arguments["order_id"]),
+)
 def read_order(order_id: str, limit: int = 10) -> dict[str, object]: ...
 
 
 protect_server(server)
 ```
+
+The resource is a function of the arguments because the tool takes an id: the call is decided
+against the order it names. A tool that acts on one fixed thing passes a uid instead
+(``resource='Tool::"orders"'``).
 
 `protect_server` installs one :class:`SentrykitToolMiddleware`, which does two things and
 nothing else: it establishes ambient context around every ``tools/call`` and releases it
@@ -120,8 +129,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 
+from sentrykit.cedar import EntityRef
 from sentrykit.context import Channel
 from sentrykit.decorator import protect, protected_meta
+from sentrykit.engine import ResourceResolver
 from sentrykit.envelope import (
     ENVELOPE_KEY,
     EnvelopeRecorder,
@@ -618,7 +629,7 @@ def governed_tool(
     server: MCPServer,
     *,
     action: str | None = None,
-    resource: str | None = None,
+    resource: str | EntityRef | ResourceResolver | None = None,
     name: str | None = None,
     description: str | None = None,
     optional: Sequence[str] | None = None,
