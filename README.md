@@ -209,6 +209,29 @@ and withheld if it fails, so omitting an argument is not a way around the rule t
 The rules, how they resolve per `(principal, action)`, and their sharp edges are written up in
 [docs/concepts.md](https://namitkewat.github.io/sentrykit/concepts.html).
 
+### A permit can state a budget
+
+Cedar answers one request at a time and keeps nothing between them, so it cannot say "five
+hundred a day". A reviewed permit can, in an annotation, and sentrykit keeps the count:
+
+```cedar
+@id("refunds-daily")
+@budget("{\"limit\": 500, \"per\": \"day\", \"of\": \"amount\"}")
+permit (principal in Role::"support", action == Action::"refunds.issue", resource);
+```
+
+A call is counted once everything else has allowed it and its arguments are decided, so what
+is summed is the `amount` the callable will receive, not the one that was proposed. When the
+window has no room the call is refused with `BudgetExceeded` — HTTP 429 with `Retry-After` on
+a web route — and nothing is spent. Leave `of` out and the budget counts calls; add
+`"scope": "everyone"` and every caller the permit matches shares one.
+
+The count lives in a counter store, which is a plugin like the others: `memory://` for one
+process, `sqlite://` for the worker processes of one host. A policy set that declares a budget
+does not load without one, because a counter kept in each worker would allow the budget once
+per worker. See
+[docs/policies.md](https://namitkewat.github.io/sentrykit/policies.html#budgets).
+
 ### Guard an HTTP route — same decorator, one extra line
 
 A **context provider** is all a framework contributes. It establishes the principal at the
@@ -454,14 +477,14 @@ named no policy source" into "you are not entitled". An allowed mutation leaves 
 the decision and the mutation; one that policy refuses leaves the refusal and an untouched store.
 
 `audit-report` makes audit-first literal: the yearly report is a query. It aggregates by
-**outcome** rather than allow/deny, because allow/deny folds six materially different refusals
+**outcome** rather than allow/deny, because allow/deny folds nine materially different refusals
 into one bucket and both admin mutations into the other.
 
 See [docs/audit.md](https://namitkewat.github.io/sentrykit/audit.html).
 
 ## Everything on the outside is a plugin
 
-Policy sources, grant stores, audit sinks and framework providers all
+Policy sources, grant stores, audit sinks, counter stores and framework providers all
 use one mechanism: a `Protocol`, a DSN, a `register_*` decorator, and an entry point. The
 built-ins take exactly the path a third-party package takes.
 
