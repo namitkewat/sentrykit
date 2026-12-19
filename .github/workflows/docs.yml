@@ -50,6 +50,10 @@ jobs:
   build:
     name: build the site
     runs-on: ubuntu-24.04
+    # The whole job takes about three minutes. The limit is for the PDF: a block that does not
+    # fit a page is retried without end rather than failed, and without a limit that is six
+    # hours of a runner. `scripts/build_pdf.py` stops it first; this is the second fence.
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

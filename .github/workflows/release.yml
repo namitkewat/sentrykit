@@ -47,6 +47,9 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    # About five minutes when it works. Without a limit, a documentation build that never
+    # finishes holds the release for the six hours a runner allows before anybody is told.
+    timeout-minutes: 30
 
     permissions:
       contents: write # `gh release create` attaches the verified asset set to the tag
