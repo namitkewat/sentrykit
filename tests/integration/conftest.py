@@ -8,9 +8,9 @@ and a drifted copy is how "identical on both frameworks" quietly stops being tru
 
 The table covers the whole decision surface the example apps demonstrate: default injection,
 reject-and-refill from a grant and from a reviewed ceiling, the three refusal shapes, rules
-that read two proposed arguments at once, the relationship walk, and the two ids a bare
-``@protect`` derives. A row belongs here whenever the behaviour is the *library's* rather than
-the framework's, which is nearly all of it.
+that read two proposed arguments at once, the relationship walk and the per-order reads it
+decides, and the two ids a bare ``@protect`` derives. A row belongs here whenever the behaviour
+is the *library's* rather than the framework's, which is nearly all of it.
 
 Nothing in this module imports a web framework. It is loaded in the ``default`` pixi
 environment too, where FastAPI and Flask are absent and every test module that needs them has
@@ -653,6 +653,104 @@ def check_a_multi_hop_relationship_decides_a_read_no_policy_names_either_side_of
     assert refused.authz["resource"] == 'Order::"ord-0003"'
 
 
+def check_a_read_is_decided_against_the_order_the_request_names(client: WebCaller) -> None:
+    """Alice reads the order in her project and is refused the one in bob's, by one route.
+
+    ``ord-0003`` is booked in the EU and ``ord-0001`` in the US, so they sit in different
+    projects. Nothing about the route differs between the two requests — same principal, same
+    action, same path parameter — so the only thing left to have decided them is the order
+    that was asked for. The refusal names it: the envelope carries the action and the
+    *requested* order, where authorizing one fixed order would have named that one and served
+    this one.
+    """
+    allowed = client.get("/orders/ord-0003", user="alice")
+    refused = client.get("/orders/ord-0001", user="alice")
+
+    assert allowed.status == 200
+    assert allowed.body["order_id"] == "ord-0003"
+    assert allowed.body["region"] == "eu"
+    assert allowed.authz["decision"] == "allow"
+    assert allowed.authz["resource"] == 'Order::"ord-0003"'
+
+    assert refused.status == 403
+    assert refused.error == "AuthzDenied"
+    assert "region" not in refused.body, "a refused read must not carry the order"
+    assert refused.authz["decision"] == "deny"
+    assert refused.authz["action"] == 'Action::"orders.read"'
+    assert refused.authz["resource"] == 'Order::"ord-0001"'
+
+
+def check_a_second_principal_reads_the_orders_the_first_is_refused(client: WebCaller) -> None:
+    """Bob's answers to the same two requests are the other way round.
+
+    Which is what shows the hierarchy deciding rather than the route. Were the read gated on a
+    role, or on one fixed order, bob's two answers would match alice's or be refusals both;
+    they are the mirror image, because his chain ends at ``Project::"orders-us"`` and each
+    order hangs off the project of the region it was booked in.
+    """
+    allowed = client.get("/orders/ord-0001", user="bob")
+    refused = client.get("/orders/ord-0003", user="bob")
+
+    assert allowed.status == 200
+    assert allowed.body["order_id"] == "ord-0001"
+    assert allowed.body["region"] == "us"
+    assert allowed.authz["resource"] == 'Order::"ord-0001"'
+    assert allowed.authz["principal"] == 'User::"bob"'
+
+    assert refused.status == 403
+    assert refused.error == "AuthzDenied"
+    assert refused.authz["action"] == 'Action::"orders.read"'
+    assert refused.authz["resource"] == 'Order::"ord-0003"'
+
+
+def check_every_order_in_a_project_is_readable_by_its_members(client: WebCaller) -> None:
+    """Alice reads an EU order other than ``ord-0003``, and a UK one.
+
+    The edge from an order to its project is built for every row on the desk, from the region
+    it was booked in. One hard-coded order entity would answer the first request with a
+    refusal, because every other order would be in no project at all. ``ord-0007`` is booked in
+    the UK, which the same project holds, so it is the check that the region table has more
+    than one way into ``Project::"orders-eu"``.
+    """
+    another_eu_order = client.get("/orders/ord-0006", user="alice")
+    a_uk_order = client.get("/orders/ord-0007", user="alice")
+
+    assert another_eu_order.status == 200
+    assert another_eu_order.body["order_id"] == "ord-0006"
+    assert another_eu_order.body["region"] == "eu"
+    assert another_eu_order.authz["resource"] == 'Order::"ord-0006"'
+
+    assert a_uk_order.status == 200
+    assert a_uk_order.body["region"] == "uk"
+    assert a_uk_order.authz["resource"] == 'Order::"ord-0007"'
+
+
+def check_an_order_the_desk_does_not_hold_is_refused_like_somebody_elses(
+    client: WebCaller,
+) -> None:
+    """An unknown id is in no project, so the gate refuses it before the desk is asked.
+
+    The two refusals are compared whole — status and body — apart from the resource each one
+    names. A read that answered 404, or ``found: False``, for an unknown id and ``AuthzDenied``
+    for a real one would tell any caller which order ids exist.
+    """
+    unknown = client.get("/orders/ord-9999", user="alice")
+    another_project = client.get("/orders/ord-0001", user="alice")
+
+    assert unknown.status == 403
+    assert unknown.authz["resource"] == 'Order::"ord-9999"'
+    assert "found" not in unknown.body
+
+    def without_resource(reply: Reply) -> dict[str, Any]:
+        """The refusal body with the one field that has to differ taken out."""
+        body = dict(reply.body)
+        body["_authz"] = {k: v for k, v in body["_authz"].items() if k != "resource"}
+        return body
+
+    assert unknown.status == another_project.status
+    assert without_resource(unknown) == without_resource(another_project)
+
+
 def check_the_admin_action_answers_two_principals_differently(client: WebCaller) -> None:
     """``approve_refund`` takes no argument policy has an opinion about, so only role decides.
 
@@ -699,6 +797,10 @@ WEB_CONTRACT: tuple[Callable[[WebCaller], None], ...] = (
     check_the_bare_protect_is_authorized_under_its_derived_import_path,
     check_an_admin_reaches_a_support_permit_through_one_role_edge,
     check_a_multi_hop_relationship_decides_a_read_no_policy_names_either_side_of,
+    check_a_read_is_decided_against_the_order_the_request_names,
+    check_a_second_principal_reads_the_orders_the_first_is_refused,
+    check_every_order_in_a_project_is_readable_by_its_members,
+    check_an_order_the_desk_does_not_hold_is_refused_like_somebody_elses,
     check_the_admin_action_answers_two_principals_differently,
 )
 """Every row of the shared web behaviour table, in the order it is stated above."""

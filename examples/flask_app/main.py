@@ -2,7 +2,8 @@
 
 Run it with ``pixi run -e web run-flask``. That starts the app through :func:`serve`, which
 first drives every flow in the table below through Flask's own test client and prints one
-line per flow, so the whole decision surface is visible before the first ``curl``. The
+line per flow, so the whole decision surface is visible before the first ``curl``. It then
+reads five orders as two people and prints the order each read was decided against. The
 ``curl`` recipes for each flow are in this directory's README.
 
 The routes are the same URLs as ``examples/fastapi_app``, on purpose. The service layer is
@@ -14,7 +15,9 @@ the two directories and find that only the boundary wiring differs:
   gate is on the callable, not the URL.
 * ``GET /orders/status`` — the callable protected by a bare ``@protect``, whose action id is
   its own import path.
-* ``GET /orders/<order_id>`` — a multi-hop relationship, resolved by Cedar's entity graph.
+* ``GET /orders/<order_id>`` — a multi-hop relationship, resolved by Cedar's entity graph
+  and decided against the order the URL names. Alice reads the orders in her project and is
+  refused the ones in Bob's; his answers are the other way round.
 * ``POST /orders/export`` — the body read by hand, refused three different ways: by role, by
   a ``forbid`` that reads the proposed argument, and by having nothing left to run with.
 * ``POST /refunds`` — a broad permit with two narrow ``forbid`` rules over it: one
@@ -43,6 +46,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from flask import Blueprint, Flask, Request, request
+from flask.testing import FlaskClient
 
 from examples.desk import reset_desk
 from examples.flask_app.policy import POLICY_DIR, build_grants
@@ -161,8 +165,9 @@ def create_app() -> Flask:
         """Read one order, and let Cedar walk the relationship.
 
         This handler asks no questions about teams, divisions or projects. The chain from the
-        caller to the order's project is resolved by the entity graph, which is why Alice
-        succeeds and Bob is refused with no branch here.
+        caller to a project, and the edge from the order in the URL to its own, are resolved
+        by the entity graph — which is why Alice and Bob each read the orders in their own
+        project and are refused the other's, with no branch here.
 
         Returns:
             The order, with the ``_authz`` envelope.
@@ -235,9 +240,11 @@ FLOWS: Final[tuple[_Flow, ...]] = (
     ("alice", "GET", "/orders?limit=500&status=open", None),
     # The reviewed ceiling is Dana's only bound, and her own default is what she runs with.
     ("dana", "GET", "/orders?limit=500&status=open", None),
-    # Multi-hop relationship: the permit names a project, not a person.
+    # Multi-hop relationship, decided against the order the URL names: the permit names a
+    # project, not a person and not an order.
     ("alice", "GET", "/orders/ord-0003", None),
-    # The same chain length, the other project. No permit reaches bob, so nothing is named.
+    # The same chain length, the other project. Bob's permit covers the orders in his own
+    # project and this is not one of them, so nothing permitted the read and nothing is named.
     ("bob", "GET", "/orders/ord-0003", None),
     # Plainly allowed.
     ("bob", "POST", "/orders/export", {"fmt": "csv"}),
@@ -249,8 +256,9 @@ FLOWS: Final[tuple[_Flow, ...]] = (
     ("bob", "POST", "/orders/export", {"fmt": "xml"}),
     # A forbid reading the raw proposal, before the argument layer runs.
     ("bob", "POST", "/orders/export", {"fmt": "pdf"}),
-    # The role gate, and the other refusal that names nothing: no permit reaches bob, so no
-    # policy was determining and the request falls through to Cedar's default deny.
+    # The role gate, and the other refusal that names nothing: no permit for this action
+    # reaches bob, so no policy was determining and the request falls through to Cedar's
+    # default deny.
     ("bob", "GET", "/orders", None),
     # Two arguments, each fine, and fine together.
     ("alice", "POST", "/refunds", {"order_id": "ord-0007", "amount": 100, "region": "uk"}),
@@ -274,6 +282,21 @@ FLOWS: Final[tuple[_Flow, ...]] = (
 
 Ordered so a reader can follow it top to bottom: the decorator surfaces first, then the
 argument layer, then the relationship cases, then the multi-argument rules.
+"""
+
+PER_ORDER: Final[tuple[tuple[str, str], ...]] = (
+    ("alice", "ord-0003"),
+    ("alice", "ord-0001"),
+    ("bob", "ord-0001"),
+    ("bob", "ord-0003"),
+    ("alice", "ord-9999"),
+)
+"""Who reads which order in the per-order section.
+
+``ord-0003`` is booked in the EU and sits in alice's project; ``ord-0001`` is booked in the US
+and sits in bob's. The first four rows are therefore one route giving each of them an allow and
+a refusal, on opposite orders. ``ord-9999`` is an id the desk does not hold: it is in no
+project, and it is refused in the same words as an order in somebody else's.
 """
 
 
@@ -341,32 +364,98 @@ def _describe(payload: Mapping[str, object]) -> str:
     return " | ".join(parts) if parts else "allowed"
 
 
-def _print_table(rows: Sequence[tuple[str, str, str, str, str]]) -> None:
-    """Print the collected flows as one aligned line each.
+def _decided_against(payload: Mapping[str, object]) -> str:
+    """Name the resource a response says its decision was made against.
+
+    Read out of the body's ``_authz``, which names the resource on an allow and on a refusal
+    alike. For a read that is the order the request asked for — which is what makes a read of
+    somebody else's order a refusal instead of an answer.
+
+    Args:
+        payload: The decoded response body.
+
+    Returns:
+        The resource's uid, or ``-`` when the body carries none.
+    """
+    envelope = payload.get("_authz")
+    resource = envelope.get("resource") if isinstance(envelope, dict) else None
+    return resource if isinstance(resource, str) else "-"
+
+
+_FLOW_HEADER: Final = ("#", "who", "request", "code", "what the policy did")
+"""The columns of the flow table."""
+
+_PER_ORDER_HEADER: Final = ("who", "request", "code", "decided against", "what the policy did")
+"""The columns of the per-order table: the flow table's, with the resource in place of ``#``."""
+
+
+def _print_table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    """Print the collected rows as one aligned line each, under ``header``.
 
     Collected first and printed afterwards on purpose: sentrykit logs a warning through the
     ``sentrykit`` logger every time it drops an argument, and those land on stderr while the
     calls are running. Printing at the end keeps the table itself unbroken.
 
     Args:
-        rows: One ``(index, principal, request, status, outcome)`` tuple per flow.
+        header: The column titles. The last column is the account of what the policy did; it
+            is the long one, so it goes last and is left unpadded.
+        rows: One tuple per line, as long as ``header``.
     """
-    header = ("#", "who", "request", "code", "what the policy did")
-    widths = [max(len(row[column]) for row in (*rows, header)) for column in range(4)]
+    padded = len(header) - 1
+    widths = [max(len(row[column]) for row in (*rows, header)) for column in range(padded)]
     print()
     aligned_header = "  ".join(
         part.ljust(width) for part, width in zip(header, widths, strict=False)
     )
-    print(f"{aligned_header}  {header[4]}")
+    print(f"{aligned_header}  {header[-1]}")
     print("  ".join("-" * width for width in widths) + "  " + "-" * 20)
     for row in rows:
         aligned = "  ".join(part.ljust(width) for part, width in zip(row, widths, strict=False))
-        print(f"{aligned}  {row[4]}")
+        print(f"{aligned}  {row[-1]}")
     print()
 
 
+def _per_order(client: FlaskClient) -> None:
+    """Read orders from both projects as alice and as bob, and print what decided each read.
+
+    One route and one path parameter, so the only things that vary are who is asking and which
+    order they named. The ``decided against`` column is read out of each response's ``_authz``,
+    allow and refusal alike: it is the order the request asked for, which is what makes a read
+    of somebody else's order a refusal instead of an answer.
+
+    Args:
+        client: A test client over the example app.
+    """
+    rows: list[tuple[str, str, str, str, str]] = []
+    for who, order_id in PER_ORDER:
+        target = f"/orders/{order_id}"
+        response = client.get(target, headers={"x-user": who})
+        payload = response.get_json()
+        rows.append(
+            (
+                who,
+                _render_request("GET", target, None),
+                str(response.status_code),
+                _decided_against(payload),
+                _describe(payload),
+            )
+        )
+
+    print("A read is decided against the order each request names.")
+    _print_table(_PER_ORDER_HEADER, rows)
+    # Plain ASCII, for the same reason as the note above.
+    print(
+        "One route and one path parameter, so the only things that vary are who is asking and\n"
+        "which order they named. ord-0003 is booked in the EU and sits in alice's project;\n"
+        "ord-0001 is booked in the US and sits in bob's. ord-9999 is an id the desk does not\n"
+        "hold: it is in no project, so it is refused in the same words as an order in\n"
+        "somebody else's, and a caller cannot tell the two apart.\n"
+    )
+
+
 def serve() -> Flask:
-    """Build the app, run every flow through it, print what happened, and return it.
+    """Build the app, run every flow and the per-order reads through it, print what happened,
+    and return it.
 
     The printing is the demonstration; the returned app is what Flask's CLI then serves, so
     ``pixi run -e web run-flask`` gives a reader the whole decision surface before they type
@@ -401,7 +490,7 @@ def serve() -> Flask:
             )
         )
 
-    _print_table(rows)
+    _print_table(_FLOW_HEADER, rows)
     # Plain ASCII: this lands on a console whose encoding is not ours to choose.
     print(
         "Flow 6 is the one to read twice. Dana asked for limit=500. The ceiling declared in\n"
@@ -410,4 +499,5 @@ def serve() -> Flask:
         "desk. The value that breached the ceiling was rejected and her default was put\n"
         "in the gap. Nothing was trimmed to 100.\n"
     )
+    _per_order(client)
     return app

@@ -60,16 +60,28 @@ forbid (
   resource == Tool::"orders"
 ) when { context.args has fmt && context.args.fmt == "pdf" };
 
-// Relationship resolution, and the only policy here that mentions no role at all. Alice
-// reaches `Project::"orders-eu"` through Team -> Division -> Project, and `Order::"ord-0003"`
-// reaches it through one edge of its own; Cedar walks both chains. Bob's chain is the same
-// length and ends at `Project::"orders-us"`, so the same call is refused for him with no
-// second policy written and no `if` statement anywhere in the app.
+// Relationship resolution, in a policy that mentions no role, no person and no order. Alice
+// reaches `Project::"orders-eu"` through Team -> Division -> Project, and every order booked
+// in the EU or the UK reaches it through one edge of its own; Cedar walks both chains. Bob's
+// chain is the same length and ends at `Project::"orders-us"`, so a read of one of these
+// orders is refused for him with no `if` statement anywhere in the app.
 @id("project-members-may-read-project-orders")
 permit (
   principal in Project::"orders-eu",
   action == Action::"orders.read",
   resource in Project::"orders-eu"
+);
+
+// The same rule for the other project, and the reason the answer depends on WHICH order was
+// asked for. `orders.read` is decided against the order each request names, so between them
+// these two permits give Alice and Bob opposite reach: he reads the orders booked in the US
+// and is refused the ones above, and her answers to the same requests are the other way
+// round. Neither permit names either of them.
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
 );
 
 // The action id sentrykit derives for a bare `@protect`, which is the callable's import

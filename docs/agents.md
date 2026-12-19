@@ -353,7 +353,9 @@ Python default the constraint refuses, and the refusal is the same one a route w
 Underneath the argument layer is Cedar's entity hierarchy, and the two compose. Nested
 relationships — user → team → project → resource, delegation, on-behalf-of — are resolved
 deterministically by that hierarchy rather than by application `if` statements, and never by the
-model. Both agent examples show it. `read_order` is decided against the order each call names,
+model. Both agent examples show it, and the two
+[web examples](web-frameworks.md#one-route-decided-against-the-order-each-request-names) show
+the same thing over HTTP. `read_order` is decided against the order each call names,
 and it is permitted by two policies that each name only the far end of a four-hop chain:
 
 ```cedar

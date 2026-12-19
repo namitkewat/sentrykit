@@ -140,15 +140,3 @@ def test_the_dependency_form_governs_the_route_it_is_declared_on() -> None:
     assert allowed.json()["region"] == "eu"
     assert refused.status_code == 403
     assert refused.json()["error"] == "NoContext"
-
-
-@pytest.mark.integration
-def test_a_read_is_decided_against_the_order_that_was_asked_for(fastapi_client: Any) -> None:
-    """The relationship route authorizes the order in the path, not one fixed order.
-
-    Alice reaches ``ord-0003`` through her project. Any other order is a different resource
-    with no such edge, so asking for it is refused rather than served on the strength of the
-    one she may read.
-    """
-    assert fastapi_client.get("/orders/ord-0003", user="alice").status == 200
-    assert fastapi_client.get("/orders/ord-0001", user="alice").status == 403

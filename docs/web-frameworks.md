@@ -440,7 +440,9 @@ and prints one line each, so the whole decision surface is readable before you t
 Both call `configure(verbosity="verbose")`, so the `_authz` envelope carries processed values,
 applied defaults and rejection reasons; a service in production would leave that at `summary`.
 sentrykit logs `Argument dropped by policy` once per rejected value, so seven of those land on
-stderr ahead of the table.
+stderr ahead of the table. After the table each app reads five orders as two of the principals
+and prints what each read was decided against; that second table is under
+[One route, decided against the order each request names](#one-route-decided-against-the-order-each-request-names).
 
 ```
 #   who    request                                                            code  what the policy did
@@ -486,6 +488,13 @@ data:
 
 Between them the grant data uses the whole constraint vocabulary — allow-set, deny-set,
 pattern, minimum, maximum, default — at least once each.
+
+The orders are in the graph as well. Every order on the desk is an entity under the project
+that holds its region — `eu` and `uk` orders in `Project::"orders-eu"`, `us` orders in
+`Project::"orders-us"` — so alice and dana may read the EU and UK orders, bob may read the US
+ones, and each is refused the other project's. A read is
+[decided per order](#one-route-decided-against-the-order-each-request-names), against the one
+the request names.
 
 ### The ceiling is reviewed text, and it can only narrow
 
@@ -633,9 +642,10 @@ refills it with 50.
 Both refusals are **named** denies. A `forbid` that fires is determining, so at
 `verbosity="debug"` alice's envelope carries
 `"determining_policies":["refunds-above-the-desk-limit-need-an-admin"]`. The refusals in flows
-8 and 14 read the other way: no permit reaches bob at all, so no policy was determining and
-`determining_policies` is empty even at `debug`. When nothing permitted a call there is no rule
-to point at, and reporting one would be inventing it.
+8 and 14 read the other way. No permit matched either request — none lets an auditor search,
+and the one that lets bob read covers the orders in his own project, not the one flow 8 asks
+for — so no policy was determining and `determining_policies` is empty even at `debug`. When
+nothing permitted a call there is no rule to point at, and reporting one would be inventing it.
 
 ### Reject-and-refill from a deny-set, and the call with nothing left
 
@@ -715,6 +725,78 @@ curl -s localhost:8000/orders/summary -H 'x-user: alice'
 The same function is governed identically when a service layer three frames deeper calls it, or
 a background job does.
 
-Each example directory's README carries the remaining flows — the multi-hop relationship in
-flows 7 and 8, the `forbid` that reads the raw proposal in flow 13, the pattern with no default
-to refill from in flow 20, and the admin action in flows 21 and 22 — as one `curl` apiece.
+### One route, decided against the order each request names
+
+Flows 7 and 8 are the same read from two people, and what decides them is Cedar's entity
+hierarchy, not a role. `read_order` declares what it is authorized against as a function of the
+call, so each request is decided against the order its URL names:
+
+```python
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
+def read_order(order_id: str) -> dict[str, object]: ...
+```
+
+Each order hangs off its project by one parent edge, seeded as data beside the grants by
+`order_entities()` in each example's `policy.py`. Two permits in `policies/10-orders.cedar`
+name only the far end of both chains:
+
+```cedar
+@id("project-members-may-read-project-orders")
+permit (
+  principal in Project::"orders-eu",
+  action == Action::"orders.read",
+  resource in Project::"orders-eu"
+);
+
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
+);
+```
+
+Alice reaches the first through `User → Team → Division → Project`, and bob reaches the second
+through a chain of the same length. Neither policy mentions a team, a division, a person or an
+order. Cedar walks the edges, and no route resolves any of it. After the flow table each app
+reads five orders as the two of them, and prints the resource each response's `_authz` names:
+
+```
+who    request                code  decided against    what the policy did
+-----  ---------------------  ----  -----------------  --------------------
+alice  GET  /orders/ord-0003  200   Order::"ord-0003"  allowed
+alice  GET  /orders/ord-0001  403   Order::"ord-0001"  denied: The policy denied action Action::"orders.read".
+bob    GET  /orders/ord-0001  200   Order::"ord-0001"  allowed
+bob    GET  /orders/ord-0003  403   Order::"ord-0003"  denied: The policy denied action Action::"orders.read".
+alice  GET  /orders/ord-9999  403   Order::"ord-9999"  denied: The policy denied action Action::"orders.read".
+```
+
+`ord-0003` is booked in the EU and `ord-0001` in the US, so the first four rows are one route
+giving each of them an allow and a refusal, on opposite orders — which is what shows the
+hierarchy deciding and not the route. A refusal names the order that was asked for, because
+that is the one that was decided.
+
+The last row is an id the desk does not hold. It has no entity, so it is in no project, no
+permit reaches it, and the gate refuses it before the callable is asked anything:
+
+```bash
+curl -s -i localhost:8000/orders/ord-9999 -H 'x-user: alice'
+# 403  {"detail":"The policy denied action Action::\"orders.read\".",
+#       "error":"AuthzDenied",
+#       "_authz":{"decision":"deny",
+#                 "reason":"The policy denied action Action::\"orders.read\".",
+#                 "action":"Action::\"orders.read\"",
+#                 "resource":"Order::\"ord-9999\""}}
+```
+
+That is the status and the body alice gets for `ord-0001`, apart from the resource — and the
+resource is the id she sent. A 404 for one and a 403 for the other would tell anybody which
+order ids exist; one refusal for both tells them nothing.
+
+Each example directory's README carries the remaining flows — the `forbid` that reads the raw
+proposal in flow 13, the pattern with no default to refill from in flow 20, and the admin
+action in flows 21 and 22 — as one `curl` apiece, beside the bodies of the reads above.
