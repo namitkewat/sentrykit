@@ -352,7 +352,9 @@ rather than a boundary. See [docs/scenarios.md](https://namitkewat.github.io/sen
 ## Every decision is auditable
 
 Point sentrykit at a sink and each decision — allow *and* refusal — becomes one hash-chained
-record: the principal's effective attributes snapshotted at decision time, the arguments
+record. That is the default; a high-volume action can be set to record only its exceptions,
+and the log then says how many decisions it left out. Each record carries the principal's
+effective attributes snapshotted at decision time, the arguments
 proposed, processed, rejected and defaulted, the policies that decided and where they came
 from, and the `policy_set_hash` that lets the decision be replayed.
 
@@ -394,14 +396,15 @@ the same union as your own directory:
 install(policy_source=["pack://", "file://./policies"])
 ```
 
-Eight patterns: `rbac`, `groups`, `ownership`, `delegation`, `expiry`, `break-glass`,
-`separation-of-duties`, `jit-elevation`. None of them names a role, a resource type or an
+Thirteen patterns: `rbac`, `groups`, `ownership`, `delegation`, `expiry`, `break-glass`,
+`separation-of-duties`, `jit-elevation`, `tenant-isolation`, `suspension`, `step-up`,
+`approval`, `channel`. None of them names a role, a resource type or an
 action — a shipped pack cannot know your vocabulary, so each one reads the *shape* of the
 request instead. The resource declares what it requires, the grant store supplies the
 principal's edges, the context supplies `now`, `break_glass`, `on_behalf_of` and
 `justification`. Adopting a pattern is putting an attribute on an entity.
 
-Half the pack **forbids**, and that half is the part that contains rather than permits:
+Ten of the thirteen patterns **forbid**, and that is the part that contains rather than permits:
 
 ```cedar
 @id("delegation-outside-scope-forbidden")

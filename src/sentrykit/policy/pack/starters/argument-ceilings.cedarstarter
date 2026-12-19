@@ -1,0 +1,66 @@
+// Starter: argument ceilings for a search-like action and a write-like action.
+//
+// The shipped pack declares no ceiling, because a ceiling names the arguments of your
+// callables and the pack cannot know them. Copy this file into your own reviewed policy
+// directory as a `.cedar` file, replace every name beginning REPLACE_ME, and rename the
+// arguments to the parameter names of the callables these actions protect. That last step
+// is the one nothing can check for you: a ceiling on an argument the callable does not have
+// bounds nothing and raises nothing, so read each one against the signature.
+//
+// What a ceiling is. A permit says the call may happen; the `@constraints` annotation on it
+// says what anybody may pass when it does. A proposal outside the ceiling is not refused and
+// is not cut down to the bound: the offending argument is rejected and the principal's own
+// default takes its place, so the call continues on a value that was written down for that
+// principal. With no default the argument is dropped, and if nothing the caller supplied
+// survives, the call is refused. A dropped argument leaves the callable on its own signature
+// default, and the ceiling governs that value as well: a signature default the ceiling would
+// reject refuses the call, so keep the two in step.
+//
+// What goes here, and what stays in the grant store. This file states the most that anyone
+// may have, and it changes by review. A grant states what one principal has, and it can only
+// narrow what is written here: the two intersect, so the tighter always applies. The default
+// is the part a ceiling cannot hold. It is a value, often a per-principal one, so it lives
+// in that principal's grant -- and a default the ceiling would reject is never applied.
+//
+// The annotation's value is JSON inside a Cedar string, which is why every quote in it is
+// escaped. Two permits that both decide a call each contribute their ceiling, and the
+// ceilings intersect; a second permit never widens the first.
+//
+// A search-like action: how much may be asked for, and where.
+//
+//   limit     a number from 1 to 100. A principal's grant may lower the maximum, and should
+//             carry the default that fills the gap when a larger number is refused.
+//   region    one of the listed regions. A grant may narrow the list to the regions one
+//             principal serves, and supply theirs as the default.
+//   order_id  the whole value must match the pattern, so free text never reaches a lookup.
+@id("search-ceiling")
+@constraints("{
+  \"limit\": {\"minimum\": 1, \"maximum\": 100},
+  \"region\": {\"allow\": [\"eu\", \"us\"]},
+  \"order_id\": {\"pattern\": \"o-[0-9]{1,12}\"}
+}")
+permit (
+  principal in Role::"REPLACE_ME_reader_role",
+  action == Action::"REPLACE_ME_search_action",
+  resource == Resource::"REPLACE_ME_resource"
+);
+
+// A write-like action: how much may be moved, in what, and to which states.
+//
+//   amount    a number from 0 to 500. This is the most any principal may move in one call;
+//             a grant sets each principal's own, lower, maximum and their default.
+//   currency  one of the listed currencies.
+//   status    anything except the listed states. A deny-set, because the states that must
+//             never be written from here are fewer than the ones that may be; a grant can
+//             add to the list and cannot take from it.
+@id("write-ceiling")
+@constraints("{
+  \"amount\": {\"minimum\": 0, \"maximum\": 500},
+  \"currency\": {\"allow\": [\"EUR\", \"USD\"]},
+  \"status\": {\"deny\": [\"deleted\", \"purged\"]}
+}")
+permit (
+  principal in Role::"REPLACE_ME_writer_role",
+  action == Action::"REPLACE_ME_write_action",
+  resource == Resource::"REPLACE_ME_resource"
+);

@@ -9,8 +9,9 @@ Cedar separates *policy logic* from *entity data*, and sentrykit leans on that s
   never changes at runtime.
 
 A [policy pack](#the-shipped-policy-pack) ships with the library — RBAC, groups,
-ownership, delegation, expiry, break-the-glass, separation-of-duties and JIT elevation — as
-*data*, reachable through the same union as your own directory.
+ownership, delegation, expiry, break-the-glass, separation-of-duties, JIT elevation, tenant
+isolation, suspension, step-up authentication, approval and channels — as *data*, reachable
+through the same union as your own directory.
 
 ## Loading policy from a directory
 
@@ -151,7 +152,11 @@ permit (
 The JSON is a Cedar string literal, so its quotes are escaped — that is Cedar's annotation
 grammar, not a sentrykit convention.
 
-A ceiling may set `allow`, `deny`, `pattern`, `minimum`, `maximum` and `required`. It may
+A ceiling may set `allow`, `deny`, `pattern`, `minimum`, `maximum`, `max_length`, `min_items`,
+`max_items`, `each` and `required`. The value of `each` is another object of rules, for the
+elements of a list argument — `{"regions": {"max_items": 5, "each": {"allow": ["eu", "us"]}}}`
+— and it may set any of those but `required`; see
+[Rules for a list](concepts.md#rules-for-a-list). A ceiling may
 **not** set a `default`: a default is a value, often a per-principal one — someone's tenant id
 — and values belong in grant data, which is why the caller-facing error tells you a default
 exists without telling you what it is.
@@ -249,6 +254,9 @@ enforces nothing and raises nothing, because `policy validate` reads a directory
 files and never imports your application, so there is no signature to compare against. Ceilings
 name arguments; read them against the callable.
 
+`sentrykit policy starter argument-ceilings` prints two annotated ceilings to start from. See
+[Starters](#starters).
+
 ### Ceilings and the fail-open path
 
 A ceiling binds through the permit that declares it, so a ceiling whose permit failed to
@@ -285,7 +293,7 @@ Source names namespace policy ids, so members of a union must have distinct name
 
 ## The shipped policy pack
 
-Eight patterns ship with sentrykit. They reach a governor as an ordinary policy source, so
+Thirteen patterns ship with sentrykit. They reach a governor as an ordinary policy source, so
 there is nothing special about them:
 
 ```python
@@ -311,7 +319,8 @@ install(policy_source=["pack://rbac,ownership", "file://./policies"])
 A shipped pack cannot know your role names, your resource types or your actions, so **none of
 its policies name any**. Each one reads the shape of the request instead: the *resource*
 declares what it requires, the *grant store* supplies the principal's edges and attributes,
-and the *context* supplies `now`, `break_glass`, `on_behalf_of` and `justification`.
+and the *context* supplies `now`, `channel`, `break_glass`, `on_behalf_of`, `justification`,
+`auth_time`, `acr` and `approved_by`.
 
 Adopting a pattern is therefore a matter of putting an attribute on an entity — which is
 data. The pack's own logic stays reviewed in version control, exactly like your own.
@@ -326,6 +335,11 @@ data. The pack's own logic stays reviewed in version control, exactly like your 
 | `break-glass` | An emergency-only resource is refused outright — to every other permit as well — unless the principal is entitled to the emergency, raises the flag and carries a justification. | `resource.emergency_only`, `resource.emergency_role`, `context.break_glass`, `context.justification` |
 | `separation-of-duties` | A conflicting role is refused the resource outright, and nobody approves what they prepared themselves — nor does an agent acting for whoever prepared it. | `resource.conflicting_role`, `resource.prepared_by` |
 | `jit-elevation` | A principal holds an elevated role for a window, and is refused once the window closes. | `principal.elevation_role`, `principal.elevation_until`, `resource.required_role`, `context.now` |
+| `tenant-isolation` | A resource that belongs to a tenant is refused to every principal outside that tenant, including one that belongs to no tenant at all. | `resource.tenant`, `principal.tenant` |
+| `suspension` | A suspended principal is refused everything, and so is a call made on behalf of a suspended delegator. | `principal.suspended`, `principal.delegated_by`, `context.on_behalf_of` |
+| `step-up` | A resource is refused unless the caller authenticated recently enough, and at the authentication context class the resource names. | `resource.max_auth_age`, `resource.required_acr`, `context.auth_time`, `context.acr`, `context.now` |
+| `approval` | A resource that requires approval is refused until the request names who approved it, and that approver holds the role the resource names. | `resource.requires_approval`, `resource.approver_role`, `context.approved_by` |
+| `channel` | A resource is refused on every channel other than the ones it lists. | `resource.channels`, `context.channel` |
 
 Every timestamp is **epoch seconds**. `coerce_value` renders each `datetime` that way and the
 engine injects `now` into the environment on every decision, so a TTL condition is a Cedar
@@ -347,9 +361,11 @@ PATTERNS["break-glass"].requires
 #  'context.justification')
 ```
 
-### Half the pack forbids
+### Most of the pack forbids
 
-Five of the patterns contribute a `forbid`, and that is the half that does the containing:
+Ten of the thirteen patterns contribute a `forbid`, and those are the part that does the
+containing.
+Among the first eight:
 
 - `delegation-outside-scope-forbidden` — without it, a delegated principal could reach the
   plain RBAC permit and ignore the scope it was delegated. The forbid is what makes a
@@ -368,6 +384,11 @@ Five of the patterns contribute a `forbid`, and that is the half that does the c
   genuinely holds is unaffected.
 - `sod-delegate-of-preparer-approval` — four eyes means two people, so an agent acting for
   whoever prepared a thing cannot approve it either.
+
+The five after those — `tenant-isolation`, `suspension`, `step-up`, `approval` and `channel` —
+are forbids and nothing else. Each is layered over whatever permits exist, permits nothing
+itself, and is inert for a principal or a resource that carries none of its attributes. They
+have a section each below.
 
 ### Break-the-glass takes three things, not one
 
@@ -389,6 +410,188 @@ emergency entitlement, no justification, no obligation. "Non-empty" is the whole
 policy can check about a justification; whether it is a good one is for whoever reads the
 alert.
 
+### Tenant isolation
+
+A resource that declares a `tenant` is refused to every principal whose `tenant` is not that
+same tenant — including a principal that carries none. It is adopted with one attribute on
+each side: the resource's in your entity graph, the principal's as a grant.
+
+```python
+ACME = EntityRef("Tenant", "acme")
+
+store.grant(GrantSpec(principal=EntityRef("User", "ana"), kind="attribute",
+                      subject="tenant", value=ACME))
+
+install(
+    policy_source="pack://",
+    grant_store=store,
+    entities=[
+        Entity(EntityRef("Role", "support")),
+        Entity(EntityRef("Resource", "acme-orders"),
+               {"required_role": EntityRef("Role", "support"), "tenant": ACME}),
+    ],
+)
+```
+
+It reads no context, so there is nothing for a boundary to establish. The comparison is
+equality rather than `in`: a tenant is a boundary, not a hierarchy. A resource that declares
+no tenant is shared, and the pattern says nothing about it.
+
+`tenant-mismatch-forbidden` is a `forbid`, so it is layered over whatever permits exist and
+out-votes all of them — the break-the-glass permit included, so an emergency entitlement held
+in one tenant opens nothing in another. Being in the right tenant is not an entitlement: the
+pattern permits nothing on its own.
+
+### Suspension
+
+A principal whose `suspended` attribute is anything other than the boolean `false` is refused
+everything, by `suspended-principal-forbidden`. Suspending is one grant and lifting it is one
+revocation, so no role has to be taken away and put back:
+
+```python
+suspension = store.grant(GrantSpec(principal=EntityRef("User", "ana"), kind="attribute",
+                                   subject="suspended", value=True,
+                                   granted_by="secops", reason="credential leak"))
+
+store.revoke(suspension.id, revoked_by="secops", reason="credentials rotated")
+```
+
+"Anything other than `false`" is deliberate. `sentrykit grant 'User::"ana"' --attribute
+suspended=true` stores the *string* `"true"`, and a rule that tested for the boolean would
+wave through the account an operator had just suspended from a terminal. The same reading
+means `--attribute suspended=false` does not lift a suspension: it stores a string, which is
+not `false`. Revoke the grant.
+
+`suspended-delegator-forbidden` extends the stop to whatever acts for the account. A call
+whose `on_behalf_of` names a suspended principal is refused, and so is one made by a principal
+whose `delegated_by` does. For that, the delegator has to be in the entity graph the decision
+is made over, because only the *acting* principal is materialized per request:
+
+```python
+install(
+    policy_source="pack://",
+    grant_store=store,
+    entities=[Entity(EntityRef("User", "ana"), {"suspended": True})],
+)
+```
+
+A delegator the graph does not hold is **not** refused by this policy, and the decision does
+not fail either. Cedar cannot tell an entity it was never given from one that has no
+`suspended` attribute, and refusing both would refuse every delegated call in a deployment
+that never adopted the pattern. One constraint follows from putting an account in the graph:
+if that account also arrives as the acting principal, what the grant store materializes for it
+has to match the graph's entry exactly, or the call is refused with a `ConfigurationError`
+rather than decided on one of two descriptions of the same entity.
+
+Both policies are forbids and out-vote every permit, the break-the-glass permit included.
+
+### Step-up authentication
+
+A resource can say how recently, and how strongly, the caller must have authenticated:
+
+```python
+Entity(EntityRef("Resource", "payouts"),
+       {"required_role": EntityRef("Role", "finance"),
+        "max_auth_age": 300, "required_acr": "mfa"})
+```
+
+`max_auth_age` is in seconds: `stale-authentication-forbidden` refuses the call unless the
+context carries `auth_time` and it is no more than that many seconds before `now`.
+`insufficient-authentication-forbidden` refuses unless `context.acr` equals `required_acr`.
+Either attribute may be declared without the other.
+
+Both context keys are established by the host, at the boundary:
+
+```python
+with establish(principal, channel="http", auth_time=claims["auth_time"], acr=claims["acr"]):
+    send_payout()
+```
+
+With a shipped provider, return them from its `environment=` callback. Either way they have to
+come from a token the host has **verified** — the `auth_time` and `acr` claims of an ID token,
+or a session record the host wrote itself — and never from a header or a body the caller
+controls: a caller who can write `auth_time` can write "just now". `auth_time` is epoch
+seconds, or a `datetime`, which is rendered as epoch seconds like every other time.
+
+A request with no `auth_time` or no `acr` is refused, and so is an `auth_time` later than
+`now`. The age is subtracted only after both timestamps are known to lie in range, so no value
+of `auth_time` can make the policy fail to evaluate. A value of the wrong *type* can — Cedar
+has no test for "is a number" — and a policy that fails to evaluate is an engine failure,
+which refuses under the default [fail mode](concepts.md#fail-modes). Under `fail_mode="open"` a
+forbid that fails to evaluate beside a permit that matched cleanly does not forbid, which
+holds for every forbid in the pack: with that mode, a wrongly typed attribute switches the
+pattern off instead of refusing.
+
+`acr` is compared for equality, because which class is stronger than which is the identity
+provider's vocabulary; map several acceptable classes onto the one name before establishing
+it. Both policies are forbids, so a just-in-time elevation or a break-the-glass call to such a
+resource still needs the fresh login.
+
+### Approval before a high-risk action
+
+A resource — typically a destructive agent tool — that declares `requires_approval` is
+refused, by `unapproved-action-forbidden`, until the request names who approved it:
+
+```python
+Entity(EntityRef("Resource", "purge"),
+       {"required_role": EntityRef("Role", "ops"), "requires_approval": True})
+```
+
+```python
+with establish(principal, channel="agent", approved_by=EntityRef("User", "sam")):
+    purge_records(batch="2019")
+```
+
+This is human-in-the-loop confirmation, not separation of duties: the approver may be the
+principal themself, a person saying yes to what their own agent proposed. Requiring a *second*
+person is the `separation-of-duties` pattern, and the two compose.
+
+`approved_by` is established by the host after a real confirmation step — for an MCP server,
+an elicitation the user answered — and never taken from the arguments of the call being
+approved. The audit record carries the request context, so who approved is on the record:
+
+```python
+record.environment["approved_by"]     # ['User', 'sam']
+```
+
+A resource may also say *who* can approve, with `approver_role`:
+`approver-lacks-role-forbidden` refuses unless `context.approved_by in resource.approver_role`,
+and declaring `approver_role` is itself a requirement for approval. The role test needs the
+approver's role edge in the entity graph the decision is made over. When the approver is the
+principal it is already there; any other approver has to be an entity in the graph, and one
+the graph does not hold is in no role and is refused.
+
+As with `suspended`, any value of `requires_approval` other than the boolean `false` leaves
+the requirement standing. Both policies are forbids, so break-the-glass does not waive an
+approval.
+
+### Channels
+
+A resource that lists `channels` is refused on every other channel. This is how an action is
+offered to a person at the web interface and closed to an agent:
+
+```python
+Entity(EntityRef("Resource", "export"),
+       {"required_role": EntityRef("Role", "support"), "channels": ["http"]})
+```
+
+The channel is established by the boundary, not proposed by the caller:
+
+| Established by | `context.channel` |
+| --- | --- |
+| `FastAPIProvider`, `FlaskProvider` | `http` |
+| `MCPProvider`, `PydanticAIProvider` | `agent` |
+| `sentrykit grant`, `sentrykit revoke` | `cli` |
+| nothing — a plain in-process call | `internal` |
+
+The last row is why leaving the channel out is not a way around the pattern: the engine fills
+in `internal`, and a resource that does not list `internal` refuses it. An empty list closes
+the resource to every channel.
+
+`channel-not-permitted-forbidden` is a forbid, so it holds against every permit: a delegation
+whose scope covers the action still does not let an agent take it on a channel the resource
+does not list.
+
 ### The schema is opt-in
 
 `pack.cedarschema` ships with the pack, but the loaded bundle does not carry it unless you
@@ -404,7 +607,8 @@ naming an action it had never heard of fail to parse, in an application that was
 moment earlier. The pack's decisions are identical either way.
 
 When you do opt in, your schema must declare only what the pack does not. Redeclaring `User`,
-`Role`, `Group` or `Resource` is a Cedar schema parse error (`` `User` is declared twice ``).
+`Role`, `Group`, `Tenant` or `Resource` is a Cedar schema parse error
+(`` `User` is declared twice ``).
 
 It must also declare, for every action you protect, the context a decision is actually made
 with. Cedar checks the whole request against the schema, and the engine always sends `now`,
@@ -462,6 +666,42 @@ when { context has now && context.now <= 1788220800 };
 
 `link.grant` is the matching `GrantSpec`, carrying the same expiry, so the grant is listed,
 audited and revoked like any other.
+
+### Starters
+
+Two things do not ship as policy, because each has to name something only you know: a permit
+for the admin actions names your admin role, and an [argument ceiling](#argument-ceilings)
+names the arguments of your callables. They ship as **starters** instead — complete, valid,
+commented Cedar files to copy into your own reviewed policy directory and edit.
+
+```bash
+sentrykit policy starter                       # list them
+sentrykit policy starter admin-actions         # print one
+sentrykit policy starter admin-actions --out ./policies/00-admin.cedar
+```
+
+| Starter | What it gives you |
+| --- | --- |
+| `admin-actions` | Who may `sentrykit grant` and who may `sentrykit revoke`, and four forbids worth having: the admin actions only from the command line, no grant without a reason, the admin role handed out only from a break-glass role, and a named operator who does not grant to themself. |
+| `argument-ceilings` | A ceiling for a search-like action and one for a write-like action — a numeric range, an allow-set, a deny-set and a pattern — each annotated with what the reviewed file states and what a principal's grant may still narrow. |
+
+A starter is never loaded as policy. It sits outside the `*.cedar` glob, `pack://` cannot
+select it, and every name you must replace begins `REPLACE_ME_` — a role nobody holds, an
+action nobody calls — so a copy that was never edited permits nothing. `--out` refuses to
+overwrite a file that already exists unless you pass `--force`, and given a directory it
+writes `<name>.cedar` inside it.
+
+```python
+from sentrykit.policy import STARTERS, pack_starter
+
+STARTERS["admin-actions"].placeholders
+# ('REPLACE_ME_admin_role', 'REPLACE_ME_break_glass_role', 'REPLACE_ME_operator')
+text = pack_starter("argument-ceilings")
+```
+
+The ceilings starter leaves the default where it has to live. A ceiling cannot carry one, so
+the value that fills the gap when a proposal is rejected is the principal's own, from a
+`constraint` grant — and the call continues on that default, never on the ceiling's bound.
 
 ## Grants are data
 
@@ -643,6 +883,9 @@ permit (
 fixed by the CLI, and a permit naming anything else authorizes nothing. Narrow it however you
 narrow any other permit — a different role, a group edge, an expiry, a `when` clause on
 `context.channel == "cli"`.
+
+`sentrykit policy starter admin-actions` prints a fuller starting point: separate permits for
+granting and revoking, and the forbids worth having beside them. See [Starters](#starters).
 
 ### The proposed grant is argument-filtered, not just gated
 

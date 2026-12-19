@@ -1,0 +1,108 @@
+// Starter: who may administer grants.
+//
+// The shipped pack contains no permit for the admin actions, because a permit for the action
+// that hands out authority has to name a role only you know. This file is that permit, ready
+// to be made yours: copy it into your own reviewed policy directory as a `.cedar` file,
+// replace every name beginning REPLACE_ME, delete what you do not want, and review it like
+// any other policy. Until the names are replaced it permits nobody, because no principal is
+// in a role called REPLACE_ME_admin_role.
+//
+// What `sentrykit grant` and `sentrykit revoke` ask, so you know what you are writing against:
+//
+//   principal   the operator named by --as, materialized from the grant store
+//   action      Action::"admin.grant" or Action::"admin.revoke"
+//   resource    Resource::"admin.grants"
+//   context     channel   "cli"
+//               os_user   the operating-system account that ran the command
+//               now       the decision time, in epoch seconds
+//               args      the proposed mutation. For a grant: `principal` (the recipient,
+//                         as a string in uid spelling such as "User::\"ana\""), `kind`
+//                         ("role", "parent" or "attribute"), `subject`, `action`, and
+//                         `value`, `expires_at` and `reason` when they were given. For a
+//                         revocation: `grant_id`, and `reason` when one was given.
+//
+// The command puts everything in one spelling before it asks: a recipient typed as `ana` is
+// "User::\"ana\"", and `--parent 'Role::"x"'` reaches policy as kind "role", subject "x".
+//
+// Who may grant.
+@id("admins-may-grant")
+permit (
+  principal in Role::"REPLACE_ME_admin_role",
+  action == Action::"admin.grant",
+  resource == Resource::"admin.grants"
+);
+
+// Who may revoke. Its own permit, so the two can differ: withdrawing an entitlement is the
+// safe direction, and an on-call role that may revoke but not grant is a reasonable thing to
+// want.
+@id("admins-may-revoke")
+permit (
+  principal in Role::"REPLACE_ME_admin_role",
+  action == Action::"admin.revoke",
+  resource == Resource::"admin.grants"
+);
+
+// The admin actions are decided from the admin command line and nowhere else. Without this,
+// a web route or an agent tool that somebody protected with the same action would be
+// administering grants on these permits. Delete it if you administer grants from your own
+// surface, and say there which channel that surface establishes.
+@id("admin-actions-only-from-the-cli")
+forbid (
+  principal,
+  action in [Action::"admin.grant", Action::"admin.revoke"],
+  resource == Resource::"admin.grants"
+)
+unless { context has channel && context.channel == "cli" };
+
+// No grant without a justification. The reason is recorded on the grant and in the audit
+// trail, and an empty one is refused along with a missing one. Whether it is a good reason
+// is for whoever reads the record.
+@id("grant-requires-a-reason")
+forbid (
+  principal,
+  action == Action::"admin.grant",
+  resource == Resource::"admin.grants"
+)
+unless
+{ context has args && context.args has reason && context.args.reason != "" };
+
+// Nobody hands out the admin role itself, except from the break-glass role. Otherwise the
+// first administrator can mint the second, and the set of people who can change who is
+// entitled to what grows without anyone outside it agreeing.
+//
+// Written as "unless the proposal shows it is some other grant", so a proposal this policy
+// cannot read is refused rather than waved through. It compares names: list here every role
+// that confers the admin role, including any role placed beneath it in your role hierarchy.
+@id("admin-role-granted-only-under-break-glass")
+forbid (
+  principal,
+  action == Action::"admin.grant",
+  resource == Resource::"admin.grants"
+)
+unless
+{
+  principal in Role::"REPLACE_ME_break_glass_role" ||
+  (context has args &&
+   context.args has kind &&
+   context.args has subject &&
+   !(context.args.kind == "role" &&
+    context.args.subject == "REPLACE_ME_admin_role"))
+};
+
+// An operator does not grant to themself. The recipient reaches policy as a string, and
+// Cedar cannot turn the acting principal into one, so this is written once per operator:
+// copy it for each operator, naming them in both places. Where operators come and go, the same
+// rule is better held as data -- a deny-set on the `principal` argument of
+// Action::"admin.grant", granted to each operator in the grant store.
+@id("operator-does-not-grant-to-themself")
+forbid (
+  principal == User::"REPLACE_ME_operator",
+  action == Action::"admin.grant",
+  resource == Resource::"admin.grants"
+)
+when
+{
+  context has args &&
+  context.args has principal &&
+  context.args.principal == "User::\"REPLACE_ME_operator\""
+};

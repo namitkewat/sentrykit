@@ -63,7 +63,7 @@ from sentrykit.decorator import protect
 from sentrykit.engine import install
 from sentrykit.envelope import ENVELOPE_KEY, last_envelope
 from sentrykit.errors import AuditUnavailable, ConfigurationError, SentrykitError
-from sentrykit.policy.loader import pack_root
+from sentrykit.policy.loader import STARTERS, pack_root, pack_starter
 from sentrykit.registry import build_audit_sink, build_grant_store
 from sentrykit.stores.base import (
     WILDCARD_ACTION,
@@ -934,6 +934,65 @@ def _lint(files: Sequence[Path]) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return tuple(unparseable), tuple(unformatted)
 
 
+# --- policy starter ----------------------------------------------------------------------
+
+
+def _policy_starter(args: argparse.Namespace) -> int:
+    """List the shipped starters, or print or write one.
+
+    A starter is a policy file to copy and edit, so this command only ever reads the pack and
+    writes where it was told to: it wires no governor, opens no store and decides nothing.
+
+    Args:
+        args: The parsed ``policy starter`` arguments.
+
+    Returns:
+        :data:`EXIT_OK`.
+
+    Raises:
+        ConfigurationError: If no starter has the name given, if ``--out`` or ``--force`` was
+            passed without a name, or if the destination exists and ``--force`` was not
+            passed. An existing file is never overwritten on the strength of a default: the
+            likeliest thing at that path is the copy somebody has already edited.
+    """
+    name: str | None = args.name
+    out: str | None = args.out
+    force: bool = args.force
+
+    if name is None:
+        if out is not None or force:
+            raise ConfigurationError(
+                "--out and --force need the name of a starter; run `sentrykit policy "
+                "starter` with no arguments to list them"
+            )
+        width = max(len(starter) for starter in STARTERS)
+        for starter in STARTERS.values():
+            print(f"{starter.name.ljust(width)}  {starter.summary}")
+        return EXIT_OK
+
+    text = pack_starter(name)
+    if out is None:
+        print(text, end="")
+        return EXIT_OK
+
+    destination = Path(out)
+    if destination.is_dir():
+        # A directory means "put it in here": the copy takes the starter's name and the
+        # suffix a policy directory loads, since being loaded is what it was copied for.
+        destination = destination / f"{Path(name).stem}{DEFAULT_POLICY_GLOB.lstrip('*')}"
+    if destination.exists() and not force:
+        raise ConfigurationError(
+            f"{str(destination)!r} already exists; pass --force to overwrite it"
+        )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Written with LF endings on every platform, so the copy is the same bytes wherever it
+    # was made and the first diff a reviewer sees is the host's edit, not its line endings.
+    destination.write_text(text, encoding="utf-8", newline="\n")
+    print(f"Wrote the {Path(name).stem} starter to {destination}.")
+    print("Replace every name beginning REPLACE_ME before a policy source loads it.")
+    return EXIT_OK
+
+
 # --- grant / revoke ----------------------------------------------------------------------
 
 
@@ -1359,6 +1418,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     validate.add_argument("--json", action="store_true", help="Emit the findings as JSON.")
 
+    starter = policy_commands.add_parser(
+        "starter",
+        help="List, print or write a starter policy file to copy and edit.",
+        description=(
+            "A starter is a complete, commented Cedar file for something the shipped pack "
+            "cannot decide on your behalf: who may administer grants, and the ceilings on "
+            "your own callables' arguments. It is never loaded as policy. With no name, "
+            "lists the starters; with a name, prints that starter; with --out, writes it. "
+            "Copy it into your own reviewed policy directory and replace every name "
+            "beginning REPLACE_ME."
+        ),
+    )
+    starter.add_argument(
+        "name", nargs="?", default=None, help="Which starter (default: list them)."
+    )
+    starter.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="Write the starter here instead of printing it. A directory receives <name>.cedar.",
+    )
+    starter.add_argument(
+        "--force", action="store_true", help="Overwrite PATH if it already exists."
+    )
+
     grant = commands.add_parser(
         "grant",
         help="Confer a grant. Governed by the policy set and written to the audit log.",
@@ -1516,6 +1600,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             subcommand: str = args.policy_command
             if subcommand == "validate":
                 return _validate_policies(args)
+            if subcommand == "starter":
+                return _policy_starter(args)
         if command == "grant":
             return _run_grant(args)
         if command == "revoke":
