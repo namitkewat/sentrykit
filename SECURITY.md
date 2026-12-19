@@ -96,8 +96,8 @@ that is the layer sentrykit adds to the engine underneath it.
   statements, which means they can be reviewed, replayed and reasoned about. That is Cedar's
   strength and sentrykit inherits it; it composes with everything above, because the permit that
   resolves a chain is also the permit that can carry a ceiling.
-- **The record.** Every decision the engine makes about a call, and every administrative
-  mutation, is written to an append-only sink as a hash-chained record carrying the
+- **The record.** By default every decision the engine makes about a call, and always every
+  administrative mutation, is written to an append-only sink as a hash-chained record carrying the
   principal's effective attributes, the proposed and processed arguments, the determining
   policies and a hash of the exact policy set. Sensitive values are masked *before* the write
   — including a marked field inside a model or a dataclass argument — so the immutable store
@@ -105,9 +105,21 @@ that is the layer sentrykit adds to the engine underneath it.
   the arguments were, they are rendered once into plain JSON, so an argument cannot fail the
   record, be consumed by it, or make its hash disagree with what was written.
 
-  Two things are not recorded, because they are refused before there is a decision to
-  record: a call with **no principal** — an unauthenticated caller, or an id the grant store
-  has never heard of — and a call whose arguments do not fit the callable's signature. And
+  A host can choose to record less for an action, and the log then says so itself.
+  `audit_scope="exceptions"` leaves out a clean allow — allowed, nothing rejected, no engine
+  error, no obligation — and `audit_scope="none"` leaves out every decision for that action,
+  refusals included; either way the number left out is carried, inside the hash, on the next
+  record written. `audit_detail="compact"` keeps the principal's uid without the snapshot
+  and drops the proposal, and the record is marked compact inside its hash. A decision that
+  is left out never reaches the sink, so for those calls an unavailable sink refuses nothing.
+
+  Two things are not recorded by default, because they are refused before there is a decision
+  to record: a call with **no principal** — an unauthenticated caller, or an id the grant store
+  has never heard of — and a call whose arguments do not fit the callable's signature. The
+  first can be put on the record with `audit_unauthenticated`: one record per refused call,
+  naming a sentinel principal and the action the application declared, and holding nothing
+  the caller sent. It is off by default because an anonymous caller could otherwise make an
+  append-only log grow at will. And
   one thing stops a record being built: a sensitive argument whose masking strategy is not
   configured (`hmac` with no key). On a call that would have run, that refuses the call
   rather than write the value unmasked; on a call already being refused, the refusal stands
@@ -190,9 +202,10 @@ not a missing feature — and each one names the layer that does cover it.
   region the caller *is* entitled to says nothing about whether this job is theirs. Both
   halves are yours, and only the first is authorization. `examples/scenarios/` runs the
   sequence all three ways, including the one it does not win.
-- **It does not defend against denial of service.** Every call runs a Cedar evaluation and
-  writes an audit record. A caller who can trigger protected calls at will can make you do both
-  at their chosen rate. Rate limiting belongs at the edge.
+- **It does not defend against denial of service.** Every call runs a Cedar evaluation and,
+  by default, writes an audit record. A caller who can trigger protected calls at will can make
+  you do both at their chosen rate — and with `audit_unauthenticated` on, so can a caller with
+  no credentials at all. Rate limiting belongs at the edge.
 - **Break-the-glass is auditable, not restrained.** An emergency grant requires an entitlement,
   an explicit flag *and* a written justification, and it discharges a mandatory obligation into
   the audit trail — so it cannot be used quietly. It does not stop an entitled principal from

@@ -145,7 +145,7 @@ class AuditReport:
     log-reading.
 
     Aggregated by **outcome** rather than by decision, because ``allow``/``deny`` collapses
-    six materially different refusals (and both admin mutations) into two buckets, and an
+    eight materially different refusals (and both admin mutations) into two buckets, and an
     auditor asking "how often did a call fail validation" cannot get that back out again.
 
     Attributes:
@@ -174,6 +174,9 @@ class AuditReport:
             intact chain says nothing about these: the chain advances only on a successful
             write, so the records that survived an outage link perfectly across it. This is
             the only number in the report that can say the log is incomplete.
+        records_skipped: How many decisions the matched records say were left out on purpose,
+            by an action's ``audit_scope`` — the sum of their ``skipped_since_last_write``.
+            Not a loss: it is what tells a quiet period from one that was thinned.
     """
 
     window: AuditWindow
@@ -193,6 +196,7 @@ class AuditReport:
     chain: ChainVerdict | None = None
     verified: int = 0
     records_lost: int = 0
+    records_skipped: int = 0
 
 
 def build_report(
@@ -229,11 +233,13 @@ def build_report(
 
     decisions = mutations = allowed = denied = verified = 0
     records_lost = 0
+    records_skipped = 0
     refusals: list[AuthzAuditRecord] = []
 
     for record in matched:
         outcomes[record.outcome] += 1
         records_lost += record.dropped_since_last_write
+        records_skipped += record.skipped_since_last_write
         if record.action:
             actions[record.action] += 1
         principals[record.principal.uid] += 1
@@ -273,6 +279,7 @@ def build_report(
         chain=verify_chain(matched) if _spans_the_chain(window) else None,
         verified=verified,
         records_lost=records_lost,
+        records_skipped=records_skipped,
     )
 
 
@@ -495,6 +502,12 @@ def _tamper_evidence(report: AuditReport) -> list[str]:
             f"- Records lost: {report.records_lost}. The sink refused that many records, "
             "which were built and masked and never stored. The decisions they described still "
             "happened, and nothing here says what they were."
+        )
+    if report.records_skipped:
+        lines.append(
+            f"- Decisions left out: {report.records_skipped}. An action's `audit_scope` said "
+            "not to write them. That is configuration, not loss, and they were allowed calls "
+            "unless a scope of `none` is in use."
         )
     lines.append("")
     return lines

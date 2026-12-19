@@ -22,11 +22,12 @@ from dataclasses import dataclass
 from typing import Any, Final, ParamSpec, TypeVar, cast, overload
 
 from sentrykit.cedar import EntityRef
-from sentrykit.context import Principal, current_principal
+from sentrykit.context import Principal, boundary_channel, current_principal
 from sentrykit.engine import (
     ArgumentSpec,
     Governor,
     ResourceResolver,
+    current_governor,
     derive_action,
     get_governor,
 )
@@ -311,6 +312,34 @@ def resolve_call(
     return active, principal, target, meta.spec.bind(proposed, kwargs)
 
 
+def _admit_unauthenticated(meta: ProtectedMeta, refused: NoContext) -> None:
+    """Hand a refusal for having no principal to the governor, which may record it.
+
+    Called by the wrapper and not by :func:`resolve_call`, because that function also answers
+    "what would this call be decided as" for a caller that is only asking, and a question is
+    not a call somebody made. The governor writes a record only where the action's
+    ``audit_unauthenticated`` setting asks for one, and it is handed the callable's own
+    declaration and never the call's arguments.
+
+    The refusal is raised whatever happens here: with no governor installed there is nowhere
+    to record anything, and that is not this refusal's problem to report.
+
+    Args:
+        meta: The protected callable's metadata.
+        refused: The refusal about to be raised.
+    """
+    governor = meta.governor or current_governor()
+    if governor is None:
+        return
+    governor.record_unauthenticated(
+        meta.spec,
+        action=meta.action,
+        resource=meta.resource,
+        error=refused,
+        channel=boundary_channel() or "internal",
+    )
+
+
 def _wrap_sync(
     fn: Callable[P, T],
     meta: ProtectedMeta,
@@ -322,7 +351,11 @@ def _wrap_sync(
         # Before anything can refuse: a call that is turned away for having no principal
         # must not leave the previous caller's envelope readable as if it were its own.
         set_last_envelope(None)
-        active, principal, target, proposed = resolve_call(fn, meta, args, kwargs)
+        try:
+            active, principal, target, proposed = resolve_call(fn, meta, args, kwargs)
+        except NoContext as refused:
+            _admit_unauthenticated(meta, refused)
+            raise
         plan = active.plan(
             meta.spec,
             principal=principal,
@@ -344,7 +377,11 @@ def _wrap_async(
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
         set_last_envelope(None)
-        active, principal, target, proposed = resolve_call(fn, meta, args, kwargs)
+        try:
+            active, principal, target, proposed = resolve_call(fn, meta, args, kwargs)
+        except NoContext as refused:
+            _admit_unauthenticated(meta, refused)
+            raise
         plan = active.plan(
             meta.spec,
             principal=principal,
