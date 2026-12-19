@@ -7,6 +7,42 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+## [0.3.0] - 2026-12-19
+
+New capabilities on top of 0.1.2, and two security fixes that apply to 0.1.2 as well — read
+**Security** first if you mask audit values with an `@obligations` annotation. There is no
+0.2.0: that number was used by a rehearsal upload and an index never accepts a version twice.
+
+### Upgrading from 0.1.2
+
+Nothing that worked under 0.1.2 raises under 0.3.0, and every new setting defaults to the old
+behaviour. What an upgrade can still be felt in:
+
+- **`pydantic-settings` is no longer installed with sentrykit.** If your own code imports it
+  and relied on sentrykit to bring it in, depend on it yourself.
+- **`policy_set_hash` changes if you load `pack://`**, because the pack has five more
+  patterns. No existing decision changes. If you combine your own schema with the pack's,
+  yours must not declare an entity type named `Tenant`.
+- **Audit records of a call refused after the gate are now masked** where a permit's
+  obligation says so, and a narrowed call's envelope no longer quotes a sensitive argument's
+  pattern. Anything that read those values in clear was reading a leak.
+- **Existing audit logs verify unchanged.** The two new record fields are written, and
+  hashed, only when a host turns on the setting that produces them.
+- **The API reference no longer prints the value of a constant longer than a thousand
+  characters** — `sentrykit.policy.loader.PATTERNS` is the one this changes.
+
+### Security
+
+- **A masking obligation on a permit now holds when the call is refused after the gate.** A
+  permit carrying `@obligations("redact:account")` let the call through the gate; if the
+  argument layer then refused it — nothing the caller sent survived, or a required argument
+  had no default — the refusal's audit record read its obligations from the forbid policies,
+  found none, and wrote the proposed and rejected values in clear. Affects 0.1.2 and earlier
+  for any deployment that masks by obligation rather than with `Sensitive`.
+- **A narrowed call's envelope no longer shows a sensitive argument's pattern.** The audit
+  record and a refusal body withheld it; the envelope of a call that was narrowed and went
+  ahead quoted it in the rejection's reason, at every verbosity including `summary`.
+
 ### Added
 
 - **Rules for a list argument.** `each` holds every element of a list, tuple or set to a
@@ -61,7 +97,6 @@ All notable changes to this project are documented here. Format follows
   principal, and the action the application declared — and nothing the caller sent, so its
   size cannot be chosen by an anonymous caller. It is opt-in because it still lets anyone who
   can reach a protected callable make an append-only log grow.
-
 - **`sqlite://` backends for several worker processes on one host**, on the standard library
   alone: `SqliteAuditSink` and `SqliteGrantStore`, by DSN (`audit_sink="sqlite://./var/app.db"`,
   `grant_store="sqlite://./var/app.db"`) or by class. The database orders the chain — the tail
@@ -71,6 +106,15 @@ All notable changes to this project are documented here. Format follows
   detects someone who can write the file. Every grant is its own transaction, so two
   processes granting at once both land. It is a local file, not a network database.
 - **Python 3.14 is supported** and is in the test matrix.
+- **`sentrykit policy validate --app MODULE[:FACTORY]` reads argument ceilings against the
+  callables they are for.** A ceiling names arguments and a policy file knows nothing about
+  signatures, so `{"limt": {"maximum": 100}}` used to load, type-check and bound nothing. With
+  `--app` the command imports the application, finds every protected callable whatever
+  framework it is written for, and fails when a ceiling names an argument none of them
+  accepts. Which callables a ceiling is compared with follows the head of its policy; an
+  `action in ...` head may name a group, so only what is certain is an error and the rest is
+  a warning. `sentrykit.decorator.protected_callables()` and `PolicyAnnotation.action_scope`
+  are the two additions it is built on.
 
 ### Changed
 
@@ -94,18 +138,6 @@ All notable changes to this project are documented here. Format follows
   characters — in the HTML, the PDF and `llms-full.txt` alike — and the build has a time
   limit: fifteen minutes for `pixi run docs-pdf`, and `timeout-minutes` on the two workflow
   jobs that build the PDF.
-
-### Security
-
-- **A masking obligation on a permit now holds when the call is refused after the gate.** A
-  permit carrying `@obligations("redact:account")` let the call through the gate; if the
-  argument layer then refused it — nothing the caller sent survived, or a required argument
-  had no default — the refusal's audit record read its obligations from the forbid policies,
-  found none, and wrote the proposed and rejected values in clear. Affects 0.1.2 and earlier
-  for any deployment that masks by obligation rather than with `Sensitive`.
-- **A narrowed call's envelope no longer shows a sensitive argument's pattern.** The audit
-  record and a refusal body withheld it; the envelope of a call that was narrowed and went
-  ahead quoted it in the rejection's reason, at every verbosity including `summary`.
 
 ## [0.1.2] - 2026-12-19
 
