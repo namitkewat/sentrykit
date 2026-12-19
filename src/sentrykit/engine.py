@@ -62,6 +62,7 @@ from sentrykit.errors import (
     AuthzDenied,
     ConfigurationError,
     DefaultUnavailable,
+    NoContext,
     NoValidArguments,
     ReservedKey,
     SentrykitError,
@@ -1416,7 +1417,7 @@ class Governor:
             if notes is not None:
                 notes.decision = refused
             if record:
-                self._audit_refusal(invocation, refused, spec, exc)
+                self._audit_refusal(invocation, refused, spec, exc, settings)
             raise
 
         if notes is not None:
@@ -1518,7 +1519,7 @@ class Governor:
             if notes is not None:
                 notes.rejected = rejected
             if record:
-                self._audit_refusal(invocation, decision, spec, exc, rejected=rejected)
+                self._audit_refusal(invocation, decision, spec, exc, settings, rejected=rejected)
             raise
 
         trace: dict[str, object] = {}
@@ -1943,10 +1944,14 @@ class Governor:
 
     # --- audit ---------------------------------------------------------------------------
     #
-    # The whole reach of the audit trail into the decision pipeline is these three methods
-    # plus the two calls that reach them. They are no-ops unless a trail was wired, so a bare
+    # The whole reach of the audit trail into the decision pipeline is these methods plus the
+    # calls that reach them. They are no-ops unless a trail was wired, so a bare
     # ``Governor(policy_engine)`` takes exactly the path it would without auditing at all,
     # allocating nothing and touching no masking code.
+    #
+    # What a host chose to record -- ``audit_scope``, ``audit_detail`` -- is handed to the
+    # trail with the facts and decided there. Nothing in the pipeline asks whether a decision
+    # will be written.
 
     def _ceilings(self, decision: CedarDecision) -> tuple[ConstraintSet, ...]:
         """The argument ceilings declared by the policies that permitted this call.
@@ -2014,6 +2019,9 @@ class Governor:
         action whose authorization cannot be proven must not happen, so the
         :class:`~sentrykit.errors.AuditUnavailable` refuses the call before the side effect
         rather than after it.
+
+        That holds for a decision the trail writes. One the action's ``audit_scope`` leaves
+        out never reaches the sink, so a sink that is down cannot refuse it.
         """
         trail = self._audit
         if trail is None or not trail.enabled:
@@ -2031,6 +2039,8 @@ class Governor:
                 obligations=plan.obligations,
                 declared_sensitive=self._declared_sensitive(plan.spec),
                 argument_types=self._argument_types(plan.spec),
+                scope=plan.settings.audit_scope,
+                detail=plan.settings.audit_detail,
             )
         )
 
@@ -2040,6 +2050,7 @@ class Governor:
         decision: CedarDecision,
         spec: ArgumentSpec,
         error: SentrykitError,
+        settings: Settings,
         *,
         rejected: tuple[RejectedArgument, ...] = (),
     ) -> None:
@@ -2074,6 +2085,8 @@ class Governor:
                     declared_sensitive=self._declared_sensitive(spec),
                     argument_types=self._argument_types(spec),
                     argument=getattr(error, "name", None),
+                    scope=settings.audit_scope,
+                    detail=settings.audit_detail,
                 )
             )
         except ConfigurationError as misconfigured:
@@ -2100,6 +2113,72 @@ class Governor:
                     "action": str(invocation.action),
                     "outcome": outcome,
                 },
+            )
+
+    def record_unauthenticated(
+        self,
+        spec: ArgumentSpec,
+        *,
+        action: EntityRef,
+        resource: EntityRef | ResourceResolver | None,
+        error: NoContext,
+        channel: str = "internal",
+    ) -> None:
+        """Record a call that was refused because it had no principal, where the host asked.
+
+        Called by the ``@protect`` wrapper as it refuses, before any decision exists. It
+        writes nothing unless a sink is wired and the action's effective
+        ``audit_unauthenticated`` is on, and what it writes is built from the callable's own
+        declaration: the action, the callable's name and the resource. The call's arguments
+        are not passed in and are not read.
+
+        A resource that is resolved from the arguments is recorded as empty. Resolving it
+        would mean running the application's resolver on input nobody has vouched for, and
+        naming the synthesized default would state a resource the call was never going to be
+        decided against.
+
+        Nothing raised here is allowed to replace the refusal. A sink that is down, or
+        settings that cannot be read, are attached to ``error`` as its ``audit_failure`` and
+        logged, and the caller still receives the :class:`~sentrykit.errors.NoContext` it
+        was always going to.
+
+        Args:
+            spec: The protected callable's argument spec, read for its name only.
+            action: The action the callable declares.
+            resource: The resource it declares, a resolver, or ``None`` for the default.
+            error: The refusal being raised. A recording failure is attached to it.
+            channel: The channel the boundary reported for this request, where one did.
+        """
+        trail = self._audit
+        if trail is None or not trail.enabled:
+            return
+        try:
+            settings = apply_overrides(self._settings or get_settings(), action.id)
+            if not settings.audit_unauthenticated:
+                return
+            declared = (
+                ""
+                if callable(resource) and not isinstance(resource, EntityRef)
+                else str(resource or EntityRef(DEFAULT_RESOURCE_TYPE, action.id))
+            )
+            trail.record_unauthenticated(
+                action=str(action),
+                resource=declared,
+                callable_name=spec.name,
+                channel=channel,
+                reason=str(error),
+                scope=settings.audit_scope,
+            )
+        except (AuditUnavailable, ConfigurationError) as failure:
+            error.audit_failure = (
+                failure
+                if isinstance(failure, AuditUnavailable)
+                else AuditUnavailable("audit", str(failure))
+            )
+            _LOGGER.error(
+                "A call refused for having no principal could not be recorded; the refusal "
+                "itself still stands",
+                extra={"action": str(action), "error": str(failure)},
             )
 
     def invoke(self, fn: Callable[..., T], plan: Plan) -> T:

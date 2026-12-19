@@ -41,10 +41,12 @@ __all__ = [
     "Invocation",
     "Principal",
     "bind_context",
+    "boundary_channel",
     "clear_context",
     "current_environment",
     "current_principal",
     "establish",
+    "mark_boundary",
     "principal_context",
     "require_principal",
 ]
@@ -115,6 +117,13 @@ _principal_var: ContextVar[Principal | None] = ContextVar("sentrykit_principal",
 _environment_var: ContextVar[Mapping[str, object]] = ContextVar(
     "sentrykit_environment", default=_EMPTY_ENVIRONMENT
 )
+_boundary_var: ContextVar[Channel | None] = ContextVar("sentrykit_boundary", default=None)
+"""The channel of a boundary that looked for a principal and found none.
+
+Kept apart from the environment on purpose. The environment is what a decision is made
+against, and it is established together with a principal or not at all; this is only a label
+for the record of a call that never reached a decision.
+"""
 
 
 def _restore(variable: ContextVar[V], token: Token[V], empty: V) -> None:
@@ -416,6 +425,33 @@ def current_environment() -> Mapping[str, object]:
     return _environment_var.get()
 
 
+def mark_boundary(channel: Channel) -> None:
+    """Say which boundary a request with no principal arrived at.
+
+    Called by a context provider when it has looked for a principal and found none. It
+    establishes nothing a decision reads: no principal, no environment. It exists so that the
+    record of the refusal that follows, where ``audit_unauthenticated`` asks for one, can say
+    the call came over ``http`` or from an ``agent`` instead of looking like an in-process
+    call. The channel is the provider's own configuration, never something the caller sent.
+
+    :func:`clear_context` removes it, so releasing the request removes it too.
+
+    Args:
+        channel: The channel the provider establishes for the requests it does authenticate.
+    """
+    _boundary_var.set(channel)
+
+
+def boundary_channel() -> Channel | None:
+    """Return the channel :func:`mark_boundary` recorded for this context, if any.
+
+    Returns:
+        The channel of the boundary that found no principal, or ``None`` when no boundary
+        said so — which is the case for a plain in-process call.
+    """
+    return _boundary_var.get()
+
+
 def clear_context() -> None:
     """Drop the ambient principal, the environment, and the last decision envelope.
 
@@ -425,6 +461,7 @@ def clear_context() -> None:
     """
     _principal_var.set(None)
     _environment_var.set(_EMPTY_ENVIRONMENT)
+    _boundary_var.set(None)
     set_last_envelope(None)
 
 

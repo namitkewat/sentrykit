@@ -39,6 +39,26 @@ The knobs and their meaning:
     Which strategy an unqualified ``mask:`` obligation or a bare ``Sensitive()`` marker
     resolves to. ``hmac`` by default, because it is the only strategy that keeps records
     correlatable without keeping the value.
+``audit_scope``
+    Which decisions the audit trail writes. ``all``, the default, writes every one.
+    ``exceptions`` leaves out a decision only when the call was allowed, no argument was
+    rejected, the engine reported no error and the determining policies attached no
+    obligation — every refusal, every narrowed call and every call somebody attached an
+    obligation to is still written. ``none`` writes no decision record for the action at all,
+    refusals included: it is the host's explicit choice not to audit that action. A decision
+    left out is counted, and the count is carried on the next record the trail writes. Admin
+    mutations are written whatever this says.
+``audit_detail``
+    How much a written decision record carries. ``full``, the default, snapshots the
+    principal and keeps the proposal and the per-policy provenance. ``compact`` keeps the
+    principal's uid alone and drops the proposal and the provenance; the record says that it
+    is compact, and it cannot be replayed from its own snapshot.
+``audit_unauthenticated``
+    Whether a call refused for having no principal writes a record. Off by default, because
+    such a call can be made by anybody, as often as they like, and the log is append-only.
+
+Note that ``verbosity`` and the three ``audit_*`` settings are unrelated: the first decides
+what a *caller* is shown in the envelope, the others what the *record* holds.
 
 Note that ``redaction`` governs the caller-facing envelope and the operational logs only. It
 does **not** reach the audit path: masking before an immutable write is not configurable,
@@ -61,6 +81,8 @@ from sentrykit.errors import ConfigurationError
 __all__ = [
     "ENV_PREFIX",
     "ArgHandling",
+    "AuditDetail",
+    "AuditScope",
     "FailMode",
     "MaskDefault",
     "Settings",
@@ -94,6 +116,14 @@ stays at the bottom of the dependency graph — masking imports config, not the 
 round. The two are kept in step by a unit test.
 """
 
+AuditScope = Literal["all", "exceptions", "none"]
+"""Which decisions are written to the audit trail: every one, the ones that were not a clean
+allow, or none of them."""
+
+AuditDetail = Literal["full", "compact"]
+"""How much a written decision record carries: the whole snapshot, or the principal's uid
+with no proposal and no provenance."""
+
 ENV_PREFIX: Final = "SENTRYKIT_"
 """Environment-variable prefix, e.g. ``SENTRYKIT_VERBOSITY=debug``."""
 
@@ -122,6 +152,9 @@ class SettingsOverrides(TypedDict, total=False):
     audit_sink: str | None
     hmac_key: SecretStr | None
     mask_default: MaskDefault
+    audit_scope: AuditScope
+    audit_detail: AuditDetail
+    audit_unauthenticated: bool
 
 
 def _from_environment(names: Iterable[str]) -> dict[str, str]:
@@ -169,6 +202,9 @@ class Settings(BaseModel):
     audit_sink: str | None = None
     hmac_key: SecretStr | None = None
     mask_default: MaskDefault = "hmac"
+    audit_scope: AuditScope = "all"
+    audit_detail: AuditDetail = "full"
+    audit_unauthenticated: bool = False
 
     @model_validator(mode="before")
     @classmethod

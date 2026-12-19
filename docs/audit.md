@@ -1,8 +1,12 @@
 # Audit & compliance
 
-sentrykit emits one hash-chained record per authorization decision — allow *and* refusal —
-and per admin grant mutation. The yearly audit report is meant to be a query over that
-stream, not an afternoon of reading logs.
+By default sentrykit emits one hash-chained record per authorization decision — allow *and*
+refusal — and per admin grant mutation. The yearly audit report is meant to be a query over
+that stream, not an afternoon of reading logs.
+
+"By default" is doing work in that sentence. A host can say, per action, that less is
+written — and when it does, the log says so itself. See
+[Choosing what is recorded](#choosing-what-is-recorded).
 
 The audit log is **not** the operational log. `logging` output is ephemeral, may be verbose,
 and never contains sensitive values. The audit stream is a data product: masked before it is
@@ -48,13 +52,13 @@ record = sink.records[-1]
 
 | Group | Fields | Why it is there |
 | --- | --- | --- |
-| Identity | `record_id`, `sequence`, `timestamp`, `invocation_id`, `kind` | `invocation_id` is shared with the Cedar result, the `_authz` envelope and the operational logs, so the three cross-reference by id and never by copying payloads. |
+| Identity | `record_id`, `sequence`, `timestamp`, `invocation_id`, `kind`, `detail` | `invocation_id` is shared with the Cedar result, the `_authz` envelope and the operational logs, so the three cross-reference by id and never by copying payloads. `detail` is `full` unless the action was configured to keep a [compact](#how-much-a-record-keeps) record. |
 | Principal | `principal` (a `PrincipalSnapshot`: uid, roles, parents, attributes, constraints) | A **snapshot**, not a reference. Roles get revoked and attributes get corrected; a record that merely pointed at a principal would silently start describing a different one. |
 | Request | `action`, `resource`, `callable_name`, `channel`, `environment` | |
-| Outcome | `decision`, `outcome`, `reason` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, and `engine-error` for a refusal because a policy could not be evaluated. All are denials to the caller and completely different events to an auditor. |
+| Outcome | `decision`, `outcome`, `reason` | `outcome` is finer than allow/deny: `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`, `validation-failed`, `arguments-rejected`, `engine-error` for a refusal because a policy could not be evaluated, and `unauthenticated` for a call refused because it had no principal, written only [where you ask for it](#a-call-with-no-principal). All are denials to the caller and completely different events to an auditor. |
 | Arguments | `proposed`, `processed`, `rejected`, `defaults_applied`, `signature_defaults` | What was asked for, what the policy decided and passed, what it refused and why. A narrowed call is recorded as completely as a refused one, because "it ran, with these arguments rather than those" is a different fact from "it ran". `signature_defaults` names the governed parameters the *callable's* own default filled — policy checked that value and accepted it, and `processed` does not carry it, so the two sources stay distinguishable. |
 | Policy | `obligations`, `determining_policies`, `provenance`, `policy_set_hash`, `engine_errors` | `policy_set_hash` pins the logic so a decision replays; `provenance` says which source and which artifact each determining policy came from. |
-| Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write` | `verify_chain` recomputes `record_hash` over the whole record, then checks `prev_hash` and `sequence` against the record before. `masked` says which fields were masked and how. The last is what the chain cannot tell you: how many records were built and then refused by the sink before this one landed. |
+| Integrity | `masked`, `prev_hash`, `record_hash`, `dropped_since_last_write`, `skipped_since_last_write` | `verify_chain` recomputes `record_hash` over the whole record, then checks `prev_hash` and `sequence` against the record before. `masked` says which fields were masked and how. The last two are what the chain cannot tell you: how many records were built and then refused by the sink before this one landed, and how many decisions were [left out on purpose](#a-skipped-decision-is-admitted). |
 
 For the call above:
 
@@ -296,7 +300,13 @@ record it sits on, and `audit-report` sums it over the window:
 
 A record with nothing to admit omits the field from the data it hashes, so logs written before
 this existed verify unchanged. The reverse is not true: a record carrying a count cannot be read
-by an older install, so upgrade readers before writers.
+by an older install, so upgrade readers before writers. The same goes for the two fields
+[Choosing what is recorded](#choosing-what-is-recorded) adds — a skipped count and a `detail`
+of `compact` — which appear only on records that set them.
+
+A record the sink *refused* and a decision the host chose to *leave out* are different facts
+with different counts. `dropped_since_last_write` is the first: something went wrong.
+`skipped_since_last_write` is the second: something was configured.
 
 One limit worth knowing: the count lives in memory until a record lands, so a process that dies
 while its sink is down takes its unreported count with it. This narrows the window in which a
@@ -358,6 +368,216 @@ record hash differently per platform.
 (`jsonl://path?fsync=true`). A flush already survives process death; only a machine crash
 loses it.
 
+## Choosing what is recorded
+
+A full record of every decision is the right default and the wrong fit for some actions. A
+read that runs thousands of times a minute and is allowed every time fills the log with
+records nobody will query, each repeating the same principal snapshot. Three settings let a
+host say what the trail carries. Each is an ordinary setting — process-wide, by environment
+variable, or per action — and each defaults to what this page has described so far.
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `audit_scope` | `all`, `exceptions`, `none` | `all` |
+| `audit_detail` | `full`, `compact` | `full` |
+| `audit_unauthenticated` | `true`, `false` | `false` |
+
+```python
+from sentrykit import configure, override_action
+
+override_action("orders.search", audit_scope="exceptions", audit_detail="compact")
+configure(audit_unauthenticated=True)
+```
+
+```bash
+SENTRYKIT_AUDIT_SCOPE=exceptions
+SENTRYKIT_AUDIT_DETAIL=compact
+SENTRYKIT_AUDIT_UNAUTHENTICATED=true
+```
+
+A value that is not one of those, or a misspelled setting name, is refused when it is
+registered. A typo cannot quietly turn auditing off for an action.
+
+These are unrelated to `verbosity`, which decides what a *caller* is shown in the `_authz`
+envelope. Nothing here changes what a caller sees, and nothing here changes a decision.
+
+### Which decisions are written
+
+`audit_scope="all"` writes every decision.
+
+`audit_scope="exceptions"` leaves a decision out only when **all** of these hold:
+
+- the call was allowed;
+- no argument was rejected — nothing the caller proposed was refused or replaced, and no
+  default was withheld;
+- the engine reported no error;
+- the policies that permitted it attached no obligation.
+
+Everything else is written, exactly as under `all`: every refusal of every kind, every allowed
+call that was narrowed, every call allowed beside an engine error under `fail_mode="open"`, and
+every allowed call whose policy carries an obligation. That last one is deliberate. An
+obligation such as `notify:secops`, or a masking instruction, is a reviewed policy saying
+somebody cares about this decision, so it is never the one that goes unrecorded.
+
+`audit_scope="none"` writes **no decision record for the action at all, refusals included.**
+That is not a quieter log, it is no log: nobody will be able to show from the trail that the
+action was called, by whom, or that it was refused. It exists for an action a host has
+decided, in writing, not to audit, and setting it is that decision.
+
+Admin mutations are written whatever `audit_scope` says. A grant is never left out.
+
+### A skipped decision is admitted
+
+A decision that is left out is left out *before* it is given a place in the chain. It is
+never dropped by a sink: a sink that discarded a record it had been handed would leave a gap
+in the sequence, and verification would report tampering. So a log with decisions left out
+still verifies end to end, and its sequence numbers still run without a gap.
+
+Which means the chain alone cannot tell a quiet hour from a thinned one. The trail therefore
+counts what it leaves out and puts the count on the next record it writes:
+
+```python
+record.skipped_since_last_write   # 1284
+```
+
+One thousand two hundred and eighty-four decisions were made since the previous record and
+not written, because the scope of their action said so. Like `dropped_since_last_write`, the
+count is inside `record_hash` whenever it is not zero, so it cannot be edited or removed
+without breaking the record it sits on, and a record with nothing to admit omits the field,
+so a log written before the setting existed verifies unchanged. Summing it over a window says
+how much of that window is not in the log:
+
+```python
+sum(record.skipped_since_last_write for record in sink.query(window))
+```
+
+The count says how many, not which. It does not name the actions or the principals.
+
+Two limits, stated plainly. The count lives in memory until a record carries it, so a count
+not yet carried when the process exits is lost — and under `none` for every action, no record
+is ever written to carry one. And each process counts its own: with several workers on one
+log, each record carries what *its* writer skipped since that writer last wrote, so the
+figures are meaningful summed over a window and not record by record.
+
+A decision is only counted if it was about a call somebody made. `Governor.explain` and a
+`plan(record=False)` probe — filtering a tool manifest, a test asking what would happen — are
+not decisions about a call, are never written under any scope, and are not counted as skipped.
+
+### What leaving a record out costs when the sink is down
+
+A decision that is left out never touches the sink. Under `audit_scope="all"` and
+`fail_mode="closed"`, a call whose record cannot be written is refused: an action nobody can
+prove happened should not happen. Under `exceptions`, a clean allow has no record to write, so
+**it proceeds while the sink is down** — and under `none` every call to that action does. A
+call that *would* be written under `exceptions` — a narrowed one, one with an obligation — is
+still refused when its record cannot be.
+
+That is the trade the setting makes, and a host choosing it is choosing both halves: fewer
+records, and for exactly those calls, no fail-closed auditing. The same holds for anything
+else that only goes wrong while a record is being built. A sensitive argument whose masking
+strategy has no key refuses a call whose record must be written, and does not refuse one
+whose record is left out.
+
+### How much a record keeps
+
+`audit_detail="compact"` keeps a decision's record and makes it smaller. A compact record
+holds:
+
+- the identity fields, `kind` and `detail`;
+- the principal's **uid only**;
+- `action`, `resource`, `callable_name`, `channel`, `environment`;
+- `decision`, `outcome`, `reason`;
+- `processed`, `rejected`, `defaults_applied`, `signature_defaults`;
+- `obligations`, `determining_policies`, `policy_set_hash`, `engine_errors`;
+- `masked` and the chain fields.
+
+It drops the principal's roles, parents, attributes and described constraints, and it drops
+`proposed` and `provenance`. The dropped fields are present and empty, so every record has
+one shape.
+
+```python
+record.detail              # 'compact'
+record.principal.uid       # 'User::"alice"'
+record.principal.roles     # ()
+record.proposed            # {}
+record.processed           # {'region': 'eu', 'limit': 100}
+```
+
+A compact record says it is compact. `detail` is inside `record_hash` whenever it is not
+`full`, so a compact record cannot be passed off as a full one whose principal happened to
+have no roles. On a compact record an empty field means "not kept"; on a full one it means
+"there was none".
+
+What that costs: **a compact record cannot be replayed from its own snapshot.** It still pins
+the policy set and names the determining policies, but the principal's attributes and
+constraints as they stood at decision time are not in it, and if the grant store has moved on
+they are not anywhere. And since `proposed` is gone, what the caller asked for survives only
+where it was refused — each entry in `rejected` still carries the value it refused — or where
+it reached `processed` unchanged.
+
+Masking is unchanged. Everything a compact record keeps is masked exactly as in a full one,
+with the same plan; what it leaves out is never rendered at all. Mutation records are always
+written in full.
+
+### A call with no principal
+
+A protected call with no principal is refused before any decision exists: there is nobody to
+decide for, so no policy is consulted and, by default, **nothing is written**. Someone
+probing your protected routes without credentials is refused every time and appears nowhere
+in the trail.
+
+`audit_unauthenticated=True` writes one record for each such refusal:
+
+```python
+record.outcome            # 'unauthenticated'
+record.decision           # 'deny'
+record.principal.uid      # 'Unauthenticated::"anonymous"'
+record.action             # 'Action::"orders.search"'
+record.resource           # 'Tool::"orders"'
+record.channel            # 'http'
+record.proposed           # {}
+record.environment        # {}
+```
+
+The principal is a sentinel, exported as `sentrykit.audit.UNAUTHENTICATED_PRINCIPAL`. It is
+not a user: `Unauthenticated` is an entity type no principal is materialized as, so it cannot
+be confused with a real `User::"anonymous"`, and `AuditWindow(principal=...)` on it selects
+exactly these records. Keep that type name out of your own entity model.
+
+Everything else in the record is what the **application** declared on `@protect` — the
+action, the callable's name, the resource — plus the channel the boundary is configured with.
+**Nothing the caller sent is in it**: no arguments, no request environment, not the
+correlation id from their `x-request-id` header. The size of the record does not depend on
+the request. Three details follow from that rule:
+
+- A resource computed from the call's arguments is recorded as empty. The resolver is your
+  code, and it is not run on input nobody has vouched for.
+- No policy was evaluated, so `determining_policies` is empty and `policy_set_hash` is blank.
+- The record is never marked compact. There is nothing in it for `audit_detail` to leave out.
+
+It is **off by default, and this is why**: an unauthenticated caller decides how many
+requests to make. With this on, each one appends a record to a log that cannot be trimmed, so
+anybody who can reach a protected route can make the audit log grow at a rate they choose.
+The record is small and fixed in size, which bounds the cost of each request and not the
+number of them. Turn it on where something upstream limits that number. A deployment behind an
+authenticating gateway rarely sees these records at all — the gateway turns such requests
+away before they arrive — and there a non-zero count is itself the finding.
+
+The rest follows the other settings. `audit_scope="none"` for the action suppresses the
+record and counts it as skipped. Under `exceptions` it is written, because it is a refusal.
+Per-action overrides apply, so it can be on for the routes worth watching and off for a
+health check. And a sink failure while writing it never replaces the refusal: the caller
+still gets `NoContext`, with the failure attached as `audit_failure`.
+
+Where it is written is the `@protect` wrapper, because that is the first point at which an
+action is known. A boundary that finds no credentials refuses nothing itself — it establishes
+no principal and lets the request through to fail closed at the protected call — so a
+request that never reaches a protected callable is not a refused call and leaves no record.
+Three things that look similar are not recorded either: `require_principal()` called by your
+own code, which is your check and not a protected call; a tool manifest that shows an
+anonymous caller nothing, which is a listing and not a call; and asking
+`sentrykit.testing.explain` why a call would be refused.
+
 ## The yearly report is a query
 
 The point of a structured, queryable decision log is that the audit report is not an
@@ -394,10 +614,10 @@ exclusive.
 | denied | 3 |
 ```
 
-`allow`/`deny` is the wrong axis for a report. It folds seven materially different refusals —
+`allow`/`deny` is the wrong axis for a report. It folds eight materially different refusals —
 `denied`, `no-valid-arguments`, `default-unavailable`, `signature-default-rejected`,
-`validation-failed`, `arguments-rejected`, `engine-error` — into one bucket, and both admin mutations (`granted`,
-`revoked`) into the other. An auditor asking "how often did a call fail validation" could
+`validation-failed`, `arguments-rejected`, `engine-error`, `unauthenticated` — into one bucket,
+and both admin mutations (`granted`, `revoked`) into the other. An auditor asking "how often did a call fail validation" could
 never get that back out. Mutations get their own section for the same reason.
 
 The report also counts **determining policies**, which is the column that answers *which rule
@@ -442,7 +662,8 @@ document = render_markdown(report)
 ## Admin mutations are audited too
 
 A grant is as auditable as the call it later permits, so `AuditTrail.record_mutation` writes
-one record per change, with `kind="mutation"` and `outcome` of `granted` or `revoked`. The
+one record per change, with `kind="mutation"` and `outcome` of `granted` or `revoked` —
+always, and in full, whatever `audit_scope` and `audit_detail` say about decisions. The
 `sentrykit grant` and `sentrykit revoke` commands go through the governed path, so an allowed
 mutation leaves **two** records — the decision that permitted it, then the mutation itself —
 and a refused one leaves the refusal alone. A command run as an operator the grant store has
@@ -458,6 +679,10 @@ happened is an action that should not have happened. Under `open` the failure is
 One asymmetry worth knowing: a sink failure while recording a *refusal* is logged and
 swallowed. The call is already being refused, and replacing a precise `AuthzDenied` with an
 operational error would take away the answer the caller actually needs.
+
+And one consequence of [choosing what is recorded](#choosing-what-is-recorded): all of this is
+about a decision the trail writes. A decision an action's `audit_scope` leaves out never
+reaches the sink, so a sink that is down cannot refuse it under either mode.
 
 ## Reading records back
 

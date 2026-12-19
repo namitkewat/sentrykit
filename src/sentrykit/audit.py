@@ -36,10 +36,16 @@ from datetime import UTC, datetime
 from typing import Final, Literal, NamedTuple, TypeGuard
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 from sentrykit.cedar import CedarDecision
-from sentrykit.config import get_settings
+from sentrykit.config import AuditDetail, AuditScope, get_settings
 from sentrykit.constraints import RejectedArgument
 from sentrykit.context import Invocation, Principal
 from sentrykit.errors import AuditUnavailable
@@ -48,6 +54,7 @@ from sentrykit.stores.base import AuditSink, AuditWindow, PolicyBundle
 
 __all__ = [
     "GENESIS_HASH",
+    "UNAUTHENTICATED_PRINCIPAL",
     "AuditKind",
     "AuditOutcome",
     "AuditTrail",
@@ -66,6 +73,19 @@ standards' "two channels, never conflated". It reports on the trail, not from it
 GENESIS_HASH: Final = "0" * 64
 """The ``prev_hash`` of the first record in a chain. Fixed width, so a chain is scannable."""
 
+UNAUTHENTICATED_PRINCIPAL: Final = 'Unauthenticated::"anonymous"'
+"""The principal uid on the record of a call refused for having no principal at all.
+
+A sentinel, and not anybody: there was no caller to snapshot, so the record names an entity
+type no principal is materialized as. It cannot be mistaken for ``User::"anonymous"``, which
+is a real id a grant store may hold, and an :class:`~sentrykit.stores.base.AuditWindow`
+filtering on this uid selects exactly the calls that arrived with nobody behind them. Keep
+the ``Unauthenticated`` type out of your own entity model so that stays true.
+"""
+
+_UNAUTHENTICATED_TYPE: Final = "Unauthenticated"
+_UNAUTHENTICATED_ID: Final = "anonymous"
+
 AuditKind = Literal["decision", "mutation"]
 """Whether a record describes an authorization decision or an admin grant mutation."""
 
@@ -78,6 +98,7 @@ AuditOutcome = Literal[
     "default-unavailable",
     "signature-default-rejected",
     "validation-failed",
+    "unauthenticated",
     "granted",
     "revoked",
 ]
@@ -86,6 +107,10 @@ AuditOutcome = Literal[
 Finer-grained than ``decision`` on purpose. "Cedar permitted the call but every argument the
 caller proposed was refused" and "no policy permitted the call" are both denials to the
 caller and completely different events to an auditor.
+
+``unauthenticated`` is the one outcome no decision produced: the call was refused because it
+had no principal, before any policy was consulted. It is written only where
+``audit_unauthenticated`` asks for it.
 """
 
 _MUTATION_ACTIONS: Final[dict[str, str]] = {
@@ -227,6 +252,12 @@ class AuthzAuditRecord(BaseModel):
         invocation_id: Correlation id, shared with the Cedar result, the ``_authz`` envelope
             and the operational logs.
         kind: ``decision`` or ``mutation``.
+        detail: ``full``, or ``compact`` when the action's ``audit_detail`` setting said to
+            keep less. A compact record holds the principal's uid and none of their roles,
+            parents, attributes or constraints, and leaves :attr:`proposed` and
+            :attr:`provenance` empty, so it **cannot be replayed from its own snapshot** — an
+            empty field on it means "not kept", where on a full record it means "there was
+            none". Covered by :attr:`record_hash` whenever it is not ``full``.
         principal: The effective-principal snapshot.
         action: The action uid.
         resource: The resource uid.
@@ -264,6 +295,10 @@ class AuthzAuditRecord(BaseModel):
             sink between the previous record that landed and this one — the only thing that
             tells a quiet log from a log with a hole in it. Zero on all but a vanishing
             number of records, and covered by :attr:`record_hash` whenever it is not.
+        skipped_since_last_write: How many decisions the trail left out, because the
+            ``audit_scope`` of their action said to, between the previous record that landed
+            and this one. It is what tells a quiet log from a thinned one, and it is covered
+            by :attr:`record_hash` whenever it is not zero.
         prev_hash: The previous record's :attr:`record_hash`, or :data:`GENESIS_HASH`.
         record_hash: This record's digest, over everything above.
     """
@@ -275,6 +310,7 @@ class AuthzAuditRecord(BaseModel):
     timestamp: datetime
     invocation_id: str
     kind: AuditKind = "decision"
+    detail: AuditDetail = "full"
 
     principal: PrincipalSnapshot
     action: str = ""
@@ -302,9 +338,27 @@ class AuthzAuditRecord(BaseModel):
     masked: dict[str, MaskStrategyName] = Field(default_factory=dict)
     grant: dict[str, object] | None = None
     dropped_since_last_write: int = 0
+    skipped_since_last_write: int = 0
 
     prev_hash: str = GENESIS_HASH
     record_hash: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Leave out :attr:`detail` and :attr:`skipped_since_last_write` where neither is set.
+
+        Every rendering of a record goes through here — the payload the hash covers and the
+        line a sink writes alike — so a record made under the default settings is, key for
+        key, the record it was before either field existed. That keeps two things true at
+        once: a log written earlier still verifies, and a log written now with nothing
+        chosen can still be read by an install that has never heard of these fields.
+        """
+        rendered: dict[str, object] = handler(self)
+        if self.detail == "full":
+            rendered.pop("detail", None)
+        if not self.skipped_since_last_write:
+            rendered.pop("skipped_since_last_write", None)
+        return rendered
 
     def payload(self) -> dict[str, object]:
         """Render everything the hash covers — that is, every field but :attr:`record_hash`.
@@ -312,11 +366,12 @@ class AuthzAuditRecord(BaseModel):
         :attr:`prev_hash` **is** covered, which is what binds the chain: re-pointing a record
         at a different predecessor changes its own hash too.
 
-        :attr:`dropped_since_last_write` and :attr:`signature_defaults` are covered only when
-        they are set, and that asymmetry is deliberate. A log written before a field existed
-        hashed a payload without the key, so a key that always appeared — even at its default
-        — would change every one of those digests and make an existing log fail
-        re-verification. Omitting an unset one is still tamper-evident in both directions:
+        :attr:`dropped_since_last_write`, :attr:`signature_defaults`,
+        :attr:`skipped_since_last_write` and a :attr:`detail` other than ``full`` are covered
+        only when they are set, and that asymmetry is deliberate. A log written before a
+        field existed hashed a payload without the key, so a key that always appeared — even
+        at its default — would change every one of those digests and make an existing log
+        fail re-verification. Omitting an unset one is still tamper-evident in both directions:
         forging a count to zero drops the key and forging one onto a clean record adds it, and
         either way the payload, and so the hash, is no longer the one that was written.
 
@@ -333,6 +388,13 @@ class AuthzAuditRecord(BaseModel):
             rendered.pop("dropped_since_last_write", None)
         if not self.signature_defaults:
             rendered.pop("signature_defaults", None)
+        # The serializer has already left these two out of a record that set neither. Stated
+        # again here because this method is the pre-image, and what it emits should be
+        # readable from it without knowing how the model serializes.
+        if self.detail == "full":
+            rendered.pop("detail", None)
+        if not self.skipped_since_last_write:
+            rendered.pop("skipped_since_last_write", None)
         return rendered
 
     def compute_hash(self) -> str:
@@ -345,20 +407,24 @@ class AuthzAuditRecord(BaseModel):
         prev_hash: str,
         sequence: int,
         dropped_since_last_write: int = 0,
+        skipped_since_last_write: int = 0,
     ) -> AuthzAuditRecord:
         """Return a copy positioned in a chain, with :attr:`record_hash` computed.
 
-        All three arguments are the record's position in the log rather than anything the
-        decision knew, which is why the loss count arrives here and not at build time: it is
-        only knowable once the preceding writes have been attempted. Carrying it through this
-        method is what keeps it inside the digest — a count applied after the hash was
-        computed could be stripped off without trace, and a count applied by a second
-        ``model_copy`` at the call site would put chain state in two places.
+        Every argument is the record's position in the log rather than anything the
+        decision knew, which is why the two counts arrive here and not at build time: what
+        was lost or left out before a record is only knowable when it is about to be written.
+        Carrying them through this method is what keeps them inside the digest — a count
+        applied after the hash was computed could be stripped off without trace, and a count
+        applied by a second ``model_copy`` at the call site would put chain state in two
+        places.
 
         Args:
             prev_hash: The predecessor's hash, or :data:`GENESIS_HASH` for the first record.
             sequence: Position in the chain.
             dropped_since_last_write: Records the sink refused since the last one it accepted.
+            skipped_since_last_write: Decisions left out by their action's ``audit_scope``
+                since the last record the sink accepted.
 
         Returns:
             The chained record, ready to write.
@@ -370,6 +436,7 @@ class AuthzAuditRecord(BaseModel):
                 "prev_hash": prev_hash,
                 "sequence": sequence,
                 "dropped_since_last_write": dropped_since_last_write,
+                "skipped_since_last_write": skipped_since_last_write,
                 "record_hash": "",
             }
         )
@@ -582,6 +649,11 @@ class DecisionFacts:
             own to read, so the declared type says where its sensitive fields are.
         argument: The argument a refusal is about, when it is about one. If that argument is
             sensitive, the pattern its ``reason`` quotes is withheld from the record.
+        scope: The effective ``audit_scope`` of the action. The trail reads it to decide
+            whether this decision is written or counted as left out; the engine only reports
+            it.
+        detail: The effective ``audit_detail`` of the action, which decides how much of the
+            decision a written record keeps.
     """
 
     invocation: Invocation
@@ -598,6 +670,33 @@ class DecisionFacts:
     engine_errors: tuple[str, ...] = ()
     argument_types: Mapping[str, object] = field(default_factory=dict)
     argument: str | None = None
+    scope: AuditScope = "all"
+    detail: AuditDetail = "full"
+
+
+def _is_left_out(facts: DecisionFacts) -> bool:
+    """Whether the action's ``audit_scope`` says this decision is not written.
+
+    ``none`` leaves out everything. ``exceptions`` leaves out one thing only, the decision
+    nobody would come looking for: the call was allowed, nothing the caller proposed was
+    refused or replaced, the engine reported no error, and the policies that permitted it
+    attached no obligation. An obligation — ``notify:secops``, a masking instruction — is a
+    reviewed policy saying somebody cares about this decision, so it is written.
+
+    Anything that is not exactly one of those two scopes is written. A scope this function
+    does not recognise has to fall on the side of the record, not away from it.
+    """
+    if facts.scope == "none":
+        return True
+    if facts.scope != "exceptions":
+        return False
+    return (
+        facts.allowed
+        and facts.outcome == "allowed"
+        and not facts.rejected
+        and not facts.engine_errors
+        and not facts.obligations
+    )
 
 
 class AuditTrail:
@@ -629,6 +728,8 @@ class AuditTrail:
         "_prev_hash",
         "_sequence",
         "_sink",
+        "_skip_lock",
+        "_skipped",
         "_strict",
     )
 
@@ -655,6 +756,15 @@ class AuditTrail:
         # chain is read-modify-write state. Taken in :meth:`_append` only: nothing can reach a
         # trail before its constructor returns, so :meth:`_resume` needs no protection.
         self._lock = threading.Lock()
+        # Decisions left out by their action's ``audit_scope`` and not yet admitted by a
+        # record. Like ``_dropped`` it starts at zero and lives only here: a count no record
+        # has carried when the process exits goes with it, and each process counts its own.
+        self._skipped: int = 0
+        # Its own lock, and not the one above. That one is held across the sink's write, and
+        # the point of leaving a decision out is that it does not wait on the sink — a
+        # skipped decision that queued behind another record's ``fsync`` would have saved
+        # the write and kept the latency.
+        self._skip_lock = threading.Lock()
         if sink is not None:
             self._resume(sink)
 
@@ -705,19 +815,36 @@ class AuditTrail:
         return masker
 
     def record(self, facts: DecisionFacts) -> AuthzAuditRecord | None:
-        """Build, mask, chain and write one decision record.
+        """Build, mask, chain and write one decision record — or leave it out, and count it.
+
+        Whether a decision is written is decided here, before anything is built and before
+        the chain is touched, from the ``audit_scope`` the facts carry. It is never decided
+        in a sink: a sink that dropped a record it had been handed would leave a hole in the
+        sequence, and verification would rightly call that tampering. A decision left out
+        here took no place in the chain, so the chain stays whole, and the next record the
+        trail writes says how many there were in
+        :attr:`AuthzAuditRecord.skipped_since_last_write`.
+
+        A decision left out never reaches the sink, which has a consequence a host choosing
+        ``exceptions`` or ``none`` is choosing with it: that call cannot be refused because
+        the sink is down, and no record is built for it, so nothing about building one — a
+        masking key that is not configured — can refuse it either.
 
         Args:
-            facts: What the engine decided.
+            facts: What the engine decided, and the audit settings of the action it decided.
 
         Returns:
-            The written record, or ``None`` when auditing is disabled.
+            The written record, or ``None`` when auditing is disabled or the decision was
+            left out by its action's ``audit_scope``.
 
         Raises:
             AuditUnavailable: If the sink refused the write and ``strict`` is set.
         """
         if self._sink is None:
             # Disabled: return before anything is built. An unaudited governor pays nothing.
+            return None
+        if _is_left_out(facts):
+            self._count_skipped(facts.invocation.action, facts.scope)
             return None
         record, context = self._mask(facts)
         written = self._append(record)
@@ -780,6 +907,96 @@ class AuditTrail:
         )
         return self._append(record)
 
+    def record_unauthenticated(
+        self,
+        *,
+        action: str,
+        resource: str = "",
+        callable_name: str = "",
+        channel: str = "internal",
+        reason: str | None = None,
+        scope: AuditScope = "all",
+    ) -> AuthzAuditRecord | None:
+        """Write a record for a call refused because it had no principal.
+
+        No decision was made about such a call, so there are no facts to mask: the record is
+        assembled from what the application declared and from nothing the caller sent. It
+        holds no arguments, no environment and no correlation id of the caller's, which is
+        what keeps an anonymous caller from choosing how large a record in an append-only log
+        is. The principal is the :data:`UNAUTHENTICATED_PRINCIPAL` sentinel and the outcome
+        is ``unauthenticated``.
+
+        No policy was evaluated, so the record names no determining policy and pins no
+        policy set. It is never marked compact, whatever the action's ``audit_detail``:
+        there is nothing in it for that setting to leave out.
+
+        Args:
+            action: The action the protected callable declares, as a uid.
+            resource: The resource it declares, as a uid, or empty when the resource depends
+                on the call's arguments and so was never settled.
+            callable_name: Qualified name of the protected callable.
+            channel: The channel a boundary reported for the request. Never taken from the
+                caller.
+            reason: The refusal, as the caller received it.
+            scope: The effective ``audit_scope`` of the action. ``none`` leaves the record
+                out and counts it; under ``exceptions`` it is written, because it is a
+                refusal.
+
+        Returns:
+            The written record, or ``None`` when auditing is disabled or the action's scope
+            is ``none``.
+
+        Raises:
+            AuditUnavailable: If the sink refused the write and ``strict`` is set. The caller
+                of this method is already refusing the call and must not let this replace
+                that refusal.
+        """
+        if self._sink is None:
+            return None
+        if scope == "none":
+            self._count_skipped(action, scope)
+            return None
+        record = AuthzAuditRecord(
+            record_id=uuid4().hex,
+            timestamp=datetime.now(UTC),
+            # Generated, never the request's own id: that one is a header the caller sets.
+            invocation_id=uuid4().hex,
+            kind="decision",
+            principal=PrincipalSnapshot(
+                uid=UNAUTHENTICATED_PRINCIPAL,
+                type=_UNAUTHENTICATED_TYPE,
+                id=_UNAUTHENTICATED_ID,
+            ),
+            action=action,
+            resource=resource,
+            callable_name=callable_name,
+            channel=channel,
+            decision="deny",
+            outcome="unauthenticated",
+            reason=reason,
+        )
+        written = self._append(record)
+        _LOGGER.debug(
+            "Recorded a call refused for having no principal",
+            extra={"invocation_id": record.invocation_id, "action": action},
+        )
+        return written
+
+    def _count_skipped(self, action: object, scope: str) -> None:
+        """Count one decision left out by its action's ``audit_scope``.
+
+        The count is carried out on the next record :meth:`_append` lands. Only calls about
+        an invocation somebody made reach here; an explanation and an unrecorded probe never
+        come to the trail at all, so they are not counted as something it left out.
+        """
+        with self._skip_lock:
+            self._skipped += 1
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Left an authorization decision out of the audit trail",
+                extra={"action": str(action), "audit_scope": scope},
+            )
+
     def query(self, window: AuditWindow) -> Iterable[AuthzAuditRecord]:
         """Read records back from the sink.
 
@@ -834,6 +1051,11 @@ class AuditTrail:
         invocation = facts.invocation
         decision = facts.decision
         determining = tuple(decision.determining_policies)
+        # A compact record keeps less; it does not mask less. Everything it keeps goes
+        # through the same plan in the same order as below, and what it leaves out — the
+        # snapshot's detail, the proposal, the provenance — is never rendered at all, so no
+        # value is touched on the way to being discarded.
+        compact = facts.detail == "compact"
 
         # The proposed arguments are already carried in ``proposed``; leaving Cedar's copy of
         # them in the environment would mean masking the same values twice, in two shapes,
@@ -860,7 +1082,7 @@ class AuditTrail:
             reason = withhold_pattern(reason)
 
         provenance: tuple[dict[str, object], ...] = ()
-        if self._bundle is not None:
+        if self._bundle is not None and not compact:
             provenance = tuple(
                 entry.as_record()
                 for entry in self._bundle.provenance_for(
@@ -875,7 +1097,18 @@ class AuditTrail:
             timestamp=invocation.now or datetime.now(UTC),
             invocation_id=invocation.id,
             kind="decision",
-            principal=self._snapshot(invocation.principal, masker, plan),
+            detail="compact" if compact else "full",
+            principal=(
+                # The uid alone. ``type`` and ``id`` are the uid in two halves, and every
+                # other field is left at its empty default so the snapshot keeps its shape.
+                PrincipalSnapshot(
+                    uid=str(invocation.principal.uid),
+                    type=invocation.principal.type,
+                    id=invocation.principal.id,
+                )
+                if compact
+                else self._snapshot(invocation.principal, masker, plan)
+            ),
             action=str(invocation.action),
             resource=str(invocation.resource),
             callable_name=invocation.callable_name,
@@ -884,7 +1117,7 @@ class AuditTrail:
             decision="allow" if facts.allowed else "deny",
             outcome=facts.outcome,
             reason=reason,
-            proposed=rendered(invocation.proposed),
+            proposed={} if compact else rendered(invocation.proposed),
             processed=rendered(facts.processed),
             rejected=rejected,
             defaults_applied=rendered(facts.defaults_applied),
@@ -921,6 +1154,12 @@ class AuditTrail:
         :attr:`AuthzAuditRecord.dropped_since_last_write`, and the hole stops being invisible
         to everyone but whoever was reading the operational log at the time.
 
+        And it carries out what was left out on purpose. The decisions an ``audit_scope``
+        skipped since the last record landed ride on this one as
+        :attr:`AuthzAuditRecord.skipped_since_last_write`, and are taken off the count only
+        once the sink has accepted it — a record the sink refused has admitted nothing, so
+        the next one to land carries the same decisions again.
+
         Returns:
             The chained record. It is returned even when a non-strict write failed, because
             the record still describes the decision — but the chain does not advance, so the
@@ -941,6 +1180,11 @@ class AuditTrail:
         # describe, and a refused write could no longer leave the chain where it was, because
         # the next record would already have linked past it.
         with self._lock:
+            # Read once, and the same number is taken off again below. A decision skipped
+            # while this record is being written is not on it, so it must stay counted for
+            # the next one; zeroing the count on success would lose it.
+            with self._skip_lock:
+                skipped = self._skipped
             # Positioned twice on purpose. This first one is what a failure reports and
             # returns if the sink cannot even be entered; the one inside is the record that
             # is written, built on a tail no other writer can move.
@@ -948,6 +1192,7 @@ class AuditTrail:
                 prev_hash=self._prev_hash,
                 sequence=self._sequence,
                 dropped_since_last_write=self._dropped,
+                skipped_since_last_write=skipped,
             )
             try:
                 with _exclusively(sink) as shared:
@@ -957,6 +1202,7 @@ class AuditTrail:
                             prev_hash=self._prev_hash,
                             sequence=self._sequence,
                             dropped_since_last_write=self._dropped,
+                            skipped_since_last_write=skipped,
                         )
                     sink.write(chained)
             except AuditUnavailable as exc:
@@ -986,6 +1232,9 @@ class AuditTrail:
             self._prev_hash = chained.record_hash
             self._sequence += 1
             self._dropped = 0
+            if skipped:
+                with self._skip_lock:
+                    self._skipped -= skipped
         return chained
 
     def _follow(self, sink: AuditSink) -> None:
@@ -1050,6 +1299,8 @@ def build_facts(
     declared_sensitive: Mapping[str, MaskStrategyName | None] | None = None,
     argument_types: Mapping[str, object] | None = None,
     argument: str | None = None,
+    scope: AuditScope = "all",
+    detail: AuditDetail = "full",
 ) -> DecisionFacts:
     """Assemble :class:`DecisionFacts`, filling the engine-error list from ``decision``.
 
@@ -1070,6 +1321,8 @@ def build_facts(
         declared_sensitive: The callable's ``Sensitive`` markers.
         argument_types: Each parameter's declared type, by name.
         argument: The argument a refusal is about, when it is about one.
+        scope: The effective ``audit_scope`` of the action.
+        detail: The effective ``audit_detail`` of the action.
 
     Returns:
         The assembled facts, with every collection copied so a later mutation of the
@@ -1090,4 +1343,6 @@ def build_facts(
         engine_errors=tuple(decision.errors),
         argument_types=dict(argument_types or {}),
         argument=argument,
+        scope=scope,
+        detail=detail,
     )

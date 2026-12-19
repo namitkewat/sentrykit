@@ -166,7 +166,7 @@ def explain(
         # there is no proposal to report: only that the call fails closed.
         return Explanation(
             allowed=False,
-            outcome="denied",
+            outcome="unauthenticated",
             action=str(meta.action),
             resource=str(meta.resource) if isinstance(meta.resource, EntityRef) else None,
             error=type(refused).__name__,

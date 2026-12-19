@@ -71,7 +71,14 @@ from typing import Final, Generic, TypeVar
 
 from sentrykit.cedar import EntityRef
 from sentrykit.config import Settings, Verbosity, settings_for
-from sentrykit.context import Channel, ContextScope, Principal, clear_context, establish
+from sentrykit.context import (
+    Channel,
+    ContextScope,
+    Principal,
+    clear_context,
+    establish,
+    mark_boundary,
+)
 from sentrykit.envelope import current_recorder, record_decisions, set_last_envelope
 from sentrykit.errors import (
     ArgumentRejected,
@@ -852,6 +859,10 @@ class BaseContextProvider(Generic[RequestT]):
             # Not merely "establish nothing": actively neutralize whatever a previous request
             # on this thread or task may have left behind. See the module docstring.
             clear_context()
+            # After the clear, and nothing a decision reads: only the label a record of the
+            # refusal to come carries, so a probe over HTTP is not written down as an
+            # in-process call. It is this provider's own setting, not the caller's.
+            mark_boundary(self._channel)
             return None
         return establish(principal, **self.environment_for(narrowed))
 

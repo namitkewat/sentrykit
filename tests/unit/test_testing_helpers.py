@@ -243,7 +243,8 @@ def test_explain_reports_a_call_with_no_principal_as_the_refusal_it_is(
 
     assert not explanation.allowed
     assert explanation.error == "NoContext"
-    assert explanation.outcome == "denied"
+    # The same word the audit record uses for it, where the host asked for that record.
+    assert explanation.outcome == "unauthenticated"
     assert explanation.principal is None
     assert explanation.action == 'Action::"tool.search_orders"'
     assert explanation.resource == 'Tool::"orders"'
