@@ -18,7 +18,7 @@ that nobody spells is still public, because the function that returns it is.
 
 ---
 
-## `sentrykit` — the top-level surface (80 names)
+## `sentrykit` — the top-level surface (81 names)
 
 This is the import people write. Everything in it is **public**.
 
@@ -35,6 +35,7 @@ This is the import people write. Everything in it is **public**.
 | `get_governor` / `current_governor` / `set_governor` / `use_governor` | public | Process-default lifecycle: fetch, peek, replace, scope. Tests and multi-tenant hosts need all four. |
 | `Plan` | public | A decided-but-not-performed invocation — the seam for anyone who wants the decision without the call. |
 | `ArgumentSpec` | public | How the engine describes a protected callable's arguments; part of the `Governor` signature. |
+| `Explanation` | public | What `Governor.explain` returns: a decision described in full without being made. Named publicly because it is a return type, and a host's test helpers annotate with it. |
 | `Injected` | public | The marker for a parameter a framework supplies rather than the caller proposes (`Annotated[Session, Injected]`). Without a public name there is no way to keep an application's own dependency out of policy and the audit record. |
 
 ### Context
@@ -128,7 +129,7 @@ already says.
 
 ---
 
-## `sentrykit.policy` (13 names)
+## `sentrykit.policy` (17 names)
 
 | name | verdict | why |
 | --- | --- | --- |
@@ -136,7 +137,8 @@ already says.
 | `LinkedPolicySource` | public | Linked templates as a source that composes like any other. |
 | `load_pack` | public | Load the pack without going through a DSN. |
 | `link_template` / `TemplateLink` | public | Link a template into a concrete policy *and* the grant that records it as revocable data. Both halves are the point. |
-| `PATTERNS` | public | The eight shipped patterns, keyed by name (`rbac` … `jit-elevation`). Read by the docs, the CLI and the scenario tests. |
+| `PATTERNS` | public | The thirteen shipped patterns, keyed by name (`rbac` … `channel`). Read by the docs, the CLI and the scenario tests. |
+| `STARTERS` / `PackStarter` / `pack_starter` / `STARTER_SUFFIX` | public | The files a host copies and edits — admin permits, argument ceilings — and the suffix that keeps them out of the policy glob. Read by `sentrykit policy starter`. |
 | `PackPattern` | public | One pattern's description: file, purpose, what it declares. |
 | `pack_root` / `pack_schema` / `pack_template` | public | Where the pack lives, its schema text, one template's text — everything needed to copy a pattern into your own directory. |
 | `PACK_NAME` (`"pack"`) | public | The source name the pack namespaces its policy ids under; a determining-policy id is unreadable without it. |
@@ -145,7 +147,7 @@ already says.
 
 ---
 
-## `sentrykit.stores` (21 names)
+## `sentrykit.stores` (23 names)
 
 | name | verdict | why |
 | --- | --- | --- |
@@ -158,8 +160,24 @@ already says.
 | `FilesystemPolicySource` | public | `file://` — the reference policy source. |
 | `InMemoryGrantStore` / `JsonFileGrantStore` | public | `memory://` and `jsonfile://`. The CLI needs a store that survives a process exit, which is why the second one exists. |
 | `InMemoryAuditSink` / `JsonlAuditSink` / `NullAuditSink` | public | `memory://`, `jsonl://`, and the discard sink that is the default when none is configured. |
+| `SqliteAuditSink` / `SqliteGrantStore` | public | `sqlite://`: the backends for several worker processes on one host, and the reference for a backend that orders the chain itself. Imported lazily, like the other optional backends. |
 | `InMemoryTokenVault` | public | The reversible mapping behind `tokenize` masking — deliberately a separate object, because a reversible map must not live in the immutable audit store. |
 | `CompositePolicySource` / `CompositeGrantStore` / `CompositeAuditSink` | public | Multiplicity. Each satisfies the same Protocol, so the core still talks to exactly one instance. |
+
+---
+
+## `sentrykit.testing` (7 names)
+
+Imported by a host's test suite, never by its application. Not re-exported from `sentrykit`,
+so that reaching for a test helper is a visible import.
+
+| name | verdict | why |
+| --- | --- | --- |
+| `as_principal` | public | Establish who is calling for a block of test code. |
+| `explain` | public | `Governor.explain` for a protected callable, resolved the way the decorator would. |
+| `assert_allowed` / `assert_refused` | public | The two claims every policy test makes. |
+| `assert_narrowed` / `assert_not_narrowed` | public | The claim only this library needs: what became of the arguments. |
+| `recorded` | public | Read what the trail wrote during a block, without diverting it. |
 
 ---
 

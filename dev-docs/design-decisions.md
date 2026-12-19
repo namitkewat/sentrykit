@@ -2006,3 +2006,333 @@ attestations were already produced by the publish action and needed nothing.
 
 **Not done.** Python 3.14 is not in the matrix: `cedarpy` ships a wheel per CPython version
 and a 3.14 wheel was not verified.
+
+## ADR-052 — A list argument is governed by saying `each`, and is rejected whole
+**Decision.** `ArgumentConstraint` gains `each` (a nested constraint every element must
+satisfy), `min_items`, `max_items` and `max_length`. Nothing is read element-wise unless a
+constraint says `each`.
+
+**Why it was missing, and why the existing behaviour stays.** `allow`, `pattern` and the
+bounds compare a value as a whole and reject a container outright. That is deliberate:
+admitting a list because each element is permitted would silently widen a rule written about
+one value. But it left `regions: list[str]` ungovernable, and an argument nobody can govern is
+an argument left ungoverned. The new rules are a second vocabulary, written about a
+collection, and a constraint that mixes the two is reported as unsatisfiable when it is
+written. A constraint that uses none of the new fields behaves byte for byte as before, which
+a regression block in `tests/unit/test_collection_rules.py` holds.
+
+**One failing element rejects the argument.** The alternative — drop the offending elements
+and pass the rest — is a repair, and CLAUDE.md §1 forbids the nearest thing to it, the clamp.
+It is also unsafe in a way a clamp is not: a list is as often an exclusion list as an
+inclusion list, and removing an entry from `exclude_regions` *widens* what the callable does.
+Reject-and-refill hands the callable either the caller's own list, every element permitted,
+or the default the grant wrote down, never a third list neither proposed.
+
+**Details that are choices.** `each` accepts list, tuple, set and frozenset and nothing else:
+a mapping has no single reading of "each element", and an iterator would be consumed before
+the callable received it. An empty collection passes `each`; pair it with `min_items`.
+`None` is not a collection, so `regions: list[str] | None = None` under `each` with no grant
+default is refused as `SignatureDefaultRejected` — the default answers to the rule like any
+other. Nesting stops at three levels, reported at the write and failed closed at the check.
+The counts are strict integers, so `true` and `"3"` in a reviewed ceiling are errors.
+
+**Found at integration.** The two places that hide a sensitive argument's rules — the audit
+trail's masking of described constraints and the refusal body's redaction of what is allowed —
+read one level deep. With `each`, a sensitive list argument's permitted members would have
+been written to the log and shown in a refusal. Both now descend into `each`. The workstream's
+own tests pinned the gap as expected failures before it was fixed, which is how it was seen.
+
+**Left alone.** `inconsistencies()` does not report a `pattern` beside a numeric bound, which
+nothing satisfies. It predates this change; reporting it would refuse grants that are
+accepted today, so it is a candidate with its own changelog line and not a ride-along.
+
+## ADR-053 — A decision can be explained without being made, and policies tested in a line per claim
+**Decision.** `Governor.explain` returns an `Explanation` of what `plan` would do, and
+`sentrykit.testing` wraps it for a host's own test suite.
+
+**The problem it answers.** "Why was this refused, and what may this principal pass?" had two
+answers, both bad: turn `verbosity` to `debug` in production and read a response, or write a
+test harness around `plan`, catching seven exception types. The first leaks policy to callers
+and the second is why hosts did not test their policies.
+
+**One pipeline, with a notebook.** `plan` now delegates to a private `_decide`, the same body
+with one extra parameter: somewhere to write down what it resolved as it went. `plan` passes
+none. `explain` passes one, catches the refusal, and builds the explanation from the notes —
+so an explanation cannot disagree with a decision about what happened, because it is the
+decision. It runs in a copied context with a throwaway recorder, writes no audit record and
+never calls the callable. A `ConfigurationError` still raises: a misconfiguration is not a
+decision, and reporting it as "refused" would hide it.
+
+**What it shows, and to whom.** Policies, rules and the effective constraint set, at any
+`verbosity`. That is the point of it and the reason it must never be returned to a caller;
+the docstring says so. Sensitive values are redacted always, not under `redaction`: this
+object ends up in terminals and CI logs. For a sensitive argument every described rule
+outside a short list of shape-only rules is hidden, so a rule added later is hidden by
+default rather than shown by default.
+
+**`sentrykit.testing`.** `as_principal`, `explain`, `assert_allowed`, `assert_refused`,
+`assert_narrowed`, `assert_not_narrowed`, `recorded`. Plain functions and context managers:
+the core depends on no test framework, and a subprocess test holds that importing the module
+imports none. A failing assertion prints the explanation. `assert_narrowed(to=...)` on a
+sensitive argument is refused, because answering it would mean holding the raw value.
+
+**Found by this work, in released code.** Two defects, fixed on their own branch
+(`fix/masking-on-refusal`) so they can ship without the features: a permit's masking
+obligation was ignored when the call was refused after the gate, and a narrowed call's
+envelope quoted a sensitive argument's pattern. Both are in CHANGELOG under Security.
+
+**Reported and left.** A gate-denied `plan(record=False)` probe is still counted by an
+ambient envelope recorder. It affects a count nobody reads on that path; noted, not fixed.
+
+## ADR-054 — Five more pack patterns, chosen by evidence, and starters for what a pack cannot know
+**What was asked.** Expand the pack, after finding out which patterns are wanted now. The
+candidates on the table were tenant isolation, channel restriction, suspended principal,
+maintenance mode, an admin starter and argument-ceiling examples.
+
+**What the research said** (sources read 2026-12-19; summary in the validation plan). Tenant
+isolation is the first authorization requirement after role and ownership in ASVS 5.0 and in
+every vendor's multi-tenant guidance. Step-up and authentication recency have a standard of
+their own (RFC 9470) and two ASVS requirements. For agents, the OWASP agentic list asks for
+human approval of destructive actions and per-tool least privilege, and the MCP
+specification lets a tool call come back asking for input and be retried — which is an
+approval flow. Disabled accounts appear in ASVS and as "block lists" in relationship
+systems. **Nothing reliable was found for maintenance or read-only mode**, so it is not
+shipped; a pattern nobody asked for is a pattern somebody has to maintain.
+
+**Shipped.** `tenant-isolation`, `suspension`, `step-up`, `approval`, `channel`. Each is a
+`forbid`, adopted by an attribute, written as "unless the whole condition that makes it safe
+holds" so that a missing attribute or context key refuses. They are numbered after the
+existing files, so existing policies keep their positional ids.
+
+**Choices inside them.**
+- A flag is tested as `!(x == false)`, not `x == true`. The admin CLI stores
+  `--attribute suspended=true` as the *string* `"true"`, and a suspension that only works when
+  the attribute has exactly the right type is one that silently does not apply.
+- `step-up` guards its subtraction with `auth_time >= 0 && auth_time <= now`, so it cannot
+  overflow; an erroring forbid is skipped by Cedar, and one that can be made to error by a
+  context value is one a caller can switch off.
+- `approval` allows the approver to be the principal — a user confirming their own agent's
+  action. Four-eyes is the separation-of-duties pattern, which already exists.
+- `suspended-delegator-forbidden` reads the delegator's entity. Only the acting principal is
+  materialized per request, so it takes effect where the delegator is a stable entity in the
+  graph. An unknown delegator is not refused: refusing would break the pattern's inertness
+  for every deployment that does not use it.
+
+**What a pattern cannot guard.** A mistyped attribute (`max_auth_age: "300"`) makes the forbid
+error. Under the default fail mode that is a refusal; under `fail_mode="open"` an erroring
+forbid beside a clean permit lets the call through (ADR-041). The pattern sections say so.
+
+**Starters, and why ceilings are not a pattern.** The side session called the absence of any
+`@constraints` ceiling in the pack its most important gap, and it is right about the gap. But
+a ceiling names an application's own argument names and is static text; it cannot be driven
+by an attribute, and a shipped ceiling on `limit` would narrow existing deployments that
+load `pack://`. So ceilings ship as a *starter*: a complete, commented Cedar file to copy
+into a reviewed policy directory. The admin permits ship the same way, which keeps ADR-024's
+decision that the pack itself permits no admin action. Starters carry a suffix outside the
+`*.cedar` glob and placeholder names that permit nobody if left unedited.
+
+**For existing users.** The pack's text and `policy_set_hash` change. No decision changes,
+since every new policy reads something that did not exist. The schema gains `Tenant`.
+
+**Seen and left.** `cli._report_refusal` says "no policy permitted this action" when a forbid
+refused. The break-glass example in the docs establishes `channel="web"`, a label no shipped
+boundary sends (they send `http`, `agent`, `internal`, `cli`); harmless there, and worth
+aligning when that page is next touched.
+
+## ADR-055 — Settings are read without a settings library; the import is what a cold start pays
+**Measured first** (this machine, 2026-12-19, median of three). `import sentrykit` took about
+450 ms in a core-only environment and about 1.4 s in the full one. The figure of 825 ms that
+prompted this was taken in the full environment and is mostly not this package: about 840 ms
+there is `logfire`, a dependency of `pydantic-ai`, loading itself as a pydantic plugin at the
+first model definition. `PYDANTIC_DISABLE_PLUGINS` is pydantic's documented switch for that.
+
+**What was this package's.** `pydantic-settings` was imported for one class and brought in
+every provider module it ships. Replacing it with a reader of about twenty lines took the
+core import to about 375 ms. The rest is pydantic and the building of this package's own
+models, which a first request needs anyway.
+
+**Lazy imports were not done.** Deferring this package's submodules — by a module-level
+`__getattr__`, or by `__lazy_modules__` on Python 3.15 — moves the cost from the import to
+the first decision. A cold start pays for both, so the number a serverless user feels does
+not change, and the public namespace would gain a mechanism that type checkers, the built-in
+policy-source registration and entry-point shadowing all have to be re-proved against. The
+measurement is the argument; if a use appears that imports the package and never decides,
+this can be revisited.
+
+**The reader keeps the contract.** The behaviour a deployment configured by environment
+variables relies on was written as tests against the old implementation, and they pass on
+both: case-insensitive names, the usual spellings of a flag and nothing else, exact matching
+of a choice, explicit values (including `None`) over the environment, unknown prefixed
+variables ignored, the key absent from every rendering. One test starts a fresh interpreter
+and asserts the library is not imported, so a later change that brings it back fails.
+
+**The dependency** is removed from the manifests in a separate commit, so that this change can
+be evaluated, or dropped, on its own.
+
+## ADR-056 — A host chooses what the trail carries, and the trail admits what it left out
+**What was asked.** The maintainer's framing: like a logger, say whose records are written
+and whose are skipped, and how much each carries — minimal, off, detailed — because a
+developer who has tested an action knows what it does and does not need a record of every
+success, and volume and record size are what a remote sink pays for.
+
+**The tension.** CLAUDE.md §1 lists "one record per decision" among what the product is. A
+setting that drops records is the kind of thing an audit product should be suspicious of. The
+resolution is that the default does not move, the choice is written down by the host per
+action, and the log never looks more complete than it is.
+
+**Decided.**
+- `audit_scope`: `all` (default), `exceptions`, `none`. `exceptions` leaves out exactly one
+  kind of decision: allowed, nothing rejected, no engine error, no obligation. An obligation
+  is a reviewed policy saying somebody cares about this decision, so it is written. `none`
+  leaves out every decision for the action, refusals included. The side session argued
+  refusals should not be skippable at all; the maintainer asked for "off" by name. `none`
+  exists, is per action in practice, and is admitted in the count like everything else.
+- `audit_detail`: `full` (default), `compact`. Compact keeps the principal's uid and drops the
+  snapshot, the proposal and the provenance; the record carries `detail="compact"`.
+- Admin mutations are never subject to either.
+- **The skip happens in the trail, before chaining.** A sink that dropped a record it had
+  been handed would leave a hole in the sequence and verification would rightly call it
+  tampering. A decision left out took no place in the chain.
+- **The trail admits it.** Skipped decisions are counted and the count rides on the next
+  record written, as `skipped_since_last_write`, inside the hash — the mechanism ADR-034 uses
+  for records a sink refused. The audit report sums it and calls it configuration, not loss.
+- **Compatibility.** Both new record fields are absent from every rendering at their default,
+  not only from the hashed payload, so a default-settings log is byte for byte what it was:
+  measured as the same 6844 bytes and digest written by the released code and by this tree.
+  An older install can still read such a log.
+
+**What the host is choosing with it, stated in the docs.** A decision left out never reaches
+the sink. Under `exceptions` or `none` those calls proceed while the sink is down, or while a
+masking key is missing, where `all` would refuse them. A count no record has carried when the
+process exits is lost; each process counts its own.
+
+**Refusals before a decision (carried since Phase 1 as F18).** `audit_unauthenticated`, off by
+default. When on, a call refused for having no principal writes one record: outcome
+`unauthenticated`, principal `Unauthenticated::"anonymous"`, the action and resource the
+application declared, and nothing the caller sent — no arguments, no environment — so an
+anonymous caller cannot choose a record's size. A resolver-derived resource is recorded as
+empty; running the application's resolver on unvouched input is not something an audit path
+should do. It is opt-in because it still lets anyone who can reach a protected callable grow
+an append-only log, and rate-limiting that is a separate piece of work. A boundary now marks
+its channel when it finds no principal, so such a record says `http` or `agent` and not
+`internal`.
+
+**Not done.** Completion records (did an allowed call then run or raise). Rate limiting of
+unauthenticated records. A refusal for an unknown `_as` id.
+
+## ADR-057 — SQLite backends: the database orders the chain
+**Decision.** `sqlite://` is a registered audit sink and grant store, built on the standard
+library and nothing else.
+
+**Why, when JSONL already takes several writers.** ADR-043 made one JSONL file shareable with
+an operating-system lock beside it. That works, and it is coordination bolted onto a file
+format that has none. The model every durable backend after this one will use is different:
+*the backend orders the chain*. The tail is read and the next record appended inside one
+transaction, so there is one chain however many processes write, and a second writer that
+ignores the protocol is refused by the primary key on the sequence. SQLite is that model with
+no new dependency, a practical backend for a multi-worker service on one host, and the
+reference a networked backend would be written against (ADR-058).
+
+**The sink.** `exclusive()` is `BEGIN IMMEDIATE` and a read of the last row; `write()` is the
+insert and the commit. The commit is in `write`, not at the end of the exclusive block,
+because the sink contract says a record is durable when `write` returns and a fan-out's error
+policy is wrapped around that call. `synchronous=FULL` by default: an acknowledged audit
+record survives a power cut, at the cost of a disk sync per record; `normal` is available and
+says what it gives up. Write-ahead logging where the filesystem allows it. One connection per
+object behind a lock, which is a fair queue for the threads of one process; SQLite's file
+lock with a busy timeout orders processes. The stored row holds the exact bytes the hash was
+computed over, plus indexed copies of what a window filters on.
+
+**Append-only, stated for what it is worth.** Two triggers abort `UPDATE` and `DELETE` on the
+audit table. That stops this library and a stray statement from rewriting history. Anyone who
+can write the file can drop a trigger; the hash chain is what detects that, and — as with
+every log that carries its own chain — records removed from the end leave nothing to notice.
+The tests assert the detected cases and the undetected one side by side, as the JSONL tests
+do.
+
+**The grant store.** It builds on the in-memory store, as the JSON-file store does, so
+materialization, expiry and the check a grant passes at the write are one piece of code and
+the three stores cannot disagree. What changes is the write: every mutation is one
+transaction, so two processes granting at once both land. Reads stay in memory, and a counter
+advanced by a trigger says whether they are current — one single-row read per decision when
+nothing changed. That counter is the "cheap freshness check" ADR-058 asks a remote grant
+store for, in miniature.
+
+**Limits, in the module's own docstring.** A local file: the locking is the operating
+system's and is not reliable on a network filesystem. A connection does not cross a `fork`.
+In write-ahead mode the database is three files and is copied with SQLite's backup command.
+
+**How it was finished.** The workstream was interrupted by a machine restart before it
+reported. Its tests were complete and passing; the main session reviewed the module, ran the
+concurrency tests five times in succession (184 passed each time), registered the entry
+points and updated the two tests that pin the list of shipped backends.
+
+## ADR-058 — Stores for stateless, concurrent instances: a design, not yet a decision
+**Status: proposed.** Nothing here is built. It records what a backend for serverless
+deployment has to answer, what was verified on 2026-12-19 against the providers' own
+documentation, and the choices that are the maintainer's.
+
+**Why this is now a real shape.** Serverless is mainstream beside containers, and the
+2026-07-28 revision of the MCP specification removed sessions, which makes a stateless tool
+server on a function runtime a supported deployment rather than a workaround. The decision
+path already fits it: reviewed `.cedar` text ships in the deployment package (`file://`) or
+comes from `pack://`, and a decision takes about a tenth of a millisecond. The stores do not.
+`json://` and `jsonl://` write to local disk, which on a function runtime is per-instance and
+ephemeral, and `sqlite://` (ADR-057) is one host's file.
+
+**The chain is the hard part.** A hash chain needs one tail and a function runtime has many
+writers that share nothing. The operating-system lock of ADR-043 is local to one machine.
+Three answers exist, and they are different products:
+
+1. *The backend orders the chain.* Read the tail and append inside one conditional write.
+   This is what `sqlite://` does with a transaction, and it maps onto a DynamoDB conditional
+   put on the sequence number (idempotent; the documentation says atomic counters are not
+   and should not be used where miscounting matters) or an S3 `PutObject` with
+   `If-None-Match` on a key derived from the sequence (available since August 2024). One
+   chain, verifiable as a whole log, at the cost of a retry loop under contention and a
+   round trip on the request path.
+2. *One chain per instance.* No coordination, no contention. Verification is per stream, and
+   nothing in any one stream says another stream existed — so an entire instance's records
+   can be removed undetectably unless streams are registered somewhere with ordering.
+3. *Lean on the storage.* S3 Object Lock in compliance mode refuses overwrite and delete,
+   root included. The chain then guards order and content while the storage guards
+   existence, which is the one thing a chain cannot guard at its tail.
+
+The recommendation is (1) for the chain with (3) available beneath it, and to say plainly
+that (2) is weaker and why.
+
+**Facts that constrain the design** (each read from the provider's documentation):
+S3 has no append outside Express One Zone directory buckets, so one object per record is one
+request per decision and millions of small objects; batching needs something durable in
+front of it, because buffering in the process loses records when the runtime freezes the
+instance after the response. Lambda has no post-response phase; an extension can hold the
+environment for a flush. CloudWatch `PutLogEvents` has not required a sequence token since
+January 2023 and accepts parallel writers, so it cannot arbitrate a chain head, and a log
+group is not immutable. QLDB no longer exists.
+
+**What has to be decided, and by whom.**
+- *Which backend first.* DynamoDB (grants and the chain head) with S3 for the records is the
+  AWS-native reading; Postgres covers every platform with one backend and gives real
+  transactions. The maintainer's stated picture is FastAPI on Lambda with S3.
+- *Where it lives.* A backend that imports a cloud SDK cannot be a core dependency. Either an
+  extra (`sentrykit[aws]`) with the module under `stores/`, or a separate distribution that
+  registers the same entry points. Hard rule 3 makes the second indistinguishable to the
+  core; the first is easier to keep in step with the Protocols.
+- *Whether a sink may declare its write best-effort.* Writing a JSON line to standard output
+  is nearly free on a function runtime and "succeeds" whether or not the line ever arrives.
+  Today every sink looks equally strict. A sink attribute stating its delivery guarantee
+  would let the trail, the documentation and a setting refuse to pair a best-effort sink
+  with a deployment that says it fails closed on audit.
+- *Grant staleness.* `get_principal` runs on every request. A remote store needs a cache, and
+  any cache delays a revocation by its lifetime on every warm instance. The default should
+  be no cache, with an explicit, documented lifetime as the opt-in, and a cheap freshness
+  check where the backend offers one.
+- *A remote policy source.* Possible through the `PolicySource` Protocol, and it means
+  whoever can write the bucket can change reviewed logic without review. The documentation
+  for it would have to require a single writer (the release pipeline) and versioning.
+
+**What is cheap to do before any of that**, and independent of the backend: document that
+`install()` belongs at module level so it runs once per cold start; document that a `/tmp`
+cache buys nothing over memory; state the cold-start cost and that it is the import
+(ADR-055); and give the JSONL sink a rotation story, since segment-by-segment verification
+is what an object-store sink needs as well.
