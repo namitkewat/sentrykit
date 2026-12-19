@@ -30,6 +30,10 @@ behaviour. What an upgrade can still be felt in:
   record kind, is written and hashed only when a host turns on the setting that produces it.
   A log that does hold one cannot be read by 0.1.2, so upgrade whatever reads a log before
   whatever writes it.
+- **`sentrykit` exports five more names**: `BudgetExceeded`, `CounterUnavailable`,
+  `CounterStore`, `build_counter_store` and `register_counter_store`. Code that catches
+  refusals by listing the error types should add `BudgetExceeded`; it is raised only where a
+  policy declares a budget.
 - **A ceiling or a grant with a `pattern` beside `minimum` or `maximum` is now refused.** No
   value satisfies both — a pattern accepts text and a bound a number — so such a constraint
   used to load and then reject every value at the call. A `@constraints` ceiling written that
@@ -81,9 +85,10 @@ behaviour. What an upgrade can still be felt in:
   `approver_role`) and `channel` (a resource's `channels` lists where it may be called from,
   which is how an action is offered to the web and not to an agent). They out-vote every
   permit, break-the-glass included.
-- **Two starters to copy and edit**: `admin-actions` (who may grant and revoke through the
-  admin CLI) and `argument-ceilings` (reviewed ceilings for a search-like and a write-like
-  action). They name things only you know, so they are files for your own policy directory
+- **Three starters to copy and edit**: `admin-actions` (who may grant and revoke through the
+  admin CLI), `argument-ceilings` (reviewed ceilings for a search-like and a write-like
+  action) and `budgets` (a daily sum and a shared per-minute count). They name things only
+  you know, so they are files for your own policy directory
   and are never loaded by `pack://`. `sentrykit policy starter` lists, prints or writes them.
 - **You can choose what the audit trail carries, per action.** Three settings, set globally,
   by environment variable or with `override_action`; the defaults record everything, exactly
@@ -134,6 +139,33 @@ behaviour. What an upgrade can still be felt in:
   provisioning. Listing is a new optional store capability, `SupportsGrantListing`
   (`all_grants()`), which the four shipped grant stores implement; a store without it is an
   error from `--grants`, never a pass.
+- **Budgets: a permit can state how much of an action may be spent in a window.** Cedar
+  answers one request and keeps nothing between requests, so no policy could say "five
+  hundred a day". `@budget("{\"limit\": 500, \"per\": \"day\", \"of\": \"amount\"}")` on a
+  permit does, and sentrykit keeps the count.
+  - `limit` and `per` (`minute`, `hour`, `day` or a number of seconds) are required. `of`
+    names an argument to sum; without it the budget counts calls. `scope` is `principal`
+    (each principal has their own) or `everyone` (one shared budget).
+  - A call is counted last — after the gate, and after its arguments are filtered, defaulted
+    and validated — so what is summed is the value the callable receives, and a call another
+    rule refuses spends nothing. Several determining permits each charge theirs, all or
+    nothing.
+  - A call with no room is refused with the new `BudgetExceeded` (audit outcome
+    `budget-exceeded`; HTTP 429 with `Retry-After` on FastAPI and Flask). It says when the
+    window resets and nothing about usage.
+  - The count lives in a **counter store**, a fifth kind of plugin (`CounterStore`,
+    entry-point group `sentrykit.counter_stores`), wired with `install(counters=...)` or
+    `SENTRYKIT_COUNTER_STORE`. `memory://` counts in one process; `sqlite://` is shared by
+    the worker processes of one host. A policy set that declares a budget does not load
+    without one, because a counter in each worker would allow the budget once per worker.
+  - Windows are fixed and aligned to the clock in UTC, so up to twice the limit can be spent
+    across a boundary. A call is counted before it runs and there is no refund. Both are
+    documented under "Budgets" on the policies page.
+  - The audit record gains a `budgets` field (absent when no budget applied), `explain`
+    reports what is left without charging, `sentrykit.testing.charge` spends a budget in a
+    test without running the callable, `policy validate` lists budgets and, with `--app`,
+    checks the `of` argument against the callables, and `sentrykit policy starter budgets`
+    prints a commented file to copy.
 - **The JSONL audit log can rotate.** `jsonl://./var/audit.jsonl?rotate=64MB` (or a bare
   byte count, or `rotate=daily` for one segment per UTC day) closes the file as a segment
   named for the records it holds — `audit.0000000000-0000001523.jsonl` — and keeps writing at

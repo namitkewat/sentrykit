@@ -18,7 +18,7 @@ that nobody spells is still public, because the function that returns it is.
 
 ---
 
-## `sentrykit` — the top-level surface (81 names)
+## `sentrykit` — the top-level surface (86 names)
 
 This is the import people write. Everything in it is **public**.
 
@@ -90,6 +90,8 @@ This is the import people write. Everything in it is **public**.
 | `ReservedKey` | public | Supplied data spelled one of Cedar's reserved `__` escape keys. Distinct from `AuthzDenied` because it is not a policy verdict — the request was refused before the policy set was consulted. |
 | `UnrepresentableValue` | public | Supplied data has no form Cedar can read. The same kind of refusal as `ReservedKey`, kept separate because the remedy differs: that one is a forgery and is answered 403, this one is a malformed request and is answered 400. |
 | `AuditUnavailable` | public | The sink refused a write on an allow path, so the call is refused. |
+| `BudgetExceeded` | public | The call was permitted and a declared budget has no room for it. Carries `retry_after_seconds` and nothing about usage; answered 429. |
+| `CounterUnavailable` | public | What a counter store raises when it cannot count. It never reaches a caller — the engine turns it into an engine failure — but a third-party store has to be able to raise it, as a sink raises `AuditUnavailable`. |
 | `ConfigurationError` | public | Misconfiguration: bad DSN, missing backend, unusable settings. |
 
 Six of these are the exceptions behind the seven refusal outcomes the audit trail classifies;
@@ -118,11 +120,13 @@ already says.
 | name | verdict | why |
 | --- | --- | --- |
 | `PolicySource` / `GrantStore` / `AuditSink` | public | The three Protocols. The extension contract. |
+| `CounterStore` | public | The fourth store Protocol: where a declared budget is counted. Two methods, an atomic charge of several budgets and a read of their usage. |
 | `PolicyBundle` | public | What a `PolicySource` load produced; a third-party source must return one. |
 | `GrantSpec` / `GrantRecord` | public | A grant to make, and a grant as stored. |
 | `AuditWindow` | public | The query half of "the report is a query". |
 | `build_policy_source` / `build_grant_store` / `build_audit_sink` | public | DSN → backend, including the composite when given several. |
-| `register_policy_source` / `register_grant_store` / `register_audit_sink` / `register_context_provider` | public | In-process registration. Four legs of one symmetric contract — see the flags below. |
+| `build_counter_store` | public | DSN → counter store. Exactly one: a call is charged against every budget that applies or against none, which two stores cannot promise between them. |
+| `register_policy_source` / `register_grant_store` / `register_audit_sink` / `register_context_provider` / `register_counter_store` | public | In-process registration. Five legs of one symmetric contract — see the flags below. |
 | `available` | public | List the backend names an install can actually resolve, entry points included. |
 | `PackPolicySource` / `LinkedPolicySource` / `load_pack` / `link_template` / `TemplateLink` | public | The shipped pack and template linking, re-exported so the common case is one import. |
 | `__version__` | public | Kept in step with the distribution metadata by `[tool.hatch.version]`. |
@@ -244,7 +248,7 @@ change. The fourth entry is a note, not a gap.
    `sentrykit.decorator.protected_callables` lists what `@protect` has wrapped in the process;
    `sentrykit.cedar.ActionScope` is the type of `PolicyAnnotation.action_scope`. Both exist
    for tooling — `sentrykit policy validate --app` is the caller — and neither is something an
-   application reaches for, so the top-level surface stays at 81 names. Each is in its
+   application reaches for, so they are not at the top level. Each is in its
    module's `__all__` and in the API reference, which keeps the type nameable.
 5. **Three more of the same kind.** `sentrykit.config.AuditCompletion` is the type of the
    `audit_completion` setting, beside `AuditScope` and `AuditDetail`, which are not
@@ -252,6 +256,13 @@ change. The fourth entry is a note, not a gap.
    returns. `Plan.probe` is a new public field on an existing public type: it says a plan
    was made with `record=False`, which is how `Governor.invoke` knows to write no completion
    record for it.
+6. **Budgets added five names to the top level, 81 to 86**: `BudgetExceeded`,
+   `CounterUnavailable`, `CounterStore`, `build_counter_store`, `register_counter_store`.
+   Each sits beside a name of the same kind that was already there, which is the test for
+   belonging at the top. The value types of a budget (`sentrykit.budgets.Budget`,
+   `BudgetCharge`, `ChargeResult`, `BudgetUse`) stay in their module: a host writes a budget
+   in Cedar text, and only a counter-store author imports them. `sentrykit.testing.charge`
+   joins that module's helpers.
 
 No entry in the tables above changed. Closing the first two added a test and documentation for
 names that were already public, which is what they needed.

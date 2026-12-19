@@ -2537,3 +2537,84 @@ under another sink's open handle. CI runs the tests there.
 **With it, a deployment page.** `docs/deployment.md` says which shipped backend fits which
 shape, that the decision path fits a function runtime as it is and the shipped stores do
 not, and what a host-supplied store and sink have to get right. It announces no backend.
+
+## ADR-063 — A permit can state a budget, and a counter store keeps the count
+**Decision.** `@budget("{...}")` on a permit states how much of an action may be spent in a
+window — `limit`, `per`, an optional `of` (sum this argument; absent, count calls) and
+`scope` (`principal`, or `everyone` for one shared budget). The engine meters it against a
+`CounterStore`, a fifth plugin kind. A call a budget has no room for is refused with
+`BudgetExceeded`.
+
+**Why it belongs here.** Cedar answers one request and keeps nothing between requests, so no
+policy can say "five hundred a day". AWS's gateway needed a Cedar superset for exactly this.
+The MCP specification says a server MUST rate-limit tool calls, and OWASP's agentic list
+names budgets beside argument validation. And it is the product's own clause carried one
+step further: what the policy decides includes the arguments, and `of` sums the *decided*
+argument — after narrowing and default injection — which nothing in front of the
+application can see. A rate limiter at the edge counts requests; this counts what the call
+was allowed to carry.
+
+**Declared where a ceiling is declared, for the same reason** (ADR-028): reviewed text states
+it, version control reviews it, and it can only narrow. Every determining permit's budget is
+charged and all must have room, in one all-or-nothing charge, so a second permit never buys
+room the first did not leave. Per-principal budgets as grant *data* are not built; the
+annotation covers "anybody this permit matches" and `scope` covers whether they share.
+
+**Counted last, charged before the record.** After the gate and after the arguments are
+decided and validated, so a call another rule refuses spends nothing and what is summed is
+what will run. Before the audit record is built, because the other order writes "allowed"
+for a call a budget then refuses. If the audit write then fails closed the budget stays
+spent; a callable that raises has spent its share. There is no refund path: a refund is a
+second write that can fail, it reopens a race the atomic charge closed, and over-counting is
+the safe way to be wrong. This is pre-action authorization throughout.
+
+**The key is the declared `@id`**, required on a policy that declares a budget. A positional
+id moves when a file is edited, and the count would move or reset with it. In a union the id
+is namespaced by its source, so renaming a source moves its counts — the price of letting
+two sources each have a `refunds-daily`. Two budgets under one id are refused when the
+governor is built, not at parse, because a composite namespaces ids after parsing.
+
+**No counter store, no load.** A bundle that declares a budget and a governor with no
+counter store is a `ConfigurationError`. An in-memory default would be the `limt` failure
+again in a new place: four workers, four budgets, and a reviewer who believes there is one.
+
+**An amount that cannot be counted refuses the call** (`ArgumentRejected`): not a number, a
+bool, NaN, infinite, negative, absent, or too fine or too large to sum exactly. A negative
+amount must never add room. Arithmetic is decimal end to end, bounded to eighteen places and
+thirty-one digits so a sum is exact in every backend.
+
+**Fixed windows aligned to the epoch.** Every worker computes the same window with nothing
+to coordinate, which is what lets the store be a dumb counter. The price is twice the limit
+across a boundary, and the documentation says so and says to declare half where the limit
+is a hard ceiling.
+
+**A probe reads and does not charge**, and is refused with `BudgetExceeded` if the call would
+not fit — which is what lets `assert_refused` and `explain` answer truthfully. A tool whose
+budget is spent stays in the manifest: a spent budget is not a missing entitlement, and
+hiding the tool would make the model stop knowing it exists a minute before it works again.
+
+**Failure.** A counter store that raises is an engine failure beside a permit, so `fail_mode`
+arbitrates it (ADR-041): closed refuses; open proceeds, logged, with each budget on the
+record as `not-charged`. The exception's type is recorded and its message is not — the
+message is the store's to word and may quote what it was asked to count. Separately, a
+*policy evaluation* failure is refused under either mode when the bundle declares any
+budget, by the precedent ceilings set: the engine cannot say which budgets apply, and the
+call would go through on another permit with nothing counted.
+
+**What the caller learns.** When to come back (`retry_after_seconds`; 429 with `Retry-After`
+on the web) and nothing about usage, which for a shared budget is other callers' activity.
+The limit appears from `verbose`, the policy id at `debug`, as other refusals disclose. The
+audit record holds the usage, in a `budgets` field that follows the `payload()` rule
+(absent when empty). Where `of` is a sensitive argument the charged amount *and* the running
+usage are masked: a running sum of amounts is the amounts.
+
+**The store.** `charge(charges, now)` and `usage(charges)`. The engine does the policy and
+the arithmetic and hands the store finished lines, so a backend is a counter with one
+obligation, atomicity. `memory://` (one process, and it says so) and `sqlite://` (one
+`BEGIN IMMEDIATE` per charge; several workers on one host). Exactly one store, never a
+composite: all-or-nothing cannot be promised across two.
+
+**Not done.** A per-principal budget as grant data. A sliding window. A refund. A counter
+store for instances that share no disk — the same open question as ADR-058, and the
+Protocol is what a host implements meanwhile. The admin commands load the service's policy
+set, so they take `--counters` where it declares a budget.
