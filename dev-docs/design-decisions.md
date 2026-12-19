@@ -2336,3 +2336,47 @@ group is not immutable. QLDB no longer exists.
 cache buys nothing over memory; state the cold-start cost and that it is the import
 (ADR-055); and give the JSONL sink a rotation story, since segment-by-segment verification
 is what an object-store sink needs as well.
+
+## ADR-059 — `policy validate --app`: ceilings are read against the callables they name
+**Decision.** `sentrykit policy validate DIR --app MODULE[:FACTORY]` imports the application
+and fails when an argument ceiling names an argument no protected callable accepts.
+
+**The gap it closes.** A ceiling is `@constraints("{...}")` on a permit: argument names in a
+policy file, which knows nothing about signatures. `{"limt": {"maximum": 100}}` loaded,
+type-checked and bounded nothing, and the user guide said so in as many words — "read them
+against the callable". A bound a reviewer believes in and nothing enforces is the failure this
+library exists to prevent, so it should not depend on somebody reading carefully.
+
+**How the application is found: by importing it.** `@protect` now records each callable it
+wraps in a process-wide weak registry (`sentrykit.decorator.protected_callables()`).
+Importing an application is what runs its decorators, so "import it, then ask" finds every
+protected callable in a FastAPI app, a Flask app, an MCP server or a plain module, and the
+command line needs to know none of them — it stays core, with no framework import. The
+alternative, walking `app.routes` or a tool manifest, is one adapter per framework and misses
+whatever is protected outside a route. The registry is weak so that decorating in a loop, or
+inside a function, does not grow it. A `:factory` suffix calls a plain function with no
+arguments, because the application-factory pattern registers views only when the application
+is built; anything that is not a plain function (an ASGI app is callable too) is left alone.
+
+**Which callables a ceiling is compared with.** The head of the declaring policy, read from
+Cedar's JSON rendering (`ActionScope` on `PolicyAnnotation`): `action == A` is exact; no
+action named is every callable. `action in A` is the hard one. Cedar renders `in [A]` and
+`in A` identically, and either reaches whatever the entity graph makes a member of `A` —
+which a policy directory does not state and a validator run in CI cannot know. So the rule
+is that **an error is only what is certain**: under `in`, a name is an error when the
+callables protected as a named action lack it *and no other callable has it either*; a name
+only some other callable has, or a name nobody has under an action nothing is protected as,
+is a warning. A gate that fails on a correct policy set gets turned off, and then it catches
+nothing.
+
+**What fails the command and what does not.** Fails: an unbound ceiling argument; a module
+that does not import; nothing protected in what was imported (a mistyped module name must
+not pass). Warns: a ceiling for an action the application does not protect — one policy
+directory serves two applications in this repository's own examples. A parameter marked
+`Injected` is an error with its own wording: it exists, no caller proposes it, and no rule
+sees it.
+
+**Not done.** Per-principal constraints are grant data in a store and are not read; the
+grant-time check validates that a constraint is satisfiable, not that its name is real. The
+engine already logs a *required* constraint naming a parameter that does not exist, at the
+call. Comparing a rule's type with the parameter's annotation is not attempted.

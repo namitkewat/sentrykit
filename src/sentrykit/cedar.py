@@ -47,6 +47,7 @@ from sentrykit.errors import ConfigurationError, ReservedKey, UnrepresentableVal
 
 __all__ = [
     "RESERVED_KEY_PREFIX",
+    "ActionScope",
     "CedarDecision",
     "CedarRequest",
     "Entity",
@@ -687,6 +688,56 @@ def _determining_policies(diagnostics: cedarpy.Diagnostics) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class ActionScope:
+    """Which actions the head of a policy names.
+
+    Read from the head only -- ``permit (principal, action == Action::"search", resource)`` --
+    and never from a ``when`` clause, so it says which actions a policy *can* apply to, not
+    which calls it decides.
+
+    Attributes:
+        kind: ``"exact"`` for ``action == A``: the policy applies to that action and no other.
+            ``"listed"`` for ``action in A`` and ``action in [A, B]``: it applies to the
+            actions named, and to any action the entity graph makes a member of one -- so
+            ``A`` may be an action a callable is protected as, or a group of them, and the
+            head alone does not say which. ``"open"`` for a head that names no action: the
+            policy may apply to any.
+        actions: The actions named. Empty when the scope is open.
+    """
+
+    kind: Literal["exact", "listed", "open"] = "open"
+    actions: tuple[EntityRef, ...] = ()
+
+
+def _action_scope(head: object) -> ActionScope:
+    """Read the ``action`` part of a policy head, as Cedar renders it in JSON.
+
+    Anything in a shape this does not recognise is read as open: a scope that claims too
+    much makes a check look at more callables, and one that claims too little would make it
+    skip some.
+    """
+    if not isinstance(head, dict):
+        return ActionScope()
+    operator = head.get("op")
+    named: object = None
+    if operator in ("==", "in"):
+        # Cedar renders ``in [A]`` exactly as it renders ``in A``, under ``entity``; a longer
+        # list arrives under ``entities``.
+        named = head["entities"] if "entities" in head else [head.get("entity")]
+    if not isinstance(named, list) or not named:
+        return ActionScope()
+    actions: list[EntityRef] = []
+    for entity in named:
+        if not isinstance(entity, dict):
+            return ActionScope()
+        kind, name = entity.get("type"), entity.get("id")
+        if not isinstance(kind, str) or not isinstance(name, str):
+            return ActionScope()
+        actions.append(EntityRef(kind, name))
+    return ActionScope(kind="exact" if operator == "==" else "listed", actions=tuple(actions))
+
+
+@dataclass(frozen=True, slots=True)
 class PolicyAnnotation:
     """One policy's identity and annotations, read out of the policy text.
 
@@ -702,11 +753,13 @@ class PolicyAnnotation:
         effect: ``permit`` or ``forbid``.
         annotations: Every annotation on the policy. A valueless annotation
             (``@obligations`` with no parentheses) maps to ``None``.
+        action_scope: The actions the policy's head names.
     """
 
     cedar_id: str
     effect: Literal["permit", "forbid"]
     annotations: Mapping[str, str | None] = field(default_factory=dict)
+    action_scope: ActionScope = field(default_factory=ActionScope)
 
     @property
     def declared_id(self) -> str:
@@ -763,6 +816,7 @@ def policy_annotations(policies: str) -> tuple[PolicyAnnotation, ...]:
                 cedar_id=str(cedar_id),
                 effect="forbid" if effect == "forbid" else "permit",
                 annotations={str(key): value for key, value in annotations.items()},
+                action_scope=_action_scope(policy.get("action")),
             )
         )
     return tuple(read)

@@ -17,6 +17,8 @@ and Pydantic-AI's signature introspection see the original function.
 from __future__ import annotations
 
 import functools
+import itertools
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Final, ParamSpec, TypeVar, cast, overload
@@ -39,6 +41,7 @@ __all__ = [
     "ProtectedMeta",
     "is_protected",
     "protect",
+    "protected_callables",
     "protected_meta",
 ]
 
@@ -57,6 +60,18 @@ _META_ATTR: Final = "__sentrykit__"
 
 _ABSENT: Final = object()
 """Sentinel distinguishing ``_as=None`` from no ``_as`` at all."""
+
+_PROTECTED: Final[weakref.WeakValueDictionary[int, Callable[..., Any]]] = (
+    weakref.WeakValueDictionary()
+)
+"""Every callable ``@protect`` has wrapped, keyed by the order it was wrapped in.
+
+Held weakly: a callable protected inside a function, or in a module that has since been
+unloaded, leaves when nothing else refers to it, so decorating in a loop does not grow this.
+"""
+
+_WRAPPED: Final = itertools.count()
+"""The next key in :data:`_PROTECTED`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +194,7 @@ def protect(
         else:
             wrapped = _wrap_sync(target, meta)
         setattr(wrapped, _META_ATTR, meta)
+        _PROTECTED[next(_WRAPPED)] = wrapped
         return wrapped
 
     if fn is not None:
@@ -202,6 +218,21 @@ def protected_meta(fn: object) -> ProtectedMeta | None:
 def is_protected(fn: object) -> bool:
     """Whether ``fn`` carries a ``@protect`` wrapper."""
     return protected_meta(fn) is not None
+
+
+def protected_callables() -> tuple[Callable[..., Any], ...]:
+    """Every callable ``@protect`` has wrapped in this process and that is still alive.
+
+    Importing an application is what protects its callables, so this is how a tool learns
+    what an application protects without knowing which framework it is written for:
+    import it, then ask. ``sentrykit policy validate --app`` does exactly that to compare the
+    arguments a reviewed ceiling names with the parameters the callables really have.
+
+    Returns:
+        The wrapped callables, in the order they were protected. Each carries its
+        :class:`ProtectedMeta`; read it with :func:`protected_meta`.
+    """
+    return tuple(wrapped for _, wrapped in sorted(_PROTECTED.items()))
 
 
 def _resolve_principal(meta: ProtectedMeta, override: object) -> Principal:
