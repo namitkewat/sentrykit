@@ -316,6 +316,15 @@ policy's `@id`, and warns about formatting drift without rewriting anything. It 
 non-zero on a failure, so it belongs in CI — a policy set that cannot possibly permit
 anything otherwise deploys cleanly and denies every request for the life of the process.
 
+Add `--app` and it also reads every argument ceiling against the callables your application
+protects, so a ceiling on `limt` fails the build instead of bounding nothing:
+
+```bash
+sentrykit policy validate ./policies --app myservice.api
+```
+
+See [what is checked, and when](policies.md#what-is-checked-and-when).
+
 With no directory it validates the shipped pack, which is a quick way to confirm an install.
 
 ## Next

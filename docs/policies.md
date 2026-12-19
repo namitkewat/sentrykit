@@ -249,10 +249,54 @@ where a bad declaration fails at wiring rather than silently enforcing nothing:
 
 `sentrykit policy validate` runs the same load, so a broken ceiling fails the command.
 
-One thing sentrykit **cannot** check: a misspelled argument name. `{"limt": {"maximum": 100}}`
-enforces nothing and raises nothing, because `policy validate` reads a directory of policy
-files and never imports your application, so there is no signature to compare against. Ceilings
-name arguments; read them against the callable.
+One thing a policy directory cannot say on its own is whether an argument name is right.
+`{"limt": {"maximum": 100}}` loads, type-checks and bounds nothing, because a policy file
+names arguments and knows nothing about signatures. Give the command your application and it
+compares the two:
+
+```bash
+sentrykit policy validate ./policies --app myservice.api
+```
+
+```text
+policy validate: policies
+  policies: 1 file(s) matching '*.cedar'
+  schema:   desk.cedarschema
+  app:      myservice.api (2 protected callable(s))
+  error: policy 'search-ceiling': the ceiling names 'limt', but myservice.api.search_orders (Action::"desk.search") has no parameter of that name, so it bounds nothing (parameters: limit, query, status)
+  validation: passed
+  arguments:  failed - 1 ceiling argument(s) no protected callable accepts
+```
+
+`--app` names a module to import, the way a server would be pointed at it, from the working
+directory. Importing is what protects a callable, so nothing here depends on the framework
+the application is written for. Repeat the option for an application spread over several
+modules. Write `module:factory` when routes are only registered once the application is
+built: a factory that is a plain function is called with no arguments. The command exits
+non-zero when a ceiling names an argument nothing accepts, when the module does not import,
+and when what was imported protects no callable at all — a check against nothing would pass.
+
+Which callables a ceiling is compared with follows the head of the policy that declares it:
+
+| The policy's head | Compared with | A name nothing there accepts |
+| --- | --- | --- |
+| `action == Action::"a"` | the callables protected as `a` | an error |
+| `action in Action::"a"`, `action in [Action::"a", Action::"b"]` | the callables protected as an action named | an error when no callable at all accepts it; a warning when only a callable protected as some other action does |
+| no action named | every protected callable | an error |
+
+`in` reaches whatever the entity graph makes a member of a named action, and no policy file
+says what that is. So an `in` head is given the benefit of the doubt wherever an action group
+could explain what the command sees, and an error is kept for what is certain. Two cases are a
+warning rather than a failure for the same reason: a ceiling for an action the application
+does not protect, since one policy directory can serve two applications, and a name nobody
+has under an action nothing is protected as.
+
+A callable that takes `**kwargs` accepts any name. A parameter the framework supplies — one
+marked `Injected` — is reported as an error of its own kind: the parameter exists, no caller
+proposes it, and a rule never sees it.
+
+The comparison covers the ceilings in reviewed policy text. A principal's own constraints are
+grant data in a store, and this command does not read them.
 
 `sentrykit policy starter argument-ceilings` prints two annotated ceilings to start from. See
 [Starters](#starters).

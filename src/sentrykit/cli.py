@@ -6,6 +6,7 @@ decisions into a document somebody can read.
 
 ```bash
 sentrykit policy validate ./policies
+sentrykit policy validate ./policies --app myservice.api
 sentrykit grant 'User::"ana"' --role oncall --expires 2026-09-01 \
     --store memory:// --as 'User::"root"'
 sentrykit revoke 4f2c... --reason "shift ended" --store memory:// --as 'User::"root"'
@@ -44,6 +45,8 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import importlib
+import inspect
 import json
 import os
 import re
@@ -56,10 +59,17 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 
 from sentrykit import __version__
 from sentrykit.audit import AuthzAuditRecord, ChainVerdict, verify_chain
-from sentrykit.cedar import EntityRef, PolicyEngine, format_policies, validate_policies
+from sentrykit.cedar import (
+    ActionScope,
+    EntityRef,
+    PolicyEngine,
+    format_policies,
+    policy_annotations,
+    validate_policies,
+)
 from sentrykit.config import ENV_PREFIX, get_settings
 from sentrykit.context import action_key, establish
-from sentrykit.decorator import protect
+from sentrykit.decorator import ProtectedMeta, protect, protected_callables, protected_meta
 from sentrykit.engine import install
 from sentrykit.envelope import ENVELOPE_KEY, last_envelope
 from sentrykit.errors import AuditUnavailable, ConfigurationError, SentrykitError
@@ -75,7 +85,7 @@ from sentrykit.stores.base import (
 from sentrykit.stores.memory import check_grant
 
 if TYPE_CHECKING:  # pragma: no cover - imported for annotations only
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from sentrykit.context import Principal
     from sentrykit.engine import Governor
@@ -730,6 +740,7 @@ def _validate_policies(args: argparse.Namespace) -> int:
     requested_schema: str | None = args.schema
     format_check: bool = args.format_check
     as_json: bool = args.json
+    applications: list[str] = list(args.app or ())
     directory = Path(requested) if requested else pack_root()
     if not directory.is_dir():
         raise ConfigurationError(f"{str(directory)!r} is not a directory")
@@ -750,6 +761,18 @@ def _validate_policies(args: argparse.Namespace) -> int:
     # in one is type-checked by nobody unless this command does it. Reported as a file-level
     # error because the message names the policy itself.
     ceiling_error = _ceiling_error(combined)
+    # Imported before anything is reported, so an application that does not load fails the
+    # command rather than leaving half a report above the error.
+    protected = _protected_by(applications) if applications else ()
+    unbound: list[str] = []
+    unbound_warnings: list[str] = []
+    compared = bool(applications) and ceiling_error is None and not unparseable
+    if compared:
+        try:
+            unbound, unbound_warnings = _unbound_ceilings(combined, protected)
+        except ConfigurationError:
+            # The text does not parse, which is reported below in Cedar's own words.
+            compared = False
     policy_errors: dict[str, list[str]] = {}
     validated = schema_path is not None
     passed = False
@@ -775,10 +798,16 @@ def _validate_policies(args: argparse.Namespace) -> int:
         f"  policies: {len(files)} file(s) matching {pattern!r}",
         f"  schema:   {schema_path.name if schema_path is not None else 'none found'}",
     ]
+    if applications:
+        lines.append(
+            f"  app:      {', '.join(applications)} ({len(protected)} protected callable(s))"
+        )
     lines += [f"  error: the policy set does not parse: {message}" for message in file_errors]
     if ceiling_error is not None:
         lines.append(f"  error: {ceiling_error}")
     lines += [f"  error: {name} does not parse" for name in unparseable]
+    lines += [f"  error: {message}" for message in unbound]
+    lines += [f"  warning: {message}" for message in unbound_warnings]
     lines += [
         f"  error: policy {policy_id!r}: {message}"
         for policy_id, messages in sorted(policy_errors.items())
@@ -826,6 +855,17 @@ def _validate_policies(args: argparse.Namespace) -> int:
         lines.append(f"  validation: failed - {' and '.join(parts)}")
         exit_code = EXIT_FAILED
 
+    if unbound:
+        lines.append(
+            f"  arguments:  failed - {len(unbound)} ceiling argument(s) no protected "
+            "callable accepts"
+        )
+        exit_code = EXIT_FAILED
+    elif compared:
+        lines.append("  arguments:  passed - every ceiling argument is one a callable accepts")
+    elif applications:
+        lines.append("  arguments:  not compared - the policy set does not load")
+
     _emit(
         {
             "directory": str(directory),
@@ -839,12 +879,174 @@ def _validate_policies(args: argparse.Namespace) -> int:
             "unparseable": list(unparseable),
             "policy_errors": policy_errors,
             "unformatted": list(unformatted) if format_check else [],
+            "applications": applications,
+            "protected_callables": len(protected),
+            "unbound_ceiling_arguments": unbound,
+            "application_warnings": unbound_warnings,
             "exit_code": exit_code,
         },
         as_json=as_json,
         lines=lines,
     )
     return exit_code
+
+
+ACCEPTED_SHOWN: Final = 12
+"""How many parameter names a finding lists before it says how many more there are."""
+
+
+def _protected_by(applications: Sequence[str]) -> tuple[ProtectedMeta, ...]:
+    """Import each named application and return what its callables are protected as.
+
+    Importing is what protects a callable, so this needs to know nothing about the framework
+    an application is written for. The working directory is put on the import path first, the
+    way an application server started from it would see it.
+
+    Args:
+        applications: ``module`` or ``module:factory``. A factory -- a plain function -- is
+            called with no arguments, for an application whose routes are only registered
+            when it is built. Any other attribute only has to exist.
+
+    Returns:
+        One entry per callable the applications protect, in the order they were protected.
+        The two callables this command line protects for itself are not among them.
+
+    Raises:
+        ConfigurationError: If a module does not import, an attribute does not exist, a
+            factory raises, or nothing that was imported protects a callable -- which is
+            what a mistyped module name looks like, and a check that compared against
+            nothing would pass.
+    """
+    here = str(Path.cwd())
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    before = protected_callables()
+    modules: list[str] = []
+    for application in applications:
+        module_name, _, attribute = application.partition(":")
+        try:
+            module = importlib.import_module(module_name)
+            target = getattr(module, attribute) if attribute else None
+            if inspect.isfunction(target) and not inspect.iscoroutinefunction(target):
+                target()
+        except Exception as exc:
+            # Whatever the application raises while it is imported is the operator's to
+            # read, in one line, exactly as a mistyped DSN is.
+            raise ConfigurationError(
+                f"--app {application!r} could not be loaded: {type(exc).__name__}: {exc}"
+            ) from exc
+        modules.append(module_name)
+
+    def from_application(fn: Callable[..., object]) -> bool:
+        owner = getattr(fn, "__module__", None) or ""
+        return any(owner == name or owner.startswith(f"{name}.") for name in modules)
+
+    # Newly protected, or defined in a named module: the second half is what makes a module
+    # that was already imported in this process count.
+    found = [fn for fn in protected_callables() if fn not in before or from_application(fn)]
+    metas = tuple(meta for meta in map(protected_meta, found) if meta is not None)
+    if not metas:
+        raise ConfigurationError(
+            f"--app {', '.join(applications)}: nothing imported protects a callable, so "
+            "there is no signature to check a ceiling against"
+        )
+    return metas
+
+
+def _accepts(meta: ProtectedMeta, argument: str) -> bool:
+    """Whether a ceiling on ``argument`` could bound something this callable receives."""
+    return meta.spec.accepts_var_keyword or argument in meta.spec.parameters
+
+
+def _lacking(metas: Sequence[ProtectedMeta]) -> str:
+    """Say which callables have no such parameter, naming them unless there are many."""
+    if len(metas) > 3:
+        return f"none of the {len(metas)} protected callables has a parameter of that name"
+    named = " and ".join(f"{meta.spec.name} ({meta.action})" for meta in metas)
+    return f"{named} {'has' if len(metas) == 1 else 'have'} no parameter of that name"
+
+
+def _unbound_ceilings(policies: str, metas: Sequence[ProtectedMeta]) -> tuple[list[str], list[str]]:
+    """Find every ceiling argument that no protected callable has a parameter for.
+
+    A ceiling names arguments, and nothing in a policy file says what the arguments of a
+    callable are. ``{"limt": {"maximum": 100}}`` therefore loads, type-checks, and bounds
+    nothing -- while a reviewer reads it as a bound. This compares the names with the
+    signatures.
+
+    Which callables a ceiling is compared with follows the head of the policy that declares
+    it. ``action == A`` is compared with the callables protected as ``A`` and no others. A
+    head naming no action is compared with every callable. ``action in A`` and
+    ``action in [A, B]`` also reach whatever the entity graph makes a member of a named
+    action, which no policy file states -- so there an error is kept for what is certain, a
+    name that the callables protected as a named action do not have and no other callable
+    has either, and the rest is a warning or nothing.
+
+    Args:
+        policies: The concatenated policy text, which must load.
+        metas: What the application's callables are protected as.
+
+    Returns:
+        The errors, each a ceiling argument that bounds nothing, and the warnings.
+    """
+    scopes = {entry.cedar_id: entry.action_scope for entry in policy_annotations(policies)}
+    errors: list[str] = []
+    warnings: list[str] = []
+    for entry in PolicyBundle.from_text(policies).provenance:
+        if entry.ceiling is None:
+            continue
+        scope = scopes.get(entry.cedar_id, ActionScope())
+        named = ", ".join(str(action) for action in scope.actions)
+        candidates = list(metas)
+        if scope.kind != "open":
+            candidates = [meta for meta in metas if meta.action in scope.actions]
+        if scope.kind == "exact" and not candidates:
+            warnings.append(
+                f"policy {entry.policy_id!r} declares a ceiling for {named}, which no "
+                "callable in the application is protected as"
+            )
+            continue
+        for argument in entry.ceiling.arguments:
+            if any(_accepts(meta, argument) for meta in candidates):
+                continue
+            if scope.kind == "listed":
+                elsewhere = any(_accepts(meta, argument) for meta in metas)
+                if candidates and elsewhere:
+                    warnings.append(
+                        f"policy {entry.policy_id!r}: the ceiling names {argument!r}, which "
+                        f"only a callable protected as an action other than {named} accepts"
+                    )
+                    continue
+                if not candidates:
+                    # Nothing here is protected as a named action. It may be a group, whose
+                    # members the entity graph knows and this does not: a name some callable
+                    # has is plausible, and one nobody has is worth a line and no more.
+                    if not elsewhere:
+                        warnings.append(
+                            f"policy {entry.policy_id!r}: the ceiling names {argument!r}, "
+                            "which no protected callable has a parameter for; no callable "
+                            f"is protected as {named} itself"
+                        )
+                    continue
+            supplied = [meta for meta in candidates if argument in meta.spec.injected]
+            if supplied:
+                # The parameter exists, and the caller never proposes it: the framework
+                # hands it over, and sentrykit leaves it out of what a rule can see.
+                errors.append(
+                    f"policy {entry.policy_id!r}: the ceiling names {argument!r}, which the "
+                    f"framework supplies to {supplied[0].spec.name} and no caller proposes, "
+                    "so it bounds nothing"
+                )
+                continue
+            accepted = sorted({name for meta in candidates for name in meta.spec.parameters})
+            shown = ", ".join(accepted[:ACCEPTED_SHOWN]) or "none"
+            if len(accepted) > ACCEPTED_SHOWN:
+                shown += f" and {len(accepted) - ACCEPTED_SHOWN} more"
+            errors.append(
+                f"policy {entry.policy_id!r}: the ceiling names {argument!r}, but "
+                f"{_lacking(candidates)}, so it bounds nothing (parameters: {shown})"
+            )
+    return errors, warnings
 
 
 def _ceiling_error(policies: str) -> str | None:
@@ -1417,6 +1619,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the formatting comparison.",
     )
     validate.add_argument("--json", action="store_true", help="Emit the findings as JSON.")
+    validate.add_argument(
+        "--app",
+        action="append",
+        default=None,
+        metavar="MODULE[:FACTORY]",
+        help=(
+            "Import this application and check that every argument a ceiling names is one a "
+            "protected callable accepts. Repeat for several modules. FACTORY, a function, is "
+            "called with no arguments."
+        ),
+    )
 
     starter = policy_commands.add_parser(
         "starter",

@@ -439,7 +439,9 @@ sentrykit audit-report --from 2026-01-01 --to 2026-12-31 --out audit.md
 `policy validate` type-checks a directory against its schema before it deploys, groups errors
 by the policy's `@id`, and exits non-zero — so it belongs in CI, where it catches the policy
 set that cannot possibly permit anything and would otherwise deploy cleanly and deny every
-request for the life of the process.
+request for the life of the process. With `--app myservice.api` it also imports your
+application and reads every argument ceiling against the callables it protects, so a ceiling
+that names `limt` fails the build rather than bounding nothing.
 
 `grant` and `revoke` are **not** back doors into the store. Each is a `@protect`-ed callable
 decided by the same governor the application uses, so a policy governs who may administer

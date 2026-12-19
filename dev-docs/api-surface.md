@@ -220,7 +220,8 @@ or removed:
 
 ### Flags
 
-Two of the three gaps recorded here have since been closed; neither needed a behaviour change.
+Two of the three gaps first recorded here have since been closed; neither needed a behaviour
+change. The fourth entry is a note, not a gap.
 
 1. ~~**`register_policy_source` has no test and no documented example.**~~ **Closed.**
    `tests/unit/test_registry.py` now registers a policy source in-process and drives its DSN
@@ -238,6 +239,12 @@ Two of the three gaps recorded here have since been closed; neither needed a beh
    open, and deliberately: the CLI should not be imported by an application. It means the
    module's `__all__` is the only statement of its surface. The API reference renders it,
    which is enough; noted so a future loop does not "fix" it by re-exporting.
+4. **Two names are public below the top level and are not re-exported, on purpose.**
+   `sentrykit.decorator.protected_callables` lists what `@protect` has wrapped in the process;
+   `sentrykit.cedar.ActionScope` is the type of `PolicyAnnotation.action_scope`. Both exist
+   for tooling — `sentrykit policy validate --app` is the caller — and neither is something an
+   application reaches for, so the top-level surface stays at 81 names. Each is in its
+   module's `__all__` and in the API reference, which keeps the type nameable.
 
 No entry in the tables above changed. Closing the first two added a test and documentation for
 names that were already public, which is what they needed.
