@@ -98,6 +98,7 @@ PAGES: Final[tuple[Page, ...]] = (
     Page("testing.md", "Guide"),
     Page("audit.md", "Guide"),
     Page("plugins.md", "Guide"),
+    Page("deployment.md", "Guide"),
     Page("api/index.md", "API reference"),
     Page("api/sentrykit.md", "API reference", "sentrykit.__all__"),
     Page("api/core.md", "API reference", "sentrykit.decorator.protect"),
