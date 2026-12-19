@@ -1899,6 +1899,13 @@ have undercut the explanation of why it is listed. `governed_tool` in both adapt
 accepts what `@protect` accepts for `resource` (a uid, an `EntityRef` or a resolver); it took
 text only, so the per-order shape could not be written through it.
 
+**Amended after 0.3.0: the web examples carry the same data.** They already resolved the
+resource per call, but seeded one order entity and one permit, so every other order was in
+no project and was refused — including the rest of the caller's own project — and the second
+principal could read nothing. They now seed every order under its region's project and carry
+the `orders-us` permit, as the agent examples do. Their numbered flow table is unchanged,
+because other pages cite its rows by number; the per-order reads print as a second table.
+
 ## ADR-049 — A refusal is rendered under the settings that decided it, and says no more than they allow
 The success path honoured `verbosity` and `redaction`. The refusal path — the one an attacker
 is looking at — honoured neither reliably.

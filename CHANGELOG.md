@@ -7,6 +7,17 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+### Fixed
+
+- **The FastAPI and Flask examples let a principal read every order in their project.** Only
+  one order existed as an entity, so every other read was refused — the other orders in the
+  same project included — and no permit covered the second project, so the second principal
+  could read nothing. Every seeded order is now an entity under its region's project and
+  each example's policy has the permit the MCP and Pydantic-AI examples have, so all four
+  examples tell one story: two principals, two projects, opposite reach, and an id the desk
+  does not hold refused in the same words as an order in somebody else's project. Each web
+  example prints those five reads after its flow table, which is unchanged.
+
 ## [0.3.0] - 2026-12-19
 
 New capabilities on top of 0.1.2, and two security fixes that apply to 0.1.2 as well — read
