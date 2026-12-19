@@ -36,6 +36,7 @@ The scheme selects the backend; everything after it is that backend's business.
 "pack://rbac,ownership"                  # ... just those two patterns
 "file://./policies?validate=false"       # skip schema type-checking at load
 "jsonl://./var/audit.jsonl?fsync=true"   # durable append-only log
+"jsonl://./var/audit.jsonl?rotate=64MB"  # ... cut into segments, one chain across them
 "jsonfile://./var/grants.json"           # durable grant store, shared across processes
 "sqlite://./var/sentrykit.db"            # audit sink or grant store, for several workers
 "memory://"                              # in-process grant store
@@ -88,6 +89,130 @@ assert sink.records          # the test still holds the reference
 | `PolicySource` | **Union.** Policies are concatenated in a fixed order and declared ids are namespaced `<source>/<id>`. There is deliberately **no source precedence** — an override is a Cedar `forbid`, and forbid always wins, so ordering cannot change a decision. |
 | `GrantStore` | **Merge by precedence** (earlier stores win per field; roles and parents union) *or* **route by namespace** when every member declares one. |
 | `AuditSink` | **Fan out.** `?on_error=primary-durable` (default) requires the first sink to succeed and logs the rest's failures; `?on_error=all-or-nothing` reports any failure. |
+
+## The JSONL audit sink
+
+`jsonl://` appends one JSON object per line to a file it never rewrites.
+[Audit & compliance](audit.md#the-jsonl-sink-several-writers-one-chain) covers how several
+writers share one chain and what a crash mid-write leaves behind; this section is the address
+and the files on disk.
+
+| Option | Meaning |
+| --- | --- |
+| `fsync=true` | Force each record to disk before the write is acknowledged. Off by default: a flushed record already survives the process dying, and only a machine crash can lose it. |
+| `rotate=64MB` | Close the file as a segment before the record that would take it past this size. `KB`, `MB` and `GB` are multiples of 1024, and a bare number is a count of bytes. |
+| `rotate=daily` | Close the file as a segment before the first record stamped on a later UTC day than the records already in it. |
+
+Any other value of `rotate` is a `ConfigurationError` when the sink is built, never a log
+that quietly does not rotate. Leave the option out and the log is one file for as long as it
+is written to, and no segment is ever made.
+
+### Rotating the log
+
+```python
+install(
+    policy_source="file://./policies",
+    audit_sink="jsonl://./var/audit.jsonl?rotate=64MB",
+)
+```
+
+```text
+var/audit.0000000000-0000001523.jsonl    a segment: records 0 to 1523
+var/audit.0000001524-0000003101.jsonl    the next one
+var/audit.jsonl                          the active file
+var/audit.jsonl.lock
+```
+
+A rotation is one rename, made under the lock that already orders the writers and
+immediately before the write that would cross the threshold. The active file takes a name
+carrying the sequence range it holds, zero-padded so a directory listing sorts in chain
+order, and the record is written to a new file at the original path. Nothing is copied and
+nothing is rewritten.
+
+**The chain does not notice.** The first record of the new file carries the next sequence
+number and links to the last record of the segment, exactly as it would have in one file. A
+sink that starts and finds the active file empty or missing takes the chain's tail from the
+newest segment, so a process that stops between the rename and the next write leaves a log
+the next start resumes rather than a second chain beginning at zero.
+
+**What goes in a segment.** By size, as many whole records as fit: a record larger than the
+threshold gets a file to itself, and a file is never cut inside a record. By day, the day is
+the UTC day of each record's own `timestamp`, so a segment holds the records stamped on one
+day. When two workers straddle midnight, a record stamped just before it can land just after
+the first record of the new day; it stays in the new file and does not start another.
+
+**Reading is unchanged.** `query()` yields the segments in chain order and then the active
+file, `verify()` walks all of it, and `sentrykit audit-report` reads through `query()`, so a
+window that spans a rotation sees every record. A reader finds the segments by name whether
+or not its own DSN says `rotate`. `sink.segments()` returns their paths, oldest first.
+
+`verify()` also holds each segment to its name, because the name is what orders the files:
+
+| What was done to a rotated log | `verify()` |
+| --- | --- |
+| A segment removed from the middle, or the newest one removed | fails at the first record after the gap |
+| A record edited inside an old segment | fails at that record |
+| Two segments given each other's names, or one renamed to another range | fails, naming the file |
+| A segment renamed to something that is not a segment name | fails: its records are missing |
+| The oldest segments removed | fails, unless you pass `whole=False` — see below |
+
+**Give every sink on the path the same DSN.** A sink told to rotate opens the active file for
+each record, inside the lock, because Windows will not rename a file that any handle has
+open. A sink on the same path with no `rotate` keeps its handle for as long as it is open —
+a report run with such a DSN included — and a reader part-way through the active file holds
+one too. Where that stops the rename the rotation is postponed, not
+failed: the record is appended where it is, a warning goes to the `sentrykit.stores.jsonl`
+logger, and the rename is tried again on a later write. Elsewhere the rename goes ahead and
+the other sink follows it to the new file. Either way no record is refused over a rotation.
+
+The lock is the one described under [Audit & compliance](audit.md#the-jsonl-sink-several-writers-one-chain):
+advisory, and good for the writers on one machine.
+
+### Retention: deleting old segments
+
+Deleting the **oldest** segments is how a rotated log is kept to a size, and it is a
+legitimate operation. Two things follow from it, by design:
+
+- `verify()` fails afterwards. Its default, `whole=True`, means *from the first record ever
+  written*, and that record is gone.
+- `verify(whole=False)` passes on what remains, which still has to be one unbroken run.
+
+What remains looks the same whether a retention job removed the front of the log or somebody
+else did. What tells the two apart is the point the surviving records link back to, kept
+somewhere the log's writer cannot reach:
+
+```python
+from sentrykit.stores import JsonlAuditSink
+
+with JsonlAuditSink("./var/audit.jsonl", rotate="64MB") as sink:
+    for segment in sink.segments()[:-30]:      # keep the newest thirty
+        segment.unlink()
+    kept = sink.anchor()    # ChainAnchor(sequence=1524, prev_hash='5d0c...')
+```
+
+`anchor()` returns the sequence number of the oldest record the log still holds and that
+record's `prev_hash`, which is the `record_hash` of the newest record deleted. It reads one
+line, however long the log is. File it, outside the log, with the date and the reason for
+the deletion. From then on the log is intact when both of these hold:
+
+```python
+assert sink.verify(whole=False).ok
+assert sink.anchor() == kept          # the anchor on file: nothing more has gone from the front
+```
+
+Three rules keep a retention job from damaging the chain:
+
+- Delete whole segments, oldest first. A gap anywhere else is a broken chain.
+- Never delete the newest segment. Until the first record after a rotation is written, that
+  segment is the only place the chain's tail exists.
+- Never edit, truncate or rename one. A segment's name and contents are both checked.
+
+Deleting a segment does not disturb a writer. A report or a verification that is part-way
+through the log when one of its segments disappears stops with `AuditUnavailable` rather than
+skipping it; run it again. And the anchor covers the front of the log only: records removed
+from the **end** leave nothing behind, with or without rotation, which is why
+[the last record's hash](audit.md#what-the-chain-detects-and-the-one-thing-it-cannot) belongs
+outside the log too.
 
 ## The SQLite backends
 
