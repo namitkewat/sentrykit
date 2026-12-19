@@ -213,4 +213,4 @@ __all__ = [
     "verify_chain",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

@@ -7,6 +7,12 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+## [0.3.1] - 2026-12-20
+
+A release for the examples. The library decides, records and hashes exactly as 0.3.0 does:
+nothing under `src/` changes but the version number, so there is nothing to upgrade for
+unless you run the FastAPI or Flask example, which the source distribution carries.
+
 ### Fixed
 
 - **The FastAPI and Flask examples let a principal read every order in their project.** Only
