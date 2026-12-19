@@ -26,8 +26,17 @@ behaviour. What an upgrade can still be felt in:
 - **Audit records of a call refused after the gate are now masked** where a permit's
   obligation says so, and a narrowed call's envelope no longer quotes a sensitive argument's
   pattern. Anything that read those values in clear was reading a leak.
-- **Existing audit logs verify unchanged.** The two new record fields are written, and
-  hashed, only when a host turns on the setting that produces them.
+- **Existing audit logs verify unchanged.** Every new record field, and the new `completion`
+  record kind, is written and hashed only when a host turns on the setting that produces it.
+  A log that does hold one cannot be read by 0.1.2, so upgrade whatever reads a log before
+  whatever writes it.
+- **A ceiling or a grant with a `pattern` beside `minimum` or `maximum` is now refused.** No
+  value satisfies both — a pattern accepts text and a bound a number — so such a constraint
+  used to load and then reject every value at the call. A `@constraints` ceiling written that
+  way now fails when the policy is loaded, and a grant when it is written. Grants already in
+  a store still load.
+- **The MCP and Pydantic-AI examples list `read_order` for every principal** and refuse it at
+  dispatch, per order. If you copied their manifest assertions, see **Changed**.
 - **The API reference no longer prints the value of a constant longer than a thousand
   characters** — `sentrykit.policy.loader.PATTERNS` is the one this changes.
 
@@ -115,6 +124,42 @@ behaviour. What an upgrade can still be felt in:
   `action in ...` head may name a group, so only what is certain is an error and the rest is
   a warning. `sentrykit.decorator.protected_callables()` and `PolicyAnnotation.action_scope`
   are the two additions it is built on.
+- **`--grants DSN` does the same for the constraints in a grant store.** A per-principal
+  constraint grant names its argument too, and one on `limt` is stored, satisfiable and
+  bounds nothing. `sentrykit policy validate ./policies --app myservice.api --grants
+  jsonfile://./var/grants.json` reads every active constraint grant against the protected
+  callables by the same rule as a ceiling, and fails on a name none of them accepts. A
+  finding names the principal, the grant id, the action and the argument, and never prints
+  the constraint itself. It reads the store as it is when it runs, so run it again after
+  provisioning. Listing is a new optional store capability, `SupportsGrantListing`
+  (`all_grants()`), which the four shipped grant stores implement; a store without it is an
+  error from `--grants`, never a pass.
+- **The JSONL audit log can rotate.** `jsonl://./var/audit.jsonl?rotate=64MB` (or a bare
+  byte count, or `rotate=daily` for one segment per UTC day) closes the file as a segment
+  named for the records it holds — `audit.0000000000-0000001523.jsonl` — and keeps writing at
+  the same path. One hash chain runs across the segments: reports and `verify()` read them
+  as one log, and a removed, renamed or edited segment fails verification. Deleting the
+  oldest segments is supported retention; `sink.anchor()` gives what to keep to show later
+  that it was retention. `sink.segments()` lists them. Without `rotate` the log is one file,
+  as before.
+- **A "Deployment" page**: which shipped backend fits one process, several workers on one
+  host, and many instances that share no disk; why `install()` belongs at module level; what
+  a cold start pays for and how to measure it; and what a grant store or audit sink written
+  for a function runtime has to get right.
+- **`audit_completion` says how an allowed call ended.** Off by default; `failures` or `all`,
+  globally or per action. A decision record says a call was allowed, and this adds a second
+  record once the callable has run: the same `invocation_id`, `completed` or `raised`, the
+  exception's type and how long the callable ran — never the exception's message, the
+  arguments or the result. It is written after the side effect, so a sink that is down then
+  is counted on the next record and never changes what the caller receives. It is
+  independent of `audit_scope`: `exceptions` with `failures` is a log of refusals and failed
+  calls. `sentrykit audit-report` counts completions apart from decisions and tallies the
+  exception types.
+- **`audit_unauthenticated_limit` bounds what an anonymous caller can write.** With
+  `audit_unauthenticated` on, at most this many such records are written per minute for an
+  action; the rest are counted, and the count is carried — inside the hash — on the next
+  record written, as `limited_since_last_write`. No limit by default. The limit is per
+  process, so several workers allow that many each.
 
 ### Changed
 
@@ -129,8 +174,30 @@ behaviour. What an upgrade can still be felt in:
   did not exist before, so no existing decision changes. The pack schema now declares a
   `Tenant` entity type; a host schema combined with it must not declare its own.
 
+- **`JsonlAuditSink.verify()` names the file in what it reports**, and reports the first
+  problem in file order: `line 7 of audit.jsonl is not a readable audit record` where it
+  said `line 7 is ...`. It reads the log as a stream and no longer holds every record in
+  memory.
+- **`governed_tool`, for MCP and for Pydantic-AI, accepts a per-call resource.** Its
+  `resource` took text only; it now takes what `@protect` takes, so a tool that reads the
+  thing an argument names can be decided against that thing:
+  `resource=lambda arguments: EntityRef("Order", arguments["order_id"])`.
+- **The MCP and Pydantic-AI examples decide `orders.read` against the order the call names.**
+  They authorized one fixed order and served whichever was asked for. Every seeded order is
+  now an entity under its region's project, and each example's policy has one more permit so
+  that two principals have opposite reach. A tool whose resource depends on an argument is
+  always listed — a manifest probe names no resource — so `read_order` is listed for
+  everyone and refused at dispatch; the tools with a fixed resource still show manifest
+  filtering.
+
 ### Fixed
 
+- **A manifest probe no longer leaves a refusal behind.** A probe that the gate denied
+  published a deny envelope as the last decision and was counted by a boundary's decision
+  recorder, for a call nobody made.
+- **A numeric bound refuses a value it cannot order instead of raising.** A type registered
+  as a real number without an ordering made the bound check raise; it is now rejected as not
+  comparable, like any other value a bound cannot be tested against.
 - **The PDF build no longer runs without end.** With thirteen patterns, the value of
   `sentrykit.policy.loader.PATTERNS` printed in its API-reference heading was taller than a
   page, and the PDF builder retries such a block on a new page for ever rather than failing.

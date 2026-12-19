@@ -147,12 +147,13 @@ already says.
 
 ---
 
-## `sentrykit.stores` (23 names)
+## `sentrykit.stores` (24 names)
 
 | name | verdict | why |
 | --- | --- | --- |
 | `PolicySource` / `GrantStore` / `AuditSink` / `ContextProvider` | public | The four Protocols every plugin implements. `ContextProvider` is the framework seam. |
 | `SupportsClose` | public | The optional half of a backend's lifecycle — declared so a backend can opt in without inheriting anything. |
+| `SupportsGrantListing` | public | The optional capability to list every grant a store holds (`all_grants`). Optional so that a store written against `GrantStore` keeps working; `sentrykit policy validate --grants` is the caller, and it refuses a store without it rather than passing. |
 | `PolicyBundle` / `PolicyProvenance` | public | A load's result, and where each policy in it came from. Provenance is what pins an audit record to the exact policy text; a third-party source must supply it, so it cannot be internal. |
 | `CONSTRAINTS_ANNOTATION` (`constraints`) / `OBLIGATIONS_ANNOTATION` (`obligations`) — in `sentrykit.stores.base`, not re-exported | public in effect | The two annotation keys sentrykit reads out of policy text: an argument ceiling and the obligations a permit carries. A host spells them in Cedar text rather than importing them, which is why they were never lifted into the package namespace — but the *strings* are contract, and the policies page is where they are documented. |
 | `GrantSpec` / `GrantRecord` / `GrantKind` | public | A grant to make, a grant as stored, and the four kinds it can be (`role`, `parent`, `attribute`, `constraint`). `GrantKind` appears in `GrantSpec`'s public signature. |
@@ -245,6 +246,12 @@ change. The fourth entry is a note, not a gap.
    for tooling — `sentrykit policy validate --app` is the caller — and neither is something an
    application reaches for, so the top-level surface stays at 81 names. Each is in its
    module's `__all__` and in the API reference, which keeps the type nameable.
+5. **Three more of the same kind.** `sentrykit.config.AuditCompletion` is the type of the
+   `audit_completion` setting, beside `AuditScope` and `AuditDetail`, which are not
+   re-exported either. `sentrykit.stores.jsonl.ChainAnchor` is what `JsonlAuditSink.anchor()`
+   returns. `Plan.probe` is a new public field on an existing public type: it says a plan
+   was made with `record=False`, which is how `Governor.invoke` knows to write no completion
+   record for it.
 
 No entry in the tables above changed. Closing the first two added a test and documentation for
 names that were already public, which is what they needed.
