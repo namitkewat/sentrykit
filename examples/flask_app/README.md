@@ -21,9 +21,9 @@ something the envelope merely reports.
 | --- | --- |
 | `policies/10-orders.cedar` | Reviewed policy *logic* for orders, including the `@constraints` argument ceiling |
 | `policies/20-refunds.cedar` | Reviewed policy logic for refunds — a broad permit with two narrow `forbid` rules over it: one decides on an argument *together with* the principal, one on the relationship *between* two arguments |
-| `policy.py` | `POLICY_DIR` / `POLICY_TEXT` (the files above) and `build_grants()` (the entity graph and the per-principal argument constraints — *data*) |
+| `policy.py` | `POLICY_DIR` / `POLICY_TEXT` (the files above) and `build_grants()` (the entity graph, one entity per order under its project from `order_entities()`, and the per-principal argument constraints — *data*) |
 | `service.py` | The seven `@protect`-ed callables. No Flask import anywhere in it — they read and write `examples/desk` |
-| `main.py` | `create_app()`: settings, grants, policy source, provider, `protect_blueprint`, routes. Plus `FLOWS` and `serve()`, the demonstration |
+| `main.py` | `create_app()`: settings, grants, policy source, provider, `protect_blueprint`, routes. Plus `FLOWS`, `PER_ORDER` and `serve()`, the demonstration |
 
 Read `service.py` for the one design rule worth copying: **`status` and `scope` carry Python
 defaults, and nothing else does.** An argument whose value policy decides has to stay
@@ -41,6 +41,12 @@ Roles and edges are grant *data*. No policy file names a person.
 
 `Role::"admin"` having `Role::"support"` as a parent is one edge instead of a second grant on
 every admin: Dana satisfies `principal in Role::"support"` because of it.
+
+Every order on the desk is in the graph too, under the project that holds its region: `eu` and
+`uk` orders sit in `Project::"orders-eu"`, `us` orders in `Project::"orders-us"`. So Alice and
+Dana may read the EU and UK orders, Bob may read the US ones, and each is refused the other
+project's — [decided per order](#one-route-decided-against-the-order-each-request-names),
+against the one the request names.
 
 ## Three places an argument rule can come from
 
@@ -67,9 +73,10 @@ was breached — flow 6 below exists to make that visible.
 pixi run -e web run-flask   # flask --app examples.flask_app.main:serve run --debug
 ```
 
-`serve()` drives every flow through Flask's test client, prints what happened, and then
-returns the app for the CLI to serve at `http://127.0.0.1:5000`. `create_app()` stays silent,
-because every test builds its own app with it.
+`serve()` drives every flow through Flask's test client, prints what happened, reads five
+orders as Alice and as Bob and prints what each read was decided against, and then returns the
+app for the CLI to serve at `http://127.0.0.1:5000`. `create_app()` stays silent, because every
+test builds its own app with it.
 
 `serve()` reseeds the desk before it drives anything, so the refund ids and export handles
 in the bodies below come out the same on every run. `create_app()` does not reseed: an app that
@@ -202,18 +209,19 @@ same request as `alice` and the rejection names `alice-limit` and her maximum of
 
 ### Relationships
 
-**7 and 8 — one policy, two answers, and it names neither person.**
+**7 and 8 — one order, two answers, and no policy names either person.**
 `project-members-may-read-project-orders` says a member of `Project::"orders-eu"` may read an
 order in `Project::"orders-eu"`. Alice reaches that project through Team then Division; the
 order reaches it through an edge of its own. Bob's chain is the same length and ends at
-`Project::"orders-us"`. Nothing in the order row names that project: the edge lives in the
-entity graph the policy walks, not in a column the desk would have to keep true.
+`Project::"orders-us"`, and the permit for that project does not cover this order. Nothing in
+the order row names a project: the edge lives in the entity graph the policy walks, not in a
+column the desk would have to keep true.
 
 ```bash
 curl -s localhost:5000/orders/ord-0003 -H 'x-user: alice'
 # {"_authz":{"action":"Action::\"orders.read\"","decision":"allow",
 #            "processed":{"order_id":"ord-0003"},"resource":"Order::\"ord-0003\"", ...},
-#  "address":"35 Harbour Road, Utrecht 62299, NL","customer":"Marta Rossi",
+#  "address":"35 Harbour Road, Utrecht 62299, NL","customer":"Marta Rossi","found":true,
 #  "items":[{"name":"Keyboard Tray","price":16750,"quantity":4,"sku":"sku-0005"},
 #           {"name":"Screen Filter","price":5300,"quantity":5,"sku":"sku-0022"}],
 #  "order_id":"ord-0003","region":"eu","shipment":null,"status":"open","total":93500}
@@ -223,6 +231,10 @@ curl -s localhost:5000/orders/ord-0003 -H 'x-user: bob' -i | head -1
 # {"_authz":{"decision":"deny", ...},
 #  "detail":"The policy denied action Action::\"orders.read\".","error":"AuthzDenied"}
 ```
+
+The resource in both envelopes is the order the URL named, not a fixed one. What that buys —
+Alice refused a US order, Bob reading it, and an id the desk does not hold — is
+[its own section below](#one-route-decided-against-the-order-each-request-names).
 
 ### Export: three ways to be refused, one way to be narrowed
 
@@ -309,9 +321,10 @@ curl -s localhost:5000/orders -H 'x-user: bob' -i | head -1
 
 A refusal of this shape **names nothing**. No permit reaches Bob for `orders.search`, so no
 policy was determining, the request falls through to Cedar's default deny, and
-`determining_policies` is empty even at `verbosity="debug"` — flow 8 reads the same way.
-That is what to expect whenever nothing permitted the call. A refusal by a `forbid`, as in
-flows 13, 16 and 18, names the `forbid` that fired.
+`determining_policies` is empty even at `verbosity="debug"`. Flow 8 reads the same way: the
+permit that lets Bob read covers the orders in his own project, and `ord-0003` is not one of
+them. That is what to expect whenever nothing permitted the call. A refusal by a `forbid`, as
+in flows 13, 16 and 18, names the `forbid` that fired.
 
 ### Refunds: a broad permit, and two narrow rules that read the proposal
 
@@ -422,6 +435,104 @@ curl -s localhost:5000/orders -i | head -1
 #  "detail":"No principal in context for action Action::\"orders.search\"; the call was denied.",
 #  "error":"NoContext"}
 ```
+
+## One route, decided against the order each request names
+
+`read_order` takes an `order_id`, so what it is authorized against is a function of the call
+and not a fixed resource:
+
+```python
+def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
+    return EntityRef("Order", str(arguments["order_id"]))
+
+
+@protect(action='Action::"orders.read"', resource=_the_order_named)
+def read_order(order_id: str) -> dict[str, object]: ...
+```
+
+A fixed `resource='Order::"ord-0003"'` on that signature would authorize one order and then
+serve whichever id was in the URL. The function returns a reference and never text, so what
+the caller sent supplies the id and cannot supply the type.
+
+Every order on the desk is an entity under the project that holds its region. Those edges are
+data, built by `order_entities()` in `policy.py` from the desk's own rows: `eu` and `uk` orders
+sit in `Project::"orders-eu"`, `us` orders in `Project::"orders-us"`. Two permits in
+`policies/10-orders.cedar` say the same thing about each project, and name no person and no
+order:
+
+```cedar
+@id("project-members-may-read-project-orders")
+permit (
+  principal in Project::"orders-eu",
+  action == Action::"orders.read",
+  resource in Project::"orders-eu"
+);
+
+@id("us-project-members-may-read-us-project-orders")
+permit (
+  principal in Project::"orders-us",
+  action == Action::"orders.read",
+  resource in Project::"orders-us"
+);
+```
+
+`ord-0001` is a US order, so Alice — who reads `ord-0003` in flow 7 — is refused it, and the
+refusal names the order she asked for:
+
+```bash
+curl -s localhost:5000/orders/ord-0001 -H 'x-user: alice' -i | head -1
+# HTTP/1.1 403 FORBIDDEN
+# {"_authz":{"action":"Action::\"orders.read\"","decision":"deny",
+#            "reason":"The policy denied action Action::\"orders.read\".",
+#            "resource":"Order::\"ord-0001\""},
+#  "detail":"The policy denied action Action::\"orders.read\".","error":"AuthzDenied"}
+```
+
+Bob's answers are the other way round, which is what shows the hierarchy deciding and not the
+route:
+
+```bash
+curl -s localhost:5000/orders/ord-0001 -H 'x-user: bob'
+# {"_authz":{"action":"Action::\"orders.read\"","decision":"allow",
+#            "principal":"User::\"bob\"","processed":{"order_id":"ord-0001"},
+#            "resource":"Order::\"ord-0001\""},
+#  "address":"38 Foundry Row, Austin 32579, US","customer":"Pedro Pires","found":true,
+#  "items":[{"name":"Pin Board","price":12900,"quantity":1,"sku":"sku-0009"},
+#           {"name":"Label Maker","price":1150,"quantity":3,"sku":"sku-0011"}],
+#  "order_id":"ord-0001","region":"us","shipment":null,"status":"open","total":16350}
+```
+
+After the flow table, `serve()` makes all of those reads and prints them as one table, with
+the resource read out of each response's `_authz`:
+
+```
+who    request                code  decided against    what the policy did
+-----  ---------------------  ----  -----------------  --------------------
+alice  GET  /orders/ord-0003  200   Order::"ord-0003"  allowed
+alice  GET  /orders/ord-0001  403   Order::"ord-0001"  denied: The policy denied action Action::"orders.read".
+bob    GET  /orders/ord-0001  200   Order::"ord-0001"  allowed
+bob    GET  /orders/ord-0003  403   Order::"ord-0003"  denied: The policy denied action Action::"orders.read".
+alice  GET  /orders/ord-9999  403   Order::"ord-9999"  denied: The policy denied action Action::"orders.read".
+```
+
+The last row is an id the desk does not hold. It has no entity, so it is in no project, no
+permit reaches it, and the gate refuses it before the callable is asked anything — with the
+same status and in the same words as an order in somebody else's project:
+
+```bash
+curl -s localhost:5000/orders/ord-9999 -H 'x-user: alice' -i | head -1
+# HTTP/1.1 403 FORBIDDEN
+# {"_authz":{"action":"Action::\"orders.read\"","decision":"deny",
+#            "reason":"The policy denied action Action::\"orders.read\".",
+#            "resource":"Order::\"ord-9999\""},
+#  "detail":"The policy denied action Action::\"orders.read\".","error":"AuthzDenied"}
+```
+
+Set beside Alice's refusal for `ord-0001`, the only thing that differs is the resource, and
+that is the id the caller sent. A 404 for this request and a 403 for that one would tell
+anybody which order ids exist; one refusal for both tells them nothing. `read_order` still
+answers `"found":false` for a row that has gone from the desk since the graph was seeded,
+which is a miss the desk reports and a route that wants a 404 can read.
 
 ## Three details worth copying
 

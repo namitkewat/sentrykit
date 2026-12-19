@@ -276,7 +276,8 @@ envelope a success carries, trimmed by `verbosity`:
 Two runnable apps — one orders-and-refunds desk built twice, with the same seven protected
 callables, the same reviewed `.cedar` directory and the same grant data on both frameworks —
 live in `examples/fastapi_app/` and `examples/flask_app/`. Each drives 22 requests through its
-own test client and prints what policy did to every one before it starts serving. See
+own test client, then five reads of orders in two projects by two principals, and prints what
+policy did to every one before it starts serving. See
 [docs/web-frameworks.md](https://namitkewat.github.io/sentrykit/web-frameworks.html).
 
 ### Guard an agent's tools — same decorator, and the model is told what it may attempt

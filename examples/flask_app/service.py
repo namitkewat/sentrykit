@@ -149,22 +149,29 @@ def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:
 def read_order(order_id: str) -> dict[str, object]:
     """Read one order.
 
-    The relationship case. ``project-members-may-read-project-orders`` names no role and no
-    person: it says a member of ``Project::"orders-eu"`` may read an order in
-    ``Project::"orders-eu"``, and Cedar walks both chains. Alice reaches the project through
-    Team then Division; the order reaches it through one edge of its own. Bob's chain is the
-    same length and ends somewhere else, so the same call is refused for him with no second
-    policy written.
+    The relationship case, decided against the order the call names. Two reviewed permits
+    name no role and no person: a member of ``Project::"orders-eu"`` may read an order in
+    ``Project::"orders-eu"``, and the same for ``Project::"orders-us"``. Cedar walks both
+    chains. Alice reaches her project through Team then Division, Bob reaches the other one
+    through a chain of the same length, and every order on the desk reaches one of the two
+    through one edge of its own. So Alice reads ``ord-0003`` and is refused ``ord-0001``, and
+    Bob's answers to the same two calls are the other way round.
 
-    Nothing in the row names that project, and nothing has to. The edge from
-    ``Order::"ord-0003"`` to ``Project::"orders-eu"`` lives in the entity graph the policy
-    walks, not in a column the desk would have to populate and keep true.
+    Nothing in a row names a project, and nothing has to. The edge from each order to its
+    project lives in the entity graph the policy walks — built from the desk's regions by
+    ``order_entities()`` in ``policy.py`` — not in a column the desk would have to populate
+    and keep true.
 
-    In the ``_authz`` envelope: an allow for Alice and a deny for Bob, from one policy that
-    mentions neither of them. Bob's deny **names nothing**: no permit reached him, so no
-    policy was determining and ``determining_policies`` is empty even at ``debug``. A refusal
-    by a ``forbid`` names that ``forbid``; a refusal because nothing permitted the call has
-    nothing to name. His refusal on ``orders.search`` reads the same way.
+    An id the desk does not hold has no entity, so it is in no project and the gate refuses
+    it before this body is asked anything, in the same words as an order in somebody else's
+    project. A caller cannot tell an order they may not read from one that does not exist.
+
+    In the ``_authz`` envelope: ``resource`` is the order that was asked for, on an allow and
+    on a refusal alike. A refused read **names nothing**: the permit for the caller's own
+    project does not cover the order, so no policy was determining and
+    ``determining_policies`` is empty even at ``debug``. A refusal by a ``forbid`` names that
+    ``forbid``; a refusal because nothing permitted the call has nothing to name. Bob's
+    refusal on ``orders.search`` reads the same way.
 
     Args:
         order_id: Which order to read.
@@ -173,12 +180,13 @@ def read_order(order_id: str) -> dict[str, object]:
         The order with its customer, its one-line address, its priced lines and its shipment —
         a null shipment when it has not been dispatched yet.
 
-        An id the desk does not hold comes back as ``found: False`` and nothing else. That
-        is reported rather than raised, and the reason is about the *other* boundaries this
-        same file sits behind: an exception out of a tool body becomes an error result, which
-        is the shape a refusal has, so raising here would make "no such order" and "policy
-        said no" arrive looking alike. The one distinction these examples exist to teach
-        would be the casualty. A route that wants a 404 can read the flag.
+        An order whose row has gone from the desk since the graph was seeded comes back as
+        ``found: False`` and nothing else. That is reported rather than raised, and the reason
+        is about the *other* boundaries this same file sits behind: an exception out of a tool
+        body becomes an error result, which is the shape a refusal has, so raising here would
+        make "no such order" and "policy said no" arrive looking alike. The one distinction
+        these examples exist to teach would be the casualty. A route that wants a 404 can
+        read the flag.
     """
     order = desk.order_detail(order_id)
     if order is None:

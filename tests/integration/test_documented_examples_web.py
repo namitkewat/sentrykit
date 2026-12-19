@@ -14,10 +14,12 @@ dependency cannot establish context. A warning nobody checks is a rumour, so bot
 reproduced here — if either stops being true, the page has to change.
 
 The page also *prints* things: the 22-row table each example drives through its own test
-client before it starts serving, and the reviewed Cedar the argument ceiling is declared in.
-Those are pinned by running the example and reading the block back out of the page, rather
-than by transcribing either into this file — a transcription agrees with itself forever, and
-what has to hold is that the page and the program say the same thing.
+client before it starts serving, the per-order table it prints after that one, and the reviewed
+Cedar the argument ceiling is declared in. Those are pinned by running the example and reading
+the block back out of the page, rather than by transcribing either into this file — a
+transcription agrees with itself forever, and what has to hold is that the page and the program
+say the same thing. Each example's own README prints the same two tables, and is held to the
+same run.
 """
 
 from __future__ import annotations
@@ -65,6 +67,15 @@ ORDERS = 'Tool::"orders"'
 
 PAGE = Path(__file__).resolve().parents[2] / "docs" / "web-frameworks.md"
 """The page these tests pin, read rather than transcribed."""
+
+EXAMPLE_READMES = {
+    "fastapi": PAGE.parents[1] / "examples" / "fastapi_app" / "README.md",
+    "flask": PAGE.parents[1] / "examples" / "flask_app" / "README.md",
+}
+"""Each example's own README, which prints that example's two tables."""
+
+EXAMPLE_MAINS = {"fastapi": fastapi_main, "flask": flask_main}
+"""Each example's entry module, keyed the way :data:`EXAMPLE_READMES` is."""
 
 
 def fenced_block(page: Path, opens_with: str) -> str:
@@ -481,6 +492,51 @@ def test_the_flask_example_prints_the_same_table_but_for_one_cells_key_order() -
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("framework", ["fastapi", "flask"])
+def test_each_examples_readme_prints_the_flow_table_that_example_prints(framework: str) -> None:
+    """Each example's README — "Running it": the table, as that example's own run prints it.
+
+    Verbatim, with no tolerance for flow 3: each README quotes its own framework's run, so the
+    one cell that differs between the two frameworks differs between the two READMEs as well.
+    """
+    block = fenced_block(EXAMPLE_READMES[framework], "#   who")
+    readme = [line for line in block.splitlines() if line.strip()]
+
+    printed = printed_by(EXAMPLE_MAINS[framework].serve)
+
+    assert len(readme) == 24, "header, rule and 22 flows"
+    assert printed[: len(readme)] == readme
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("framework", ["fastapi", "flask"])
+def test_the_per_order_table_the_pages_print_is_the_table_each_example_prints(
+    framework: str,
+) -> None:
+    """The page — "One route, decided against the order each request names"; and each README.
+
+    The second table an example prints: five reads of one route, with the resource each
+    response's `_authz` names. Read off the page and off the example's own README, and held
+    against one real run, so a row added to the example and not to the documents fails here.
+    Both frameworks are held to the page's one block, because no cell of it depends on the
+    framework: who asked, the request, the status, the order that was decided, and the outcome
+    — including the last row, an id the desk does not hold, refused with the status and in the
+    words of the refusal two rows above it.
+    """
+    main = EXAMPLE_MAINS[framework]
+
+    printed = printed_by(main.serve)
+
+    for document in (PAGE, EXAMPLE_READMES[framework]):
+        block = fenced_block(document, "who    request")
+        table = [line for line in block.splitlines() if line.strip()]
+        assert len(table) == 2 + len(main.PER_ORDER), "header, rule and one row per read"
+        assert table[0] in printed, f"{document.name} prints a header the example does not"
+        start = printed.index(table[0])
+        assert printed[start : start + len(table)] == table, document.name
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "serve",
     [fastapi_main.serve, flask_main.serve],
@@ -605,6 +661,9 @@ def test_the_two_apps_hold_the_flows_and_the_callables_the_page_counts() -> None
 
     assert len(fastapi_main.FLOWS) == 22
     assert len(flask_main.FLOWS) == 22
+    assert fastapi_main.FLOWS == flask_main.FLOWS
+    assert fastapi_main.PER_ORDER == flask_main.PER_ORDER
+    assert len(fastapi_main.PER_ORDER) == 5, 'the page — "reads five orders"'
     assert protected["fastapi"] == protected["flask"]
     assert protected["fastapi"] == [
         "approve_refund",
