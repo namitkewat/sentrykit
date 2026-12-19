@@ -219,6 +219,30 @@ break in the environment nobody looks at.
 `docs-pdf` is **not** in `check`: it is the slowest step by a wide margin, and a PDF that will
 not render blocks a release rather than a commit.
 
+### The PDF builder does not fail on what it cannot place — it loops
+
+rinohtype lays the document out page by page. A block taller than an empty page is not an
+error to it: it starts a new page and tries the same block again, without end and without
+printing anything. The build then looks slow rather than broken. This happened once: the
+pattern table in `sentrykit.policy.loader` grew from eight entries to thirteen, `autodoc` put
+the whole `repr` in the constant's heading, a heading is one unbreakable paragraph, and the PDF
+ran for ninety minutes before anybody stopped it. Three things now stand in the way, and
+`tests/unit/test_docs_build_guards.py` pins each:
+
+- **A constant's value is left out of its heading past `LONGEST_PRINTED_VALUE` characters**
+  (`docs/conf.py`, on `doctree-resolved`, so a doctree cached by an earlier build is corrected
+  too). The type stays. This applies to all three builders: a table printed as one line is no
+  more use in `llms-full.txt` than in the PDF, and the prose pages are where a table is
+  described.
+- **`docs-pdf` has a time limit.** The task runs `scripts/build_pdf.py`, which stops the build
+  after fifteen minutes — several times what it needs — and says what to look for.
+- **The two jobs that build the PDF carry `timeout-minutes`** (`build` in `docs.yml`, `release`
+  in `release.yml`). Without it a build that never finishes holds a runner, and a release, for
+  six hours.
+
+When the limit is reached, the last page number the builder printed is where the block is. The
+other shapes that can do this are a table row or a code block longer than a page; split them.
+
 ---
 
 ## 4. `llms-full.txt` must be sufficient on its own

@@ -208,7 +208,10 @@ audit-report = "python -m sentrykit.cli audit-report --from 2026-01-01 --to 2026
 docs-html = "sphinx-build -W -b html -d dist/docs/.doctrees/html docs dist/docs/html"
 # Pure-Python PDF (rinohtype). Deliberately not part of `check`: it is the slowest step by a
 # wide margin, and a PDF that will not render blocks a release rather than a commit.
-docs-pdf = "sphinx-build -b rinoh -d dist/docs/.doctrees/pdf docs dist/docs/pdf"
+# Through a script, for its time limit: a block taller than a page does not fail the builder,
+# it is retried on a new page without end and without output, so the bare command can run for
+# hours looking merely slow. `scripts/build_pdf.py` runs the same build and fails it instead.
+docs-pdf = "python scripts/build_pdf.py"
 # Intermediate: the resolved doctree rendered to Markdown, which is what `docs-llms` reads.
 # No `-W` -- the Markdown writer warns on nodes it has no spelling for, and none of them
 # affect the text.

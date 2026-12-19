@@ -38,13 +38,14 @@ from pygments.token import (
     String,
     Whitespace,
 )
+from sphinx import addnodes
 from sphinx_markdown_builder.translator import MarkdownTranslator
 
 from sentrykit import __version__
 from sentrykit.config import Settings
 
 if TYPE_CHECKING:
-    from docutils.nodes import Element
+    from docutils.nodes import Element, document
     from sphinx.application import Sphinx
 
 # --- Project metadata -------------------------------------------------------
@@ -574,6 +575,39 @@ def _process_docstring(
     lines[:] = _markdown_to_rst(lines)
 
 
+LONGEST_PRINTED_VALUE: Final = 1000
+"""The longest value a constant's heading prints, in characters.
+
+``autodoc`` writes a module-level constant as ``NAME: type = value`` and puts the whole
+``repr`` in the heading. For a name or a header that is the documentation. For a table it is
+a wall of text nobody reads -- and a heading is one unbreakable paragraph, so once the value
+is taller than a page the PDF builder cannot place it, starts a new page and tries again,
+without end and without an error. The limit is far below a page, so a table that is growing
+loses its value long before it could stop a build.
+"""
+
+
+def _drop_oversized_values(app: Sphinx, doctree: document, docname: str) -> None:
+    """Take a constant's value out of its heading when it is too long to be one.
+
+    Runs when a document's references are resolved, which every builder does on every build,
+    rather than when a source is read: a doctree cached by an earlier build is corrected too,
+    so the PDF cannot be stopped by something a stale cache still holds.
+
+    Args:
+        app: The Sphinx application. Unused.
+        doctree: The document about to be written, changed in place.
+        docname: The document's name. Unused.
+    """
+    for signature in doctree.findall(addnodes.desc_signature):
+        for annotation in list(signature.findall(addnodes.desc_annotation)):
+            text = annotation.astext()
+            # The type is an annotation too, and starts with a colon; only the value starts
+            # with the equals sign.
+            if text.lstrip().startswith("=") and len(text) > LONGEST_PRINTED_VALUE:
+                annotation.parent.remove(annotation)
+
+
 class SignatureMarkerTranslator(MarkdownTranslator):
     """The Markdown writer, taught to emit the ``*`` and ``/`` separators in a signature.
 
@@ -602,7 +636,7 @@ class SignatureMarkerTranslator(MarkdownTranslator):
 
 
 def setup(app: Sphinx) -> dict[str, Any]:
-    """Register the lexer, the docstring and signature rewrites, and the writer override.
+    """Register the lexer, the docstring, signature and heading rewrites, and the writer override.
 
     Args:
         app: The Sphinx application.
@@ -616,6 +650,7 @@ def setup(app: Sphinx) -> dict[str, Any]:
     # `Returns:` out of text that is already reStructuredText.
     app.connect("autodoc-process-docstring", _process_docstring, priority=400)
     app.connect("autodoc-process-signature", _process_signature)
+    app.connect("doctree-resolved", _drop_oversized_values)
     # HTML only; the markdown and PDF builders never emit this event.
     app.connect("html-page-context", _open_graph)
     app.set_translator("markdown", SignatureMarkerTranslator, override=True)
