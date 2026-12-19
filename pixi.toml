@@ -11,7 +11,10 @@ channels = ["conda-forge"]
 platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
 
 [dependencies]
-python = ">=3.11,<3.14"
+# Capped below 3.15 on purpose. cedarpy publishes a 3.15 wheel for Linux x86_64 only, so on
+# every other platform this workspace solves for, an environment that floated to 3.15 would
+# need a Rust toolchain to build the policy engine. Raise it when those wheels exist.
+python = ">=3.11,<3.15"
 pip = "*"
 
 # The package itself, installed editable so src/ edits are picked up live.
@@ -22,7 +25,6 @@ sentrykit = { path = ".", editable = true }
 [feature.core.pypi-dependencies]
 cedarpy = ">=4.8,<5"
 pydantic = ">=2.7"
-pydantic-settings = ">=2.2"
 typing-extensions = ">=4.10"
 
 # ---- Feature: web integrations ---------------------------------------------
@@ -98,8 +100,8 @@ twine = ">=6.1"
 # pip cannot supply -- on conda-forge the binding and the library resolve together, win-64
 # included.
 #
-# Deliberately its own feature rather than a line in `dev`. `dev` is attached to sixteen
-# environments, twelve of them the CI matrix, and not one of them draws a logo; a cairo
+# Deliberately its own feature rather than a line in `dev`. `dev` is attached to twenty
+# environments, sixteen of them the CI matrix, and not one of them draws a logo; a cairo
 # stack in all of them is install time every job pays for a task no job runs.
 [feature.art.dependencies]
 python = ">=3.11,<3.14"
@@ -118,7 +120,7 @@ font-ttf-ubuntu = "*"
 brand = "python scripts/render_brand.py"
 
 # ---- Features: interpreter versions, for reproducing the CI matrix ----------
-# Narrowed to linux-64 deliberately. These twelve environments exist so a contributor can
+# Narrowed to linux-64 deliberately. These sixteen environments exist so a contributor can
 # reproduce a specific CI job locally; solving them for four platforms would quadruple the
 # lock file to describe combinations nothing runs.
 [feature.py311]
@@ -136,6 +138,11 @@ platforms = ["linux-64"]
 [feature.py313.dependencies]
 python = "3.13.*"
 
+[feature.py314]
+platforms = ["linux-64"]
+[feature.py314.dependencies]
+python = "3.14.*"
+
 [environments]
 # The four a developer types. Python floats to the newest the manifest allows.
 default = ["core", "demo", "dev"]
@@ -147,7 +154,7 @@ all = ["core", "demo", "web", "agent", "dev"]
 # library and an environment that exists to draw pictures has no business resolving a
 # policy engine. Run it as `pixi run -e art brand`.
 art = { features = ["art"], no-default-feature = true }
-# The twelve the CI matrix runs: every feature set against every supported interpreter.
+# The sixteen the CI matrix runs: every feature set against every supported interpreter.
 py311-default = ["py311", "core", "demo", "dev"]
 py311-web = ["py311", "core", "demo", "web", "dev"]
 py311-agent = ["py311", "core", "demo", "agent", "dev"]
@@ -160,6 +167,10 @@ py313-default = ["py313", "core", "demo", "dev"]
 py313-web = ["py313", "core", "demo", "web", "dev"]
 py313-agent = ["py313", "core", "demo", "agent", "dev"]
 py313-all = ["py313", "core", "demo", "web", "agent", "dev"]
+py314-default = ["py314", "core", "demo", "dev"]
+py314-web = ["py314", "core", "demo", "web", "dev"]
+py314-agent = ["py314", "core", "demo", "agent", "dev"]
+py314-all = ["py314", "core", "demo", "web", "agent", "dev"]
 
 # ---------------------------------------------------------------------------
 # Governance tasks — run with `pixi run <name>` (add `-e web|agent|all` as needed).

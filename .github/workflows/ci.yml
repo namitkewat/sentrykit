@@ -24,8 +24,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Twelve jobs: three interpreters x four feature sets. The environment names come straight
-  # from `pixi.toml` -- `py311-default` ... `py313-all` -- which exist precisely so a CI job
+  # Sixteen jobs: four interpreters x four feature sets. The environment names come straight
+  # from `pixi.toml` -- `py311-default` ... `py314-all` -- which exist precisely so a CI job
   # and a contributor reproducing it locally run the identical resolved dependency set.
   check:
     name: check (${{ matrix.interpreter }}-${{ matrix.features }})
@@ -36,9 +36,9 @@ jobs:
       # diagnosis costs a re-run to disprove.
       fail-fast: false
       matrix:
-        # The twelve version-pinned environments are declared `linux-64` only, so the
+        # The sixteen version-pinned environments are declared `linux-64` only, so the
         # runner OS is fixed rather than being a third matrix axis.
-        interpreter: [py311, py312, py313]
+        interpreter: [py311, py312, py313, py314]
         features: [default, web, agent, all]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -57,7 +57,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           # One environment per job. `pixi install` with no `environments` input would
-          # create all sixteen, so each job would pay for fifteen environments it never
+          # create all twenty, so each job would pay for nineteen environments it never
           # activates -- which would dominate the job's wall clock.
           environments: ${{ matrix.interpreter }}-${{ matrix.features }}
           # A lock file that no longer satisfies the manifest is a change someone has to
