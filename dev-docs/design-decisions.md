@@ -1888,6 +1888,17 @@ their manifest tests assert a tool is hidden from a principal with no grant, and
 resolver the tool is listed and refused at dispatch instead. Changing what those examples
 demonstrate is a 0.2.0 decision, not a fix.
 
+**Amended for 0.3.0: the agent examples decide per order too.** Both now protect
+`orders.read` with a resolver, and every seeded order is an entity under the project of its
+region, so the hierarchy decides each read. `read_order` is therefore listed for everyone and
+refused at dispatch; manifest filtering is still shown, by the tools with a fixed resource.
+Each example's reviewed policy gained one permit (`orders-us` members read `orders-us`
+orders) so that the second principal's reach is the *opposite* of the first's and not
+"nothing" — with one permit, a tool listed for somebody who can read no order at all would
+have undercut the explanation of why it is listed. `governed_tool` in both adapters now
+accepts what `@protect` accepts for `resource` (a uid, an `EntityRef` or a resolver); it took
+text only, so the per-order shape could not be written through it.
+
 ## ADR-049 — A refusal is rendered under the settings that decided it, and says no more than they allow
 The success path honoured `verbosity` and `redaction`. The refusal path — the one an attacker
 is looking at — honoured neither reliably.
@@ -2380,3 +2391,149 @@ sees it.
 grant-time check validates that a constraint is satisfiable, not that its name is real. The
 engine already logs a *required* constraint naming a parameter that does not exist, at the
 call. Comparing a rule's type with the parameter's annotation is not attempted.
+
+## ADR-060 — The trail can say how an allowed call ended, and an anonymous caller cannot fill it
+**Decision.** Two opt-in settings, both per action. `audit_completion` (`off` | `failures` |
+`all`) writes a second record once an allowed call has run. `audit_unauthenticated_limit`
+caps, per action and per minute, the records `audit_unauthenticated` writes.
+
+**Completion records.** A decision record says a call was allowed; whether it then ran to the
+end or raised was nowhere, and "allowed" read as "happened" is the mistake an incident review
+makes. The record is `kind="completion"`, shares the decision's `invocation_id`, and holds
+the principal's uid, the action, the resource, the callable, `completed` or `raised`, the
+exception's qualified type and how long the callable ran. It never holds the exception's
+message, the arguments or the result: a message can quote an argument, and hard rule 6 says
+nothing unmasked reaches the append-only write. The trail is handed the exception *object*
+and reads its type, so no caller of the method can pass a message in.
+
+**A completion write can never change what the caller gets.** It is the one write that
+happens after the side effect. Raising `AuditUnavailable` there would turn a call that ran
+into an error, and a caller who sees an error retries. So a refused completion write is
+counted in `dropped_since_last_write` and logged, and the result or the callable's own
+exception — `BaseException` included, re-raised as the same object — goes back untouched.
+This is the opposite of the decision record, which fails closed *because* it is written
+before anything has happened.
+
+**Independent of `audit_scope`.** Scope thins decision records; completion is a separate
+question. `exceptions` + `failures` is a log of refusals and failed calls, which is the
+cheapest trail that still answers "what went wrong". The audit report counts a completion
+once, apart from decisions, so a completed call is not shown as two.
+
+**"Completed" means the callable returned.** A generator, an awaitable or a stream handed
+back by a synchronous callable has been returned, not consumed. Saying more would mean
+wrapping what the callable returns, and the wrapper would then be the thing the framework
+streams.
+
+**The limit.** `audit_unauthenticated` (ADR-056) was shipped opt-in *because* an anonymous
+caller could make the log grow. The limit is a sliding sixty-second window per action; what
+it keeps out is counted and carried, inside the hash, on the next record of any kind as
+`limited_since_last_write` — the contract `skipped_since_last_write` already has, with its
+own field because "a host chose to record less" and "a flood was kept out" are different
+things to an auditor. The default is no limit, so turning the setting on behaves as it did.
+The limiter is per process: N workers allow N times the limit, and the documentation says so
+instead of pretending to a global bound that would need shared state.
+
+**Found while building it.** A gate-denied `plan(record=False)` probe published a deny
+envelope and was counted by an ambient `EnvelopeRecorder` as a decision about a call nobody
+made (the same class of defect as ADR-044). A probe now publishes nothing. `Plan.probe` is
+how `invoke` knows not to write a completion for one.
+
+**Compatibility.** All three new record fields and the new kind follow the `payload()` rule:
+absent when unset, so a log written with nothing chosen is key for key what it was, and
+existing logs verify. A log that *does* hold them cannot be read by an older install
+(`extra="forbid"`), so readers upgrade before writers.
+
+## ADR-061 — Constraint grants are read against the application too, and a store may list what it holds
+**Decision.** `sentrykit policy validate DIR --app MODULE --grants DSN` compares every active
+`constraint` grant in a store with the callables the application protects, by the rule
+ADR-059 set for ceilings. Listing is an optional store capability, `SupportsGrantListing`.
+
+**Why.** ADR-059 closed the misspelled-argument gap for ceilings and said in its last
+paragraph that grants were not read. A constraint grant on `limt` is the same failure in the
+other place a constraint lives: stored, satisfiable, and bounding nothing.
+
+**The rule is ADR-059's, not a second one.** A specific action is compared with the callables
+protected as that action: some exist and none accepts the name is an error; none is protected
+as it is a warning, because one store serves more than one application. `*` is an error only
+when no protected callable anywhere accepts the name. An `Injected` parameter is an error
+with the ceilings' wording. Which callables a grant's action reaches is asked of
+`Principal.constraints_for` on a probe principal, so the command cannot disagree with the
+engine about what a spelling of an action matches.
+
+**A finding never prints the constraint.** It names the principal, the grant id (so it can be
+revoked), the action and the argument. An allow-set enumerates the values it fences off, and
+this report goes to build logs. For the same reason the header prints the store's name and
+not its DSN.
+
+**Listing is optional.** `GrantStore` is a Protocol third parties implement; adding a
+required method would break every one of them for a validator's benefit. The four shipped
+stores implement `all_grants`. A store that cannot list is an error from `--grants`, never a
+pass, and a composite with one member that cannot list raises instead of returning part of
+the answer.
+
+**Not done: refusing the name at the write.** A store knows nothing about signatures, and the
+admin command creates roles, parents and attributes — never constraints, which are written
+by a host's own code through the store. So there is no write the command line could check.
+The validator reads the store as it is at that moment; it has to run again after
+provisioning.
+
+**Also closed.** `inconsistencies()` did not flag a `pattern` beside a numeric bound, though
+a pattern accepts only text and a bound only numbers. It does now, at the grant and — because
+a ceiling is parsed by the same code — when a policy file is loaded. That is visible on
+upgrade: such a ceiling used to load and reject every value at call time, and now fails at
+wiring, which is where capability 4 says it should fail. And a value whose type is
+registered as `numbers.Real` without an ordering made `check` raise; it is now refused as
+not comparable, as the method's contract says.
+
+## ADR-062 — The JSONL log rotates into segments, and the chain does not notice
+**Decision.** `jsonl://path?rotate=64MB` (or a bare byte count, or `rotate=daily`) closes the
+active file as a segment named for the sequence range it holds and keeps writing at the same
+path. One chain runs across the segments. Off unless asked for.
+
+**Why now.** ADR-058 listed it as the one piece of the stateless-backend question that is
+independent of any backend: a log written for years should not be one file, and
+segment-by-segment verification is what an object-store sink will need as well.
+
+**A rotation is one rename under the lock that already orders the writers** (ADR-043), made
+immediately before the write that would cross the threshold. There is no second step to crash
+between: the write that follows creates the new active file, and a sink that finds the
+active file missing, empty or holding only a torn fragment takes the tail from the newest
+segment. Starting again from genesis there would be a second chain, which is the failure
+rotation must not introduce.
+
+**The name carries the order** — `audit.0000000000-0000001523.jsonl` — and `verify()` holds
+each segment to its name, because the name is what a reader orders files by. A removed middle
+segment, a renamed one and an edit inside an old one all fail verification.
+
+**Daily rotation reads the records' own timestamps, not a clock.** Every writer and every
+restart then agrees on where the day turned without sharing anything, and a segment holds
+the records stamped on one day. The brief asked for an injected clock; the records' own
+stamps are the better source because they are already the shared state.
+
+**Windows decides the handle policy.** A file any handle has open cannot be renamed, so a
+rotating sink opens the active file under the lock for each write and closes it before the
+lock is released. A sink *without* `rotate` keeps the one handle it always kept — the
+measured reason for that handle (ADR-043) is unchanged — and so, on Windows, can postpone
+another sink's rotation. A rotation that cannot be made is postponed with a warning and the
+record is written anyway: a record is never refused over housekeeping.
+
+**Following another writer.** The tail re-read compared sizes. After a rotation the new
+active file can reach exactly the size the stale sink remembered, so it now compares file
+identity as well.
+
+**Retention.** Deleting the oldest segments is legitimate and makes whole-log verification
+fail, by design: whole means from the first record ever written. What remains verifies as a
+window. `sink.anchor()` returns the sequence and `prev_hash` of the oldest surviving record,
+which is what an operator keeps to show later that the cut was retention: it must equal the
+last hash of what was deleted.
+
+**Segments are found by name whether or not the reader's DSN says `rotate`**, so a report
+run with a plain DSN sees the whole log and a worker restarted without the option does not
+fork the chain. None is ever *created* without it.
+
+**Not verified on POSIX**: the directory `fsync` after a rename, and a rename succeeding
+under another sink's open handle. CI runs the tests there.
+
+**With it, a deployment page.** `docs/deployment.md` says which shipped backend fits which
+shape, that the decision path fits a function runtime as it is and the shipped stores do
+not, and what a host-supplied store and sink have to get right. It announces no backend.
