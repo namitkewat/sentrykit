@@ -184,6 +184,19 @@ so that reaching for a test helper is a visible import.
 | `assert_narrowed` / `assert_not_narrowed` | public | The claim only this library needs: what became of the arguments. |
 | `recorded` | public | Read what the trail wrote during a block, without diverting it. |
 
+### `sentrykit.testing.conformance` (9 names)
+
+Added in Phase 6 (ADR-064): what a backend owes beyond its Protocol, as checks a host can
+import. Plain callables that raise `AssertionError`; no test framework is imported.
+
+| name | verdict | why |
+| --- | --- | --- |
+| `check_counter_store` / `check_grant_store` / `check_audit_sink` | public | Run every obligation of a kind against a fresh backend each, and report all that are unmet. |
+| `counter_store_checks` / `grant_store_checks` / `audit_sink_checks` | public | The obligations themselves, so a test can be parametrized over them. |
+| `Check` | public | One named obligation; `run(make, peer=...)`. The return type of the three above. |
+| `Report` | public | What passed, what did not apply and why, and which optional capabilities were found. |
+| `NotApplicable` | public | Raised by a check that needs `peer=` or a capability the backend does not offer. |
+
 ---
 
 ## `sentrykit.cli` (8 names)

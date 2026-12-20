@@ -477,6 +477,10 @@ the shipped pack ships no permit for the admin actions, so defaulting to it woul
 named no policy source" into "you are not entitled". An allowed mutation leaves two records,
 the decision and the mutation; one that policy refuses leaves the refusal and an untouched store.
 
+`grant --constraint 'limit={"maximum": 50, "default": 20}' --action orders.search` writes a
+per-argument constraint the same governed way, and with `--app myservice.api` a constraint on
+`limt` is refused before anything is written rather than stored to bound nothing.
+
 `audit-report` makes audit-first literal: the yearly report is a query. It aggregates by
 **outcome** rather than allow/deny, because allow/deny folds nine materially different refusals
 into one bucket and both admin mutations into the other.
@@ -488,6 +492,11 @@ See [docs/audit.md](https://namitkewat.github.io/sentrykit/audit.html).
 Policy sources, grant stores, audit sinks, counter stores and framework providers all
 use one mechanism: a `Protocol`, a DSN, a `register_*` decorator, and an entry point. The
 built-ins take exactly the path a third-party package takes.
+
+A Protocol gives a backend its shape and not what it has to get right, so the obligations
+ship as tests: `sentrykit.testing.conformance` holds a counter store, a grant store or an
+audit sink you wrote to the named checks the shipped ones pass — one all-or-nothing charge,
+a revocation every handle sees, one chain from two writers.
 
 ```toml
 # pyproject.toml of sentrykit-splunk
