@@ -28,10 +28,39 @@ All notable changes to this project are documented here. Format follows
   Optional capabilities are checked where a backend offers them. No test framework is
   imported, and the shipped backends are held to the same checks. See
   [The conformance kit](docs/plugins.md#the-conformance-kit).
+- **`s3://`, a grant store and an audit sink for instances that share no disk**
+  (`sentrykit.remote.s3`, extra `sentrykit[s3]`, which brings `boto3`). Grants are one object
+  per principal and a revocation is in force on the next request of every instance; audit is
+  one object per record, and any number of writers keep one hash chain without a lock,
+  ordered by a write that succeeds only if the record's position is still free. Each request
+  reads the bucket once and each recorded decision writes to it: read
+  [what it costs](docs/deployment.md#what-it-costs) first. **Verified against an S3 emulator
+  and an in-memory reference; the project has not run it against a real bucket**, and the
+  deployment page gives the few lines that hold a bucket of yours to the same checks.
+- **`sentrykit.remote.objectstore`**: the provider-neutral `ObjectGrantStore` and
+  `ObjectAuditSink`, the five-operation `ObjectStore` Protocol they are written against, and
+  `InMemoryObjectStore` to test with. Another object store is an adapter of those five
+  operations; none but S3 is shipped.
+- **`AuditConflict`**, an `AuditUnavailable`. A sink shared by several writers raises it
+  when another writer already holds a record's position, and the audit trail chains the
+  record again on the new tail, up to sixteen times. A fan-out passes its first sink's
+  conflict on before any other member is written.
+- **A worked example of a remote counter store, `examples/counter_store_dynamodb/`**: budget
+  usage in a DynamoDB table, one `TransactWriteItems` per charge, held to all sixteen
+  counter-store checks of the conformance kit. It is sample code in the source distribution
+  and not a backend in the wheel: nothing registers it and it carries no compatibility
+  promise. It is tested against an emulator and has not been run against a real account.
+- **A recipe for recording less in production** — `audit_scope="exceptions"` process-wide
+  with `override_action(..., audit_scope="all")` for the actions that must always be
+  recorded — and a deployment section on what a bucket costs and must refuse.
 
 ### Changed
 
 - `sentrykit.testing` is a package. Its import path and what it exports are unchanged.
+- **`sentrykit[all]` now installs `boto3`**, because it includes the new `s3` extra.
+- `available("grant_store")` and `available("audit_sink")` list `s3` whether or not `boto3`
+  is installed; naming `s3://` without it is a `ConfigurationError` that says which extra to
+  install.
 
 ### Fixed
 

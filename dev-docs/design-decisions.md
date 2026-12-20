@@ -2728,3 +2728,209 @@ core at all.
 
 **Amends.** ADR-063 (*Not done* becomes *not planned here*) and ADR-058 (the remote backend
 is confirmed as outside the core; its other choices are unchanged).
+
+## ADR-065 — Grants and audit on object storage: one chain ordered by a conditional write
+**Status: decided 2026-12-20; built in Phase 6.** This settles the choices ADR-058 left open,
+for the first remote backend. The maintainer accepted the defaults below before work began;
+what was verified against a provider's documentation that day is marked as such.
+
+**Where it lives.** In this repository, behind an extra: `sentrykit[s3]`, which brings
+`boto3`. The code is under `sentrykit.remote` — `objectstore` holds everything that is not
+about one provider, written against five operations on a store of named objects (read one;
+write one only if it is absent; write one only if it is unchanged; list names under a
+prefix, optionally after a given name; list the prefixes one level below a prefix); `s3` is
+the adapter that performs those five with `boto3`, and the only module that imports it. The
+backends register under `s3` in the grant-store and audit-sink entry-point groups, so
+`s3://bucket/prefix` is a DSN like any other and the core cannot tell it from a built-in
+(hard rule 3). `sentrykit[all]` includes it.
+
+`boto3` is imported when a store is built, not when the module is. So the module registers
+in an environment without the extra, `available()` lists `s3` everywhere, and naming
+`s3://` there is a `ConfigurationError` that says which extra to install. The framework
+providers do it the other way — import at module level, and a sweep of the entry points
+logs the failure — which would have put a traceback in front of every user who has no
+`boto3` and never asked for it.
+
+A separate distribution was the alternative. Rejected for now: the conformance kit and the
+Protocols move with the backend in one commit and one release, and there is one maintainer.
+ADR-064's rule is met by the extra: nothing imports `boto3` unless a store is built.
+
+Splitting the provider out is what makes the widened target (ADR-058, amended) affordable.
+Azure Blob Storage and Google Cloud Storage both offer the same two conditional writes
+(verified: `If-None-Match: *` and `If-Match` on Put Blob; `ifGenerationMatch=0` and
+`ifGenerationMatch=<n>`), so the hard part carries over. Listing after a given name was not
+verified for either and is the operation an adapter author has to check first. Neither
+adapter is built.
+
+**The chain.** ADR-058's answer (1): the backend orders it. One object per record, named by
+the record's sequence number, written with "only if absent" (`PutObject` with
+`If-None-Match: *`; verified, and a refused write answers 412). Two instances that chained on
+the same tail both try to write the same name, and the store lets exactly one of them. The
+other is told so and has to chain again on the new tail.
+
+That last step cannot be done by the sink, because a record arrives at `write` already
+chained and its hash covers its predecessor. So the core gains one piece of machinery and
+no dependency: a sink may raise `AuditConflict` from `write`, meaning *the position this
+record was chained on is taken*; the trail then reads the sink's tail, chains the record
+again and writes again — up to sixteen times, with a random pause of at most five
+milliseconds before each, taken with the trail's lock held. Sixteen because the kit's
+concurrent check lets one trail lose ten times running to another's ten records.
+`AuditConflict` is an `AuditUnavailable`, so anything that does not know it — a third-party
+caller, an older trail — reads it as a write that failed, which is the safe reading. A
+conflict that a retry resolved is not a dropped record, and the counts a record carries
+(dropped, skipped, limited) are those of the record that lands. This is the optimistic
+counterpart of `exclusive()` (ADR-043): a file has a lock to hold, an object store has only
+a write that can refuse.
+
+*In a fan-out* the chain lives in the first sink, which is written first. Its
+`AuditConflict` is passed on before any other member is touched, so the record is chained
+again and every member receives the one that landed. Wrapped as a failure — which is what
+the composite did with every exception until this phase — it refused a call the trail could
+still record, and under `all-or-nothing` left the replicas holding a record the bucket never
+took. A fan-out still offers `exclusive()`, so the trail looks for the tail before every
+record: one more listing per record when the bucket is behind one.
+
+Names are grouped a thousand to a prefix, both derived from the sequence number alone.
+Finding the tail from nothing is three requests — list the prefixes, list the last one,
+read the last record — for a log of up to a million records, and one more listing per
+further million. A hint object holding the tail was considered and rejected: it doubles the
+writes, and since it can be stale every reader has to look past it anyway. Listing is
+strongly consistent on S3 (verified), which is what makes "look past it" safe without one.
+
+*A write whose answer was lost.* A request can time out after the store accepted it, and
+the retry is then refused as "already there". The sink reads what is there: the same bytes
+are its own record, and the write succeeded. Without this a timeout would look like another
+writer and the record would be chained a second time behind itself.
+
+*What the chain still cannot guard* is the existence of its tail, and here that is the
+storage's job (ADR-058's answer 3): S3 Object Lock in compliance mode refuses overwrite and
+delete to every user, root included (verified; it needs versioning, also verified). It is
+documented as the layer beneath, and not configured by the backend, with one caveat the
+documentation has to carry: on a versioned bucket a delete leaves a marker, and "only if
+absent" succeeds over a marker (verified), so the audit prefix also needs `s3:DeleteObject`
+denied.
+
+**Grants.** One object per principal, holding that principal's grants. A decision reads it
+once per request, where the framework boundary resolves the caller. A grant or a revocation
+is a read, a change and a write "only if unchanged" (`If-Match` on the object's ETag;
+verified), repeated up to eight times if another writer got there first. Reads after a
+successful write see it (verified), so a revocation is in force for the next request on
+every instance.
+
+*No cache by default.* ADR-058 named the trade and this takes the side it recommended: any
+cache delays a revocation by its lifetime on every warm instance. `?cache=<seconds>` on the
+DSN is the opt-in, and the documentation states what it costs in those words.
+
+*A grant's id says where it is.* `revoke` receives an id and nothing else. An opaque id
+would need a second object mapping ids to principals, written beside the first with no way
+to make the two writes one. The id is therefore thirty-two hexadecimal digits, a dot and
+the principal in base64url, and `revoke` reads one object. Anyone who decodes an id learns
+whose grant it is; `SECURITY.md` says so.
+
+The entity graph is one optional object, read when the governor is installed, as it is from
+every store, so it is as fresh as the instance. It holds the nodes that were seeded and is
+not derived from the grants, which would mean reading every principal's object at each
+start.
+
+**What it costs, to be stated in the documentation and not discovered.** A decision is
+about a tenth of a millisecond; a round trip to an object store is a network request. An
+instance that starts pays four: the entity graph and the tail. Every request pays one read
+for the principal. A recorded decision pays one write *when this instance wrote the
+previous record*, and four when another instance has written since — the refused write, a
+read of what is there, a listing past it, the write — which with several instances
+recording in turn is the usual case and not the unlucky one. Recording only exceptions in
+production (`audit_scope="exceptions"`, with per-action overrides for what must always be
+recorded — checked by running it) is what keeps that number small. The calls are blocking:
+on a function runtime that is one request per instance and costs nothing extra, and on an
+event loop it holds the loop for the length of the round trip. Reading a log back is one
+request per record.
+
+**A sink's delivery guarantee is not declared.** ADR-058 raised it for a sink that writes
+to standard output and "succeeds" whether or not the line arrives. No such sink is shipped,
+and an attribute nothing sets differently is not a contract. It waits for the first
+best-effort sink.
+
+**How it is tested, and what that proves.** The provider-neutral code runs through the
+conformance kit over an in-memory store of objects in every environment, and one contract
+test of the five operations runs against that store everywhere and against the adapter
+where `boto3` is present, so the reference is held to the adapter operation for operation.
+A stand-in client runs the adapter's own code where `boto3` is absent. The adapter runs
+through the kit, and through a scenario of two governors that share nothing but a bucket,
+against `moto`, in process. `moto` implements both conditional writes on `PutObject`
+(checked by running 5.2.7: 412 on a taken name and on a stale version, 404 on a missing
+one). **It does not make them atomic across threads** — it checks the condition and stores
+the object in two unlocked steps — so the tests give it one request at a time. They show
+what the backend does with a refusal; that S3 refuses exactly one of several concurrent
+writers is S3's documented behaviour and is trusted, not tested. A 409 under concurrent
+conditional writes is only ever injected. A run of the kit against a real bucket is the
+maintainer's to make, the deployment page gives the ten lines that do it, and the
+documentation says the project has not.
+
+**Not done.** Adapters for Azure and GCP. A remote policy source (ADR-058: whoever can write
+the bucket could change reviewed logic). Batching records, which needs something durable in
+front of the store. Narrowing a read by time without reading every record. Moving the
+round trips off an event loop. Following the tail before a write instead of after a refused
+one, which would make the usual several-instance case three requests instead of four.
+
+**Amends.** ADR-058: *proposed* becomes decided for object storage, by this record.
+
+## ADR-066 — The admin command writes constraint grants, and a backend's obligations ship as tests
+**Status: decided and built in Phase 6.** Three smaller decisions that ADR-064 called for.
+
+**Constraint grants from the command line.** `sentrykit grant --constraint ARGUMENT=JSON`,
+where the JSON is one object in `ArgumentConstraint`'s own field names — the vocabulary a
+`@constraints` ceiling already uses for one argument — or `ARGUMENT=@PATH`, because JSON
+quoted for a shell is a mistake waiting to be made. The ceiling parser is not reused: it
+refuses `default` by design and words every error about a policy. The model's own
+validation is, which is the call the ceiling parser ends in.
+
+The constraint travels through the governed proposal as an ordinary argument, so an
+operator's policy can refuse or refill it, and the stored grant is built from what came
+back (ADR-024's rule for every other field). Two consequences were not obvious. *A
+proposed default is a value*, somebody's tenant id, and the decision record of the admin
+action would have written it in the clear where the grant record deliberately withholds it;
+the parameter is annotated with a type whose `default` is marked sensitive, so the record
+says a default exists and not what it is. *Policy can change the name.* With `--app`, the
+argument name is compared before the gate — and again after it, if policy put another
+subject or action in the operator's place, because the grant that would be stored is then
+not the one that was checked. That second refusal leaves one record, an allowed decision
+with no mutation behind it, which is the truth: policy allowed it and the application has
+no such argument.
+
+`--app` applies the rule `policy validate --app --grants` applies to a stored grant
+(ADR-061), through one shared function, so an error there is a refusal here and a warning
+there — an action no protected callable reaches — is a warning here.
+
+**The conformance kit.** `sentrykit.testing.conformance`: sixteen obligations of a counter
+store, twenty-two of a grant store, fifteen of an audit sink, each a named check, with one
+function per kind that runs them all. Plain callables that raise `AssertionError`; pytest is
+not a runtime dependency and is not imported. A host passes `make`, which returns a fresh
+backend, and optionally `peer`, which returns a second handle on the same state; the checks
+about two workers need the second.
+
+The kit never calls `sink.write`. Records reach a sink through a real `AuditTrail`, which is
+what the audit invariant scan requires of everything in `src/`, and it is also the honest
+test: what a sink owes is defined by what the trail does with it. Two peers must end with
+one chain by either mechanism, a lock or a refused position; the kit checks the outcome and
+not the means.
+
+Every check is proven able to fail: broken backends, one fault each, are asserted to fail
+exactly the named obligations, and the union of what they catch is asserted to be every
+check. The built-in backends run through the kit and the per-backend tests that restated an
+obligation were removed, so each is asserted once.
+
+Writing it found a defect: a trail resumed from either spelling of a sink's position and
+followed a second writer from only one, so a sink that reported `next_sequence` forked its
+chain. No shipped sink did.
+
+What the kit does not assert is what the Protocols leave open, and each is listed in the
+module: whether an ended window is dropped, which of two attribute grants wins, whether a
+principal with only inactive grants is absent or bare. `peer` runs in one process, so it
+proves shared state and not isolation between processes.
+
+**The counter-store sample.** `examples/counter_store_dynamodb/`, per ADR-064: one
+`TransactWriteItems` per charge, a conditional update per counter. It passes all sixteen
+checks against `moto` — whose `transact_write_items` is not thread-safe, so the tests
+serialize the client, and whose `ClientRequestToken` is not idempotent, so that property is
+sent and not shown. Throttling, time-to-live deletion, capacity and IAM are likewise
+untested. The README says each of these.

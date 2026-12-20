@@ -305,7 +305,7 @@ flow; `sentrykit audit-report` emits a document; `pixi run build` succeeds.
 
 ---
 
-## Phase 6 — CLI constraint grants, a conformance kit, the first remote backend — **planned**
+## Phase 6 — CLI constraint grants, a conformance kit, the first remote backend — **done**
 
 Decided 2026-12-20. The rule it follows is ADR-064: the core ships Protocols and in-process
 backends, a backend that needs a network service lives outside the core, and a capability
@@ -357,6 +357,35 @@ misspelled argument is refused at `sentrykit grant --app`, and the same grant wi
 the new extra; `pixi run docs` clean; `pixi run release-check` installs the wheel with the
 new extra; the documentation says the remote backend and the sample were verified against
 an emulator, and that a run against a real account is the maintainer's to make.
+
+**As built.** The decisions are ADR-065 (the remote backend) and ADR-066 (the admin
+command, the kit, the sample); what follows is where the build differs from the plan above
+or settles what it left open.
+- **B.** `sentrykit grant --constraint ARGUMENT=JSON` (or `@PATH`), repeatable, and
+  `--app MODULE`. The argument name is checked twice, before and after the policy is read,
+  because a ceiling can name an argument too.
+- **C.** `sentrykit.testing.conformance`: `counter_store_checks`, `grant_store_checks`,
+  `audit_sink_checks` and a `check_*` runner for each, over a factory (`make`) and, where the
+  backend can be opened twice, a second handle (`peer`). The kit found a defect in
+  `AuditTrail` on its first run — a trail did not follow another writer on a sink that
+  reports the next sequence rather than the last — and that is fixed in this phase.
+- **D.** `examples/counter_store_dynamodb/`: one `TransactWriteItems` per charge.
+- **E.** `sentrykit.remote`, behind the `s3` extra in this distribution. `objectstore` is
+  provider-neutral — an `ObjectStore` Protocol of five operations, an in-memory reference,
+  `ObjectGrantStore` and `ObjectAuditSink` — and `s3` is the only module that imports the
+  SDK, which it does when a store is built and not when the module is imported. One chain,
+  ordered by a conditional write on a name derived from the sequence; a writer that loses
+  the position raises `AuditConflict`, which is new in the core, and `AuditTrail` chains the
+  record again on the new tail. No grant cache unless the DSN asks for one. A sink does not
+  declare a delivery guarantee.
+- **What the emulator does not show.** Its conditional write is not atomic across threads
+  and its transaction is not thread-safe, so the tests give it one request at a time. That
+  S3 admits exactly one of several concurrent writers, and that DynamoDB isolates concurrent
+  transactions, rest on the services' documented behaviour until the kit is run against a
+  real account, which is the maintainer's run to make.
+- **What it costs.** A recorded decision is one request when this instance wrote the
+  previous record and four when another instance has written since, which is the usual case
+  with several instances. `docs/deployment.md` says so.
 
 **Not in this phase.** Per-principal budgets as grant data, a sliding window, a refund
 (ADR-064). A generic middleware or hook framework: budgets are the only example of the

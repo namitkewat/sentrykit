@@ -210,6 +210,16 @@ not a missing feature — and each one names the layer that does cover it.
   region the caller *is* entitled to says nothing about whether this job is theirs. Both
   halves are yours, and only the first is authorization. `examples/scenarios/` runs the
   sequence all three ways, including the one it does not win.
+- **The `s3://` backend trusts the bucket.** Anyone who can write under the grants prefix
+  can grant themselves anything, and anyone who can delete under the audit prefix can remove
+  records from the end of the log, which the hash chain cannot show: a later writer writes
+  the next record in the removed one's place and the log verifies. Deny `s3:DeleteObject` on
+  the audit prefix and use S3 Object Lock beneath it; on a versioned bucket a delete leaves a
+  marker, and a write that requires the name to be absent succeeds over a marker. Credentials
+  are never read from an `s3://` address, and an address that carries any is refused without
+  being echoed. A grant id from this store encodes the principal it was granted to. The
+  backend is verified against an emulator and has not been run by the project against a real
+  bucket.
 - **It does not defend against denial of service.** Every call runs a Cedar evaluation and,
   by default, writes an audit record. A caller who can trigger protected calls at will can make
   you do both at their chosen rate — and with `audit_unauthenticated` on, so can a caller with
