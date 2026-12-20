@@ -134,7 +134,7 @@ except those two, which a real tag exercises first.
 3. `pixi run docs` produces HTML, PDF and both llms.txt files cleanly; the HTML build is `-W`
    and is already part of `check`. `README.md` reflects any change to the public story.
 4. Extras matrix verified — `pixi run release-check` installs the built wheel with each of the
-   seven extras into a throwaway venv and imports what each one promises. It runs
+   eight extras into a throwaway venv and imports what each one promises. It runs
    `twine check` on what it built first, so an artifact no index would accept fails here
    rather than at the upload.
 5. `pixi run build` produces wheel + sdist.

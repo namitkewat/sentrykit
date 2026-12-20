@@ -104,6 +104,7 @@ PAGES: Final[tuple[Page, ...]] = (
     Page("api/core.md", "API reference", "sentrykit.decorator.protect"),
     Page("api/policy.md", "API reference", "sentrykit.policy.loader.PackPolicySource"),
     Page("api/stores.md", "API reference", "sentrykit.stores.jsonl.JsonlAuditSink"),
+    Page("api/remote.md", "API reference", "sentrykit.remote.objectstore.ObjectAuditSink"),
     Page("api/integrations.md", "API reference", "sentrykit.integrations.fastapi"),
 )
 """The corpus, in reading order: the prose first, then the generated reference. Someone

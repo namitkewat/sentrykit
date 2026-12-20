@@ -359,7 +359,7 @@ jobs:
         with:
           # The declared floor from `requires-python`, not the newest interpreter. The three
           # supported interpreters are already swept against the source by `ci.yml`, and the
-          # seven extras against a locally built wheel by `release-check`; what is left for
+          # eight extras against a locally built wheel by `release-check`; what is left for
           # this job to prove is that the floor the published metadata advertises is a floor
           # a real resolution can actually land on. That is the claim a dependency quietly
           # raising its own `requires-python` breaks, and it breaks for the oldest
@@ -502,6 +502,10 @@ jobs:
           import sentrykit.integrations.flask
           import sentrykit.integrations.mcp
           import sentrykit.integrations.pydantic_ai
+          # `[all]` includes the `s3` extra. The backend imports `boto3` only when a store
+          # is built, so importing the module proves nothing: import the SDK as well.
+          import boto3
+          import sentrykit.remote.s3
           from sentrykit import load_pack
 
           expected = os.environ["VERSION"]
@@ -518,6 +522,7 @@ jobs:
           print(f"version       {sentrykit.__version__}")
           print(f"policy pack   {len(policies)} characters of Cedar text")
           print("integrations  fastapi, flask, mcp, pydantic_ai")
+          print(f"s3 backend    boto3 {boto3.__version__}")
           PY
 
           # A declared entry point that does not execute is a broken command rather than a

@@ -427,6 +427,20 @@ record hash differently per platform.
 (`jsonl://path?fsync=true`). A flush already survives process death; only a machine crash
 loses it.
 
+### The object-storage sink: several writers, no lock
+
+Instances that share no disk have no file to lock. The `s3://` sink keeps one chain between
+them another way: each record is its own object, named by its sequence number, and it is
+written only if that name is still absent. Two instances that chained on the same tail ask
+for the same name, the store accepts one, and the other is told the position is taken. The
+trail of that instance then reads where the log now ends, chains its record there and writes
+it, so the log is one chain with every record in it and no instance ever waited on a lock.
+
+A record removed from the end of that log is as invisible as it is in any other. There the
+storage is what prevents it: deletion denied on the audit prefix, and S3 Object Lock beneath.
+[Grants and audit in a bucket](deployment.md#grants-and-audit-in-a-bucket) has the detail and
+the cost.
+
 ## Choosing what is recorded
 
 A full record of every decision is the right default and the wrong fit for some actions. A
@@ -545,6 +559,37 @@ records, and for exactly those calls, no fail-closed auditing. The same holds fo
 else that only goes wrong while a record is being built. A sensitive argument whose masking
 strategy has no key refuses a call whose record must be written, and does not refuse one
 whose record is left out.
+
+### Recording less in production
+
+Development wants every decision on the record. Production often wants the decisions somebody
+will come looking for, and that matters most where each record is a round trip to a remote
+sink. The arrangement for that is one process-wide setting and one line for each action that
+must always be recorded:
+
+```python
+from sentrykit import configure, override_action
+
+configure(audit_scope="exceptions")
+override_action("payments.charge", audit_scope="all")
+override_action("users.delete", audit_scope="all")
+```
+
+Every action then records what `exceptions` [always records](#which-decisions-are-written):
+each refusal, each call that was narrowed, each engine error, each call whose policy attaches
+an obligation. A clean allow of `orders.search` writes nothing. A clean allow of
+`payments.charge` is written like any other record, because that action says `all`.
+
+Nothing left out goes unadmitted. The next record to land, of any action, says how many
+decisions were not written since the one before it:
+
+```python
+record.skipped_since_last_write   # 3
+```
+
+What is given up is stated [above](#what-leaving-a-record-out-costs-when-the-sink-is-down): a
+clean allow that writes no record is also not refused when the sink is down. The actions
+named with `all` keep both the record and the refusal.
 
 ### How much a record keeps
 
@@ -940,3 +985,8 @@ install(
 - `all-or-nothing` — every sink is attempted and any failure is reported. Note that this is
   not a transaction: sinks that already accepted the record keep it. The guarantee is "you
   will be told", not "nothing was written".
+
+When two writers reach for the same position at the same moment and the first sink refuses
+the one that lost, as `s3://` does, no other sink has been written yet: the record is
+chained again and then written to every member. The same refusal from a later sink is a
+failed write like any other, so a sink that keeps one chain that way belongs first.

@@ -70,9 +70,9 @@ jobs:
       # docs-html.
       - run: pixi run -e ${{ matrix.interpreter }}-${{ matrix.features }} check
 
-  # One job, not seven. `scripts/release_check.py` already iterates all seven extras, and it
-  # builds the wheel once and installs that single artifact into seven throwaway venvs --
-  # which is the shape of what a user actually does. Seven parallel jobs would build seven
+  # One job, not eight. `scripts/release_check.py` already iterates all eight extras, and it
+  # builds the wheel once and installs that single artifact into eight throwaway venvs --
+  # which is the shape of what a user actually does. Eight parallel jobs would build eight
   # separate wheels and prove nothing about the one that ships, so a packaging fault could
   # pass six of them.
   extras:

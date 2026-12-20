@@ -128,7 +128,18 @@ myst_heading_anchors = 4
 
 autodoc_mock_imports = [
     name
-    for name in ("fastapi", "flask", "starlette", "werkzeug", "mcp", "pydantic_ai")
+    for name in (
+        "fastapi",
+        "flask",
+        "starlette",
+        "werkzeug",
+        "mcp",
+        "pydantic_ai",
+        # The object-storage adapter imports its SDK only when a store is built, so its page
+        # builds without it; listed so that stays true if a module-level import ever appears.
+        "boto3",
+        "botocore",
+    )
     if importlib.util.find_spec(name) is None
 ]
 

@@ -1,6 +1,6 @@
 """Build the distribution and prove every advertised extra actually installs and imports.
 
-`pyproject.toml` advertises seven extras. Each one is a promise — ``pip install
+`pyproject.toml` advertises eight extras. Each one is a promise — ``pip install
 sentrykit[fastapi]`` gives you a working ``sentrykit.integrations.fastapi`` — and every one of
 them is a promise the repository's own test suite structurally cannot check: the tests run
 against an editable install of the source tree, in a pixi environment that already has every
@@ -51,6 +51,7 @@ EXTRAS: Final[dict[str, tuple[str, ...]]] = {
     "flask": ("sentrykit.integrations.flask",),
     "mcp": ("sentrykit.integrations.mcp",),
     "pydantic-ai": ("sentrykit.integrations.pydantic_ai",),
+    "s3": ("sentrykit.remote.s3", "boto3", "botocore.exceptions"),
     "web": ("sentrykit.integrations.fastapi", "sentrykit.integrations.flask"),
     "agents": ("sentrykit.integrations.mcp", "sentrykit.integrations.pydantic_ai"),
     "all": (
@@ -58,13 +59,22 @@ EXTRAS: Final[dict[str, tuple[str, ...]]] = {
         "sentrykit.integrations.flask",
         "sentrykit.integrations.mcp",
         "sentrykit.integrations.pydantic_ai",
+        "sentrykit.remote.s3",
+        "boto3",
+        "botocore.exceptions",
     ),
 }
-"""Every extra, and the integration modules installing it must make importable.
+"""Every extra, and the modules installing it must make importable.
 
 The aggregate extras (``web``, ``agents``, ``all``) are listed separately rather than derived,
 because what is being checked is that *the extra resolves to what it claims* — deriving the
 expectation from the same table the answer comes from would check nothing.
+
+``s3`` names its SDK as well as its module, and the others do not need to. A framework
+integration imports its framework when it is imported, so importing the module is the proof.
+``sentrykit.remote.s3`` imports ``boto3`` only when a store is built, so that the module can
+be registered where the SDK is absent — which means importing it proves nothing about the
+extra, and the SDK is imported by name instead.
 """
 
 TIMEOUT: Final = 900
@@ -199,12 +209,12 @@ def check_extra(extra: str, modules: tuple[str, ...], wheel: Path) -> Result:
 
     Args:
         extra: The extra to install.
-        modules: The integration modules the extra is supposed to make importable.
+        modules: The modules the extra is supposed to make importable.
         wheel: The built wheel.
 
     Returns:
         The result. Never raises for an ordinary failure: one broken extra must not stop the
-        other six from being checked, or the first bad row hides every row after it.
+        others from being checked, or the first bad row hides every row after it.
     """
     wanted = (*CORE_MODULES, *modules)
     # ``ignore_cleanup_errors`` because this ships for win-64: deleting a virtual environment

@@ -8,7 +8,8 @@ whose policies declare a [budget](policies.md#budgets) has a fourth: where the b
 counted.
 
 This page says which shipped backend fits which shape of deployment, and what changes when
-the shape is a function runtime: many short-lived instances that share no disk.
+the shape is many instances that share no disk: containers behind a load balancer, or a
+function runtime.
 
 ## Which backend fits which shape
 
@@ -16,10 +17,11 @@ the shape is a function runtime: many short-lived instances that share no disk.
 | --- | --- | --- | --- | --- |
 | One process | `file://` or `pack://` | `memory://`, or `jsonfile://` to outlive it | `jsonl://` | `memory://`, or `sqlite://` to outlive it |
 | Several worker processes on one host | `file://` or `pack://` | `sqlite://` | `sqlite://` or `jsonl://` | `sqlite://` |
-| Many instances that share no disk | `file://` or `pack://` | a store you supply | a sink you supply | a store you supply |
+| Many instances that share no disk | `file://` or `pack://` | `s3://` | `s3://` | a store you supply |
 
 The last column applies only where a policy declares a budget. Where none does, no counter
-store is wired and none is needed.
+store is wired and none is needed. `s3://` is behind an extra, `sentrykit[s3]`; everything
+else in the table ships with the core.
 
 **One process.** `memory://` grants live and die with the process, which suits tests and a
 service whose grants are seeded at startup. `jsonfile://` keeps them in one JSON document,
@@ -45,34 +47,231 @@ so a budget of 500 a day behind four workers is 2,000 a day and nothing reports 
 SQLite counter store makes each charge one transaction against one database, so the workers
 share one count.
 
-**Many instances that share no disk** — function runtimes, containers that scale to zero.
-Three things are true here, and they pull in different directions:
+**Many instances that share no disk** — function runtimes, containers that scale out and to
+zero. Four things are true here:
 
 - **The decision path fits as it is.** Policies are reviewed `.cedar` text. They ship inside
   the deployment package and load through `file://`, or they come from
   [`pack://`](policies.md#the-shipped-policy-pack), which ships inside the library. They are
   parsed once, at `install()`, and a decision after that is evaluated in memory.
-- **The built-in grant stores and audit sinks do not.** They keep their data in memory or on
-  local disk, and on these runtimes local disk belongs to one instance and goes when the
-  instance does. A grant written through `jsonfile://` or `sqlite://` is seen by the instance
-  that wrote it and by no other. An audit log written through `jsonl://` or `sqlite://` is
-  lost when its instance is reclaimed.
+- **The grant stores and audit sinks of the rows above do not.** They keep their data in
+  memory or on local disk, and on these runtimes local disk belongs to one instance and goes
+  when the instance does. A grant written through `jsonfile://` or `sqlite://` is seen by the
+  instance that wrote it and by no other. An audit log written through `jsonl://` or
+  `sqlite://` is lost when its instance is reclaimed.
+- **`s3://` is the grant store and the audit sink for this shape.** Both keep their state in
+  one bucket that every instance reaches: a grant made through one instance is in force on
+  the next request of every other, and all of them write one audit log with one hash chain.
+  [Grants and audit in a bucket](#grants-and-audit-in-a-bucket) says what that costs and what
+  the bucket has to be configured to refuse. Read it before choosing this backend.
 - **Neither do the built-in counter stores,** for the same reason and with a sharper
   consequence. A count kept in an instance's memory or on its disk is that instance's alone,
   so every instance allows every budget in full and the limit in force is the declared one
   times however many instances are running. A budget on this shape needs a
   [counter store the host supplies](plugins.md#the-counter-store), over something every
-  instance reaches and that can add and compare in one atomic step.
-- **A backend for this shape is one the host supplies.** A grant store over the database the
-  service already uses, and an audit sink over a log that outlives an instance, plug in
-  through the `GrantStore` and `AuditSink` Protocols and their entry points; the core cannot
-  tell them from the built-ins. See
-  [writing a third-party backend](plugins.md#writing-a-third-party-backend). The two sections
-  further down say what each has to get right.
+  instance reaches and that can add and compare in one atomic step. The repository carries a
+  sample of one over DynamoDB, under `examples/counter_store_dynamodb/`: code to copy and
+  adapt, not a backend that ships.
+
+A host that would rather keep grants in the database the service already uses, or send audit
+records to a log it already runs, supplies its own backend through the `GrantStore` and
+`AuditSink` Protocols and their entry points; the core cannot tell it from a shipped one. See
+[writing a third-party backend](plugins.md#writing-a-third-party-backend). The two sections
+near the end of this page say what each has to get right.
 
 One built-in arrangement does work unchanged: a `jsonfile://` document that ships *in* the
 package. The store writes only when a grant is made, so every instance reads the same grants
 from its own read-only copy. Changing a grant is then a deployment, and so is revoking one.
+
+## Grants and audit in a bucket
+
+```bash
+pip install 'sentrykit[s3]'
+```
+
+```python
+install(
+    policy_source="file://./policies",
+    grant_store="s3://my-bucket/sentrykit",
+    audit_sink="s3://my-bucket/sentrykit",
+)
+```
+
+The address is `s3://BUCKET/PREFIX`, and both backends take the same one. Every instance
+wired this way reads and writes the same objects, and nothing else is shared between them:
+no lock service, no database, no queue.
+
+**How it has been verified.** Against an S3 emulator running in the test process, and against
+an in-memory reference that the emulated adapter is compared with operation for operation.
+**The project has not run it against a real bucket.** The two things it relies on S3 for are
+documented S3 behaviour: a `PutObject` with `If-None-Match: *` or `If-Match` is accepted for
+exactly one of several concurrent writers, and a listing made after a write includes it. The
+emulator does not have the first property under concurrency, so the tests give it one request
+at a time; they show what the backend does with a refusal, and S3 is trusted to refuse.
+
+Run the [conformance kit](plugins.md#the-conformance-kit) against a bucket of yours before
+relying on this backend. It holds a real bucket to exactly what the emulator is held to:
+
+```python
+from uuid import uuid4
+
+from sentrykit.remote.objectstore import ObjectAuditSink, ObjectGrantStore
+from sentrykit.remote.s3 import S3ObjectStore
+from sentrykit.testing.conformance import check_audit_sink, check_grant_store
+
+BUCKET = "a-bucket-you-can-write-to"
+
+sinks = check_audit_sink(
+    lambda: ObjectAuditSink(S3ObjectStore(BUCKET), prefix=f"conformance/{uuid4().hex}/audit"),
+    peer=lambda first: ObjectAuditSink(S3ObjectStore(BUCKET), prefix=first.prefix),
+)
+stores = check_grant_store(
+    lambda: ObjectGrantStore(S3ObjectStore(BUCKET), prefix=f"conformance/{uuid4().hex}/grants"),
+    peer=lambda first: ObjectGrantStore(S3ObjectStore(BUCKET), prefix=first.prefix),
+)
+print(sinks.render())
+print(stores.render())
+```
+
+Each check works under a prefix of its own, and `peer` opens a second backend with its own
+client on the same prefix, as a second instance would. The run leaves a few hundred small
+objects under `conformance/` for you to delete. A failure there is a bug worth reporting.
+
+### What it costs
+
+A decision is evaluated in memory, in well under a millisecond. A round trip to a bucket
+is a network request, and this backend makes them on the request path:
+
+| When | Requests to the bucket |
+| --- | --- |
+| An instance starts | Four: one read for the entity graph, and three to find the end of the audit log, whatever its length up to a million records. Two for a deployment that has written nothing yet. |
+| A request | One read: the caller's grants. |
+| A recorded decision | One write, when this instance wrote the previous record. |
+| A recorded decision, after another instance has written | Four: the write that is refused, a read of what is there, a listing past it, and the write. Five if more than one record was written meanwhile. |
+| A grant or a revocation | Two: a read and a conditional write. Two more each time another administrator changed the same principal in between. |
+| Reading the log back | One read per record, and one listing per thousand records. |
+
+The fourth row is the usual one when several instances record decisions in turn. An instance
+knows where the log ends only as of its own last write, so the first attempt after somebody
+else's record is refused, and the record is chained again on the new end of the log. That is
+how many writers keep one chain without a lock. It happens up to sixteen times for one
+record; a record that still has not landed is a failed write, and under the default
+[`fail_mode`](concepts.md#fail-modes) the call it describes is refused.
+
+So the number of decisions you record decides what this backend costs you, and the default
+records every one. [Recording the exceptions](audit.md#recording-less-in-production) is the
+setting to reach for: a clean allow then writes nothing, and the actions that must always be
+on the record are named one by one.
+
+Reading the log back, for a report or to verify the chain, is one request per record. A time
+window narrows what a report shows and not what is read: every record is still fetched. A
+year of decisions is a long read, so plan for a copy of the log somewhere cheaper to scan if
+you report often.
+
+### The calls block
+
+Every one of those requests is a blocking call made by `boto3`, inside `get_principal` and
+inside the audit write.
+
+- **One request per instance** — a function runtime, a worker that serves requests one at a
+  time, a thread per request. Nothing is waiting behind the call but the request that made
+  it. This is the shape the backend is built for.
+- **An event loop** — an ASGI server, an MCP server. The read of the caller's grants at the
+  boundary and the audit write inside the protected call each hold the loop for the length
+  of a round trip, and every other request on that loop waits. sentrykit does not move these
+  calls off the loop. Measure the pause before choosing this backend for such a server; more
+  worker processes, each serving fewer requests at once, shorten the queue behind it.
+
+The timeouts and the retries of a transient failure are `boto3`'s. For others, build a client
+with the `botocore` configuration you want and pass the backends in built:
+`S3GrantStore("my-bucket", "sentrykit", client=client)` and
+`S3AuditSink("my-bucket", "sentrykit", client=client)`.
+
+### What is in the bucket
+
+```text
+sentrykit/grants/principals/<principal>.json    one document per principal: their grants
+sentrykit/grants/entities.json                  the seeded entity graph, if any
+sentrykit/audit/000000000001/000000001523.json  one object per audit record
+```
+
+An audit record's name is its sequence number, and a thousand records share a prefix, so the
+names list in the order the records were written. A principal's document is named by an
+encoding of the principal's type and id, and a grant's id ends with the same encoding: that
+is how `sentrykit revoke <id>` finds the document with one read. It also means a grant id
+tells anyone who decodes it whose grant it is.
+
+Nothing else may be kept under the prefix, and the bucket must be a general purpose bucket: a
+directory bucket does not list names in order.
+
+The entity graph is the nodes you seed with `add_entity`, read once when an instance starts.
+Unlike the file-backed stores, this one does not add the roles and parents that grants point
+at, because finding them would mean reading every principal's document at each start. Cedar
+resolves `principal in Role::"support"` without being given the role as a node; seed a node
+when it has parents or attributes of its own.
+
+### Credentials and permissions
+
+Credentials come from `boto3`'s own chain — the environment, the shared configuration files,
+the role of the instance or the function — and from nowhere else. An address that carries
+any, as in `s3://key:secret@bucket/prefix`, is refused, and the error does not repeat it.
+`?region=` names the bucket's region where the environment does not, and `?endpoint_url=`
+sends requests somewhere other than AWS: an emulator, or a store that speaks the S3 protocol
+and honours both conditional writes.
+
+An instance needs three actions and should be given no others:
+
+| Action | On | For |
+| --- | --- | --- |
+| `s3:GetObject` | the objects under the prefix | reading grants and audit records |
+| `s3:PutObject` | the objects under the prefix | writing an audit record; making and revoking grants |
+| `s3:ListBucket` | the bucket, limited to the prefix | finding the end of the log; reading it back; listing grants |
+
+An instance that only decides and records — one that never runs `sentrykit grant` — needs
+`s3:PutObject` on the audit prefix alone, and is better without it on the grants.
+
+**Deny `s3:DeleteObject` on the audit prefix, to everyone.** The hash chain shows a record
+that was altered and a record removed from the middle. It cannot show a record removed from
+the end, because nothing is left that says it was there; and a writer that finds the last
+record gone writes the next one in its place. Whoever can delete under the audit prefix can
+therefore shorten the log, and whoever can write to the grants prefix can grant themselves
+anything. Treat write access to the bucket as administrative access to the application.
+
+**S3 Object Lock in compliance mode is the layer beneath that.** It keeps every version of
+every record for the retention period you set, and nobody can remove one before then, the
+account's root user included. It guards what the chain cannot: that the records exist. It
+does not replace the denial above. Object Lock needs versioning, and on a versioned bucket a
+delete does not remove the record, it leaves a marker over it. The record then reads as
+absent, a write that asks for the name to be absent succeeds over the marker, and the log a
+reader lists has a different record at that position and verifies. The original is still in
+the bucket's version history, which is where an investigation would find it. With deletion
+denied, no marker can be placed.
+
+### `?cache=` and what it delays
+
+With no cache, which is the default, every request reads the caller's grants from the bucket,
+so a revocation made anywhere is in force on the next request everywhere.
+
+`s3://my-bucket/sentrykit?cache=30` lets each instance answer from its own copy of a
+principal's grants for up to thirty seconds. That saves the read on a busy instance. It also
+means that **a revocation made through another instance, or from the command line, keeps
+being honoured for up to thirty seconds on every instance that holds a copy**, and so does
+the absence of a grant that was just made. Nothing reaches into a running instance to clear
+its copy. The number you put there is how long a revoked caller keeps their access; choose it
+with whoever revokes access. A change made through an instance is seen by that same instance
+at once.
+
+The cache is the grant store's option. The audit sink has none.
+
+### In a fan-out
+
+`audit_sink=["s3://…", "jsonl://…"]` writes each record to both, and changes one thing
+about the first. The trail looks for the end of the log before every record, which is one
+more listing per record, and a read as well when another instance has written. When two
+instances still reach for the same position at the same moment, the bucket refuses the one
+that lost before any other sink has been written, so the record is chained again and lands
+in both. Put `s3://` first: a fan-out keeps its chain in its first sink, and only the first
+sink's refusal is read that way.
 
 ## Wire it at module level
 
@@ -87,12 +286,11 @@ from pathlib import Path
 from sentrykit import EntityRef, establish, install, protect
 
 POLICIES = Path(__file__).parent / "policies"
-GRANTS = OurGrantStore(...)                       # yours
 
-install(                                          # once per cold start
+governor = install(                               # once per cold start
     policy_source=f"file://{POLICIES.as_posix()}",
-    grant_store=GRANTS,
-    audit_sink=OurAuditSink(...),                 # yours
+    grant_store="s3://my-bucket/sentrykit",
+    audit_sink="s3://my-bucket/sentrykit",
 )
 
 
@@ -102,7 +300,7 @@ def search_orders(customer_id: str, region: str = "eu", limit: int = 100) -> dic
 
 
 def handler(event, context):
-    principal = GRANTS.get_principal(EntityRef("User", event["subject"]))
+    principal = governor.grants.get_principal(EntityRef("User", event["subject"]))
     if principal is None:
         return {"error": "unknown caller"}
     with establish(principal, channel="http"):
@@ -145,8 +343,10 @@ Set that way it turns off every pydantic plugin, including any you rely on; pyda
 documentation covers naming individual plugins instead. Run the measurement again with it
 set and compare.
 
-`install()` itself is worth timing the same way, with a clock around the call, once your own
-backends are in it: opening a connection is usually the larger part.
+`install()` itself is worth timing the same way, with a clock around the call, once your
+backends are in it: opening a connection is usually the larger part. With `s3://` it also
+imports `boto3`, a sizeable import of its own that the measurement above does not include,
+and makes the first requests to the bucket.
 
 ## A copy on temporary disk buys nothing
 
@@ -160,6 +360,9 @@ If your policies come from somewhere remote, through a policy source of your own
 at cold start and keep them in memory.
 
 ## Writing a grant store for it
+
+Where `s3://` does not fit — the grants belong in a database the service already has — the
+store is yours to write, and this is what it has to get right.
 
 `get_principal` runs on every request. A framework provider calls it at the boundary to turn
 an identity into a principal — roles, parents, attributes and argument constraints, with
@@ -196,13 +399,16 @@ depends on it not doing. Make the durable write inside `write()`, and raise
 `AuditUnavailable` when it fails.
 
 **Decide what the chain is.** A trail continues an existing chain only when the sink can
-report its tail, and it shares one chain between writers only when the sink offers
-`exclusive()`. A sink with neither starts a new chain at sequence zero on every cold start.
-`SqliteAuditSink` is the shipped example of one chain across many writers — its `exclusive()`
-is a database transaction around the read of the tail and the insert — and the same shape
-over a networked database gives many instances one chain, at the price of serializing their
-audit writes. The three optional members are described under
-[what a backend can rely on](plugins.md#what-a-backend-can-rely-on).
+report its tail. A sink that reports none starts a new chain at sequence zero on every cold
+start. And a sink that several instances write to keeps one chain between them in one of two
+ways. It can be held: `SqliteAuditSink` offers `exclusive()`, a database transaction around
+the read of the tail and the insert, and the same shape over a networked database gives many
+instances one chain at the price of serializing their audit writes. Or it can refuse a
+position that another writer took, by raising `AuditConflict` from `write`, and leave the
+trail to chain the record again: that is how the `s3://` sink works, with a write that
+succeeds only if the object is absent. Both are described under
+[what a backend can rely on](plugins.md#what-a-backend-can-rely-on), and the
+[conformance kit](plugins.md#the-conformance-kit) checks either by its outcome.
 
 ## On a host that keeps its disk
 
