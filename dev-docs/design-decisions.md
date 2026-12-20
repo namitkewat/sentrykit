@@ -2355,6 +2355,16 @@ cache buys nothing over memory; state the cold-start cost and that it is the imp
 (ADR-055); and give the JSONL sink a rotation story, since segment-by-segment verification
 is what an object-store sink needs as well.
 
+**Amended 2026-12-20 (ADR-064).** The backend lives outside the core; that much of
+*where it lives* is settled, and the choice between an extra and a separate distribution
+is not. The maintainer's picture has widened from FastAPI on Lambda with S3 to long-lived
+servers and function runtimes on AWS, Azure and GCP, with object storage acceptable for
+audit and grants. Production is expected to record fewer decisions than development
+(`audit_scope` `"exceptions"`, with per-action overrides for what must always be
+recorded), which lowers the contention answer (1) pays for one chain. A counter store for
+this shape is sample code under `examples/`, not a shipped backend. The remaining choices
+are settled in the research step of Phase 6 (`implementation.md`).
+
 ## ADR-059 — `policy validate --app`: ceilings are read against the callables they name
 **Decision.** `sentrykit policy validate DIR --app MODULE[:FACTORY]` imports the application
 and fails when an argument ceiling names an argument no protected callable accepts.
@@ -2625,3 +2635,96 @@ composite: all-or-nothing cannot be promised across two.
 store for instances that share no disk — the same open question as ADR-058, and the
 Protocol is what a host implements meanwhile. The admin commands load the service's policy
 set, so they take `--counters` where it declares a budget.
+
+**Amended by ADR-064.** The four items under *Not done* are not planned in this
+repository. Budgets stay as shipped; a host that needs a counter store every instance
+reaches implements `CounterStore`.
+
+## ADR-064 — The core ships Protocols and in-process backends; state is an optional layer
+**Decision.** Three rules about where a thing goes.
+
+1. *The core ships the Protocol, the machinery that uses it, and in-process reference
+   backends* — memory, local files, SQLite. Nothing in the core opens a network connection
+   to a service.
+2. *A backend that needs a network service or a cloud SDK lives outside the core*: behind an
+   extra or in a separate distribution, registered through the same entry points (hard rule
+   3), so the core cannot tell it from a built-in.
+3. *A capability that needs state kept between requests is an optional layer.* It is off
+   unless a deployment declares it, it costs nothing when off, and it does not grow in the
+   core beyond what is already shipped. A host that needs more supplies the backend.
+
+**Why.** The product is one decision about one call: the gate, and the arguments. Everything
+in that sentence is answered from what is in front of the engine — the request, the entity
+graph, the principal's grants. Budgets (ADR-063) are the one capability that is not: they
+need a count that survives the request, and that single need brought a fifth plugin kind, a
+new failure mode (`CounterUnavailable`), a wiring check when the governor is built and five
+of the top-level names. The follow-ups it invites — per-principal budgets, sliding windows, a
+refund path, a counter store per platform — each make sense alone and together would be a
+second product inside the first.
+
+The maintainer's judgement, recorded 2026-12-20: such features are edge use cases; trying to
+address each of them loses the core; let the host handle them with a store of its own, and
+let sentrykit provide the machinery and the backbone. This ADR is that judgement written as
+a rule, with the two places it needs qualifying.
+
+Backends are also where the cost multiplies. The stated target is both long-lived servers
+(containers) and function runtimes, on AWS, Azure and GCP. Four plugin kinds across three
+platforms is twelve backends, each importing a provider's SDK; none of that can be a core
+dependency (hard rule 2 is about frameworks, and the same reasoning holds for cloud SDKs).
+
+**What it means for budgets.** They stay exactly as shipped. `@budget`, the metering in the
+engine, `BudgetExceeded` and the `CounterStore` Protocol are public API in 0.3.0 and 0.3.1,
+and a deployment that declares no budget runs none of it. What changes is the reading of
+ADR-063's *Not done* list: a per-principal budget as grant data, a sliding window, a refund
+and a counter store for instances that share no disk are **not planned in this repository**.
+A host that needs one of the last implements `CounterStore`; the first three would need a
+new decision that says why this rule should bend.
+
+**A worked example is not a shipped backend.** Decided 2026-12-20: a remote counter store
+may be provided as sample code under `examples/` — DynamoDB first — and not under `src/`.
+It travels in the source distribution and not in the wheel, registers nothing through an
+entry point, carries no compatibility promise, and its SDK is a dependency of the examples'
+environment only. Its job is to show a host what one atomic all-or-nothing charge looks like
+on a real service, and to be the first third-party-shaped backend run through the
+conformance kit described below. The built-in counter stores remain `memory://` and
+`sqlite://`.
+
+**Where the rule does not reach: grants and audit.** Rule 3 is about optional capabilities,
+and these two are not optional. Every decision reads a principal and writes a record. On a
+runtime whose instances share no disk the built-in stores do not serve either (ADR-058), so
+"the host supplies it" would mean that the maintainer's own main deployment shape needs
+custom code before sentrykit runs at all. One reference remote backend for grants and audit
+is therefore still owed. Rule 2 says where it goes — outside the core — and ADR-058's open
+choices (which backend first, an extra or a separate distribution, how the chain is
+ordered) remain open. A counter store is different in kind: nothing needs it until a policy
+declares a budget.
+
+**What "the backbone" has to include.** A Protocol alone is not enough to make "bring your
+own" an honest answer, because the hard part of a backend is not its shape but what it must
+get right: one atomic all-or-nothing charge for a counter store, the tail of the chain for a
+sink, the freshness of a revocation for a grant store. The tests that hold the built-in
+backends to those obligations exist — the counter-store tests run the same assertions over
+`memory://` and `sqlite://` — but they live under `tests/` and a host cannot import them.
+Shipping them as a conformance kit under `sentrykit.testing`, so a third-party backend runs
+what the built-ins run, is the piece this rule owes. It is not built.
+
+**The test for a new proposal.** Three questions, in order. Is it decided from one request
+and what is in front of the engine? Then it may be core. Does it need a network service or
+a provider's SDK? Then it is an extra or a separate distribution. Does it need memory
+between requests? Then it is an optional layer, and it needs a stated reason to be in the
+core at all.
+
+**Alternatives.**
+- *Move budgets out into a separate distribution now.* Rejected: it is published API, the
+  point where a budget is charged is inside the decision — after the arguments are decided,
+  before the record is built — which no plugin reaches without a new hook in the engine, and
+  the cost to a deployment that declares no budget is nil.
+- *Ship remote counter stores for each platform.* Rejected: three SDKs maintained for a
+  capability most deployments do not declare.
+- *Leave the rule unwritten.* Rejected: the list of open items after 0.3.0 put a counter
+  store, a budget model and the remote grant and audit backend side by side as if they were
+  the same kind of work. They are not, and the next session would have had to rediscover
+  that.
+
+**Amends.** ADR-063 (*Not done* becomes *not planned here*) and ADR-058 (the remote backend
+is confirmed as outside the core; its other choices are unchanged).
