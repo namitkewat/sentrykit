@@ -493,6 +493,18 @@ Policy sources, grant stores, audit sinks, counter stores and framework provider
 use one mechanism: a `Protocol`, a DSN, a `register_*` decorator, and an entry point. The
 built-ins take exactly the path a third-party package takes.
 
+**Instances that share no disk.** `pip install 'sentrykit[s3]'` adds a grant store and an
+audit sink that keep their state in an S3 bucket:
+`install(policy_source="file://./policies", grant_store="s3://bucket/prefix", audit_sink="s3://bucket/prefix")`.
+A grant made through one instance is in force on the next request of every other, and all
+of them write one audit log with one hash chain, ordered by a write that succeeds only if
+the record's position is still free. Each request reads the bucket once and each recorded
+decision writes to it, so read
+[what it costs](https://namitkewat.github.io/sentrykit/deployment.html#what-it-costs) first.
+It is verified against an emulator and has not yet been run by the project against a real
+bucket. A counter store for the same shape is the host's to supply;
+`examples/counter_store_dynamodb/` is a worked sample of one.
+
 A Protocol gives a backend its shape and not what it has to get right, so the obligations
 ship as tests: `sentrykit.testing.conformance` holds a counter store, a grant store or an
 audit sink you wrote to the named checks the shipped ones pass — one all-or-nothing charge,

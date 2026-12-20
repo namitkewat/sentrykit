@@ -18,7 +18,7 @@ that nobody spells is still public, because the function that returns it is.
 
 ---
 
-## `sentrykit` — the top-level surface (86 names)
+## `sentrykit` — the top-level surface (87 names)
 
 This is the import people write. Everything in it is **public**.
 
@@ -171,7 +171,7 @@ already says.
 
 ---
 
-## `sentrykit.testing` (7 names)
+## `sentrykit.testing` (8 names)
 
 Imported by a host's test suite, never by its application. Not re-exported from `sentrykit`,
 so that reaching for a test helper is a visible import.
@@ -183,6 +183,7 @@ so that reaching for a test helper is a visible import.
 | `assert_allowed` / `assert_refused` | public | The two claims every policy test makes. |
 | `assert_narrowed` / `assert_not_narrowed` | public | The claim only this library needs: what became of the arguments. |
 | `recorded` | public | Read what the trail wrote during a block, without diverting it. |
+| `charge` | public | Spend what a call would spend from its budgets, without making the call. |
 
 ### `sentrykit.testing.conformance` (9 names)
 
@@ -196,6 +197,22 @@ import. Plain callables that raise `AssertionError`; no test framework is import
 | `Check` | public | One named obligation; `run(make, peer=...)`. The return type of the three above. |
 | `Report` | public | What passed, what did not apply and why, and which optional capabilities were found. |
 | `NotApplicable` | public | Raised by a check that needs `peer=` or a capability the backend does not offer. |
+
+---
+
+## `sentrykit.remote` (ADR-065)
+
+Backends that need a network service, each behind its extra. Not re-exported from
+`sentrykit`. The top-level surface gains one name for it, `AuditConflict` (87): a sink
+raises it, and a host that catches `AuditUnavailable` already catches it.
+
+| name | verdict | why |
+| --- | --- | --- |
+| `ObjectStore` / `StoredObject` / `ObjectStoreError` | public | The five operations another object store has to offer, what a read returns, and how a store failure is told from "absent". |
+| `InMemoryObjectStore` | public | The reference those operations are held to, and what a host tests against. |
+| `ObjectGrantStore` / `ObjectAuditSink` | public | The provider-neutral backends; an adapter for another store is constructed with one. |
+| `objectstore.SEGMENT_SIZE`, `encode_record`, `decode_record` | public | The layout and the bytes of one record, for a tool that reads a bucket without this package's sink. |
+| `s3.S3ObjectStore` / `s3.S3GrantStore` / `s3.S3AuditSink` | public | The adapter and the two classes the `s3` entry points name. The only module that imports `boto3`. |
 
 ---
 
