@@ -1531,17 +1531,26 @@ class AuditTrail:
         on top of the gap.
         """
         tail = _probe(sink, "tail_hash")
-        last = _probe(sink, "tail_sequence")
-        if not (isinstance(tail, str) and tail and _is_sequence_number(last)):
+        if not (isinstance(tail, str) and tail):
             return
-        following = last + 1
+        # The same two spellings :meth:`_resume` accepts. A sink that reports the next
+        # sequence in place of the last one resumes correctly, and if it were not followed
+        # here as well, two writers on it would each keep their own count and fork the chain.
+        last = _probe(sink, "tail_sequence")
+        if _is_sequence_number(last):
+            following = last + 1
+        else:
+            reported = _probe(sink, "next_sequence")
+            if not _is_sequence_number(reported):
+                return
+            following = reported
         if following > self._sequence:
             self._prev_hash, self._sequence = tail, following
         elif following < self._sequence or tail != self._prev_hash:
             _LOGGER.error(
                 "Audit log no longer ends where this writer left it; continuing its own chain "
                 "so the gap is visible to verification",
-                extra={"expected_sequence": self._sequence - 1, "found_sequence": last},
+                extra={"expected_sequence": self._sequence - 1, "found_sequence": following - 1},
             )
 
     @staticmethod
