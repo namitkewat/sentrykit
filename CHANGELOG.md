@@ -7,6 +7,39 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+### Added
+
+- **`sentrykit grant --constraint ARGUMENT=JSON` writes a per-argument constraint grant from
+  the command line.** The JSON is one object in `ArgumentConstraint`'s field names, or
+  `ARGUMENT=@PATH` to read it from a file. The proposal is governed like any other grant: a
+  policy reads it as `context.args.constraint`, and what is stored is what came back.
+- **`sentrykit grant --app MODULE` refuses a constraint on an argument no protected callable
+  accepts**, before policy is asked and before anything is written, by the rule
+  `policy validate --app --grants` applies to a stored grant. `sentrykit grants` shows a
+  constraint grant's rules, and the decision record redacts a proposed default's value.
+- **`sentrykit.testing.conformance`, a conformance kit for backends you write yourself.** What
+  a counter store, a grant store and an audit sink owe beyond the shape of their Protocol is
+  stated as named checks: 16 for a counter store, 22 for a grant store, 15 for an audit sink.
+  `check_counter_store(make)`, `check_grant_store(make)` and `check_audit_sink(make)` run
+  every check against a fresh backend each and raise one `AssertionError` naming each
+  obligation that is not met, with what was owed and what was observed; the `*_checks()`
+  functions return the checks, so a test can be parametrized over them. Pass `peer=` to open
+  a second handle on the same state and the checks about two workers sharing it run too.
+  Optional capabilities are checked where a backend offers them. No test framework is
+  imported, and the shipped backends are held to the same checks. See
+  [The conformance kit](docs/plugins.md#the-conformance-kit).
+
+### Changed
+
+- `sentrykit.testing` is a package. Its import path and what it exports are unchanged.
+
+### Fixed
+
+- **Two writers on an audit sink that reports `next_sequence` no longer fork the chain.** A
+  trail resumed from either spelling of a sink's position, `tail_sequence` or
+  `next_sequence`, and followed another writer only from the first. No shipped sink is
+  affected: all of them report `tail_sequence`.
+
 ## [0.3.1] - 2026-12-20
 
 A release for the examples. The library decides, records and hashes exactly as 0.3.0 does:
