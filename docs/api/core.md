@@ -1,7 +1,7 @@
 # Core
 
 The thin core: no web framework, no agent SDK, no optional import anywhere in this list. These
-fourteen modules are what `pip install sentrykit` gives you before any extra.
+fifteen modules are what `pip install sentrykit` gives you before any extra.
 
 ## `sentrykit.decorator`
 
@@ -111,6 +111,14 @@ fourteen modules are what `pip install sentrykit` gives you before any extra.
 
 ```{eval-rst}
 .. automodule:: sentrykit.testing
+   :members:
+   :show-inheritance:
+```
+
+## `sentrykit.testing.conformance`
+
+```{eval-rst}
+.. automodule:: sentrykit.testing.conformance
    :members:
    :show-inheritance:
 ```

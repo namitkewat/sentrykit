@@ -215,15 +215,6 @@ def test_the_store_creates_the_database_and_its_parent_directories(
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
 
 
-def test_a_principal_the_store_has_never_heard_of_materializes_to_none(
-    open_store: StoreFactory,
-) -> None:
-    store = open_store()
-    store.grant(_role(), now=MONDAY)
-
-    assert store.get_principal("mallory", now=TUESDAY) is None
-
-
 # --- the round trip ------------------------------------------------------------------------
 
 
@@ -471,36 +462,6 @@ def test_the_materialized_principal_carries_every_kind_of_grant(open_store: Stor
 
 
 # --- lifecycle -----------------------------------------------------------------------------
-
-
-def test_a_grant_applies_before_it_expires(open_store: StoreFactory) -> None:
-    store = open_store()
-    store.grant(_role(expires_at=FRIDAY), now=MONDAY)
-
-    principal = store.get_principal("alice", now=TUESDAY)
-
-    assert principal is not None
-    assert principal.roles == ("support",)
-
-
-def test_an_expired_grant_is_not_materialized(open_store: StoreFactory) -> None:
-    store = open_store()
-    store.grant(_role(expires_at=TUESDAY), now=MONDAY)
-
-    principal = store.get_principal("alice", now=FRIDAY)
-
-    assert principal is not None
-    assert principal.roles == ()
-
-
-def test_a_grant_expires_at_the_instant_it_names_and_not_after(open_store: StoreFactory) -> None:
-    store = open_store()
-    store.grant(_role(expires_at=TUESDAY), now=MONDAY)
-
-    at_expiry = store.get_principal("alice", now=TUESDAY)
-
-    assert at_expiry is not None
-    assert at_expiry.roles == ()
 
 
 def test_an_expired_grant_is_excluded_from_the_principal_but_kept_in_the_database(
@@ -858,19 +819,6 @@ def test_an_in_memory_database_is_refused_because_nothing_else_could_see_it() ->
 # --- two stores on one database ---------------------------------------------------------------
 
 
-def test_a_write_through_one_store_is_visible_to_a_read_through_another(
-    open_store: StoreFactory,
-) -> None:
-    writer, reader = open_store(), open_store()
-    assert reader.get_principal("alice", now=TUESDAY) is None
-
-    writer.grant(_role(), now=MONDAY)
-
-    principal = reader.get_principal("alice", now=TUESDAY)
-    assert principal is not None
-    assert principal.roles == ("support",)
-
-
 def test_a_revocation_through_one_store_is_visible_to_a_read_through_another(
     open_store: StoreFactory,
 ) -> None:
@@ -881,16 +829,6 @@ def test_a_revocation_through_one_store_is_visible_to_a_read_through_another(
     writer.revoke(record.id, now=TUESDAY)
 
     assert reader.grants_for("alice") == ()
-
-
-def test_a_store_can_revoke_a_grant_another_store_made(open_store: StoreFactory) -> None:
-    first, second = open_store(), open_store()
-    record = first.grant(_role(), now=MONDAY)
-
-    second.revoke(record.id, revoked_by="root", now=TUESDAY)
-
-    assert first.grants_for("alice") == ()
-    assert first.grants_for("alice", include_inactive=True)[0].revoked_by == "root"
 
 
 def test_grants_made_through_two_stores_interleave_in_the_order_they_were_made(
@@ -1153,13 +1091,6 @@ def test_a_mutation_that_fails_part_way_is_rolled_back_in_memory_and_in_the_data
 
     assert len(store.grants_for("alice")) == 1
     assert store.grants_for("alice")[0].revoked_at is None
-
-
-def test_the_store_supports_close_and_closing_twice_is_harmless(open_store: StoreFactory) -> None:
-    store = open_store()
-
-    store.close()
-    store.close()
 
 
 def test_a_closed_store_refuses_a_write_and_still_answers_a_read(

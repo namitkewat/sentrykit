@@ -23,7 +23,6 @@ from sentrykit.constraints import ArgumentConstraint
 from sentrykit.context import Principal
 from sentrykit.errors import AuditUnavailable, ConfigurationError
 from sentrykit.stores.base import (
-    AuditSink,
     AuditWindow,
     GrantRecord,
     GrantSpec,
@@ -268,13 +267,6 @@ def test_source_order_cannot_change_a_decision(frozen: bool) -> None:
 
 
 # --- grant store merge ---------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_the_merged_store_is_itself_a_grant_store() -> None:
-    composite = CompositeGrantStore([InMemoryGrantStore(name="a"), InMemoryGrantStore(name="b")])
-
-    assert isinstance(composite, GrantStore)
 
 
 @pytest.mark.unit
@@ -598,13 +590,6 @@ def test_a_member_that_cannot_list_its_grants_still_serves_every_other_call() ->
 
 
 # --- audit sink fan-out --------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_the_fan_out_is_itself_a_sink() -> None:
-    composite = CompositeAuditSink([InMemoryAuditSink(name="a"), InMemoryAuditSink(name="b")])
-
-    assert isinstance(composite, AuditSink)
 
 
 @pytest.mark.unit

@@ -380,6 +380,9 @@ What these backends are not:
 A backend needs a `from_dsn` classmethod and the Protocol's methods. It imports nothing from
 sentrykit at runtime if you would rather it did not — the Protocols are structural.
 
+The Protocol is the shape. What a backend owes beyond its shape is checked by
+[the conformance kit](#the-conformance-kit), which you run against it in your own tests.
+
 ```python
 # sentrykit_splunk/sink.py
 from __future__ import annotations
@@ -527,3 +530,235 @@ you start the process, not when an auditor runs a report.
   [reads every constraint grant](policies.md#what-is-checked-and-when), fails on such a store
   by name rather than passing as though it held nothing, and a composite with such a member
   refuses to list rather than return part of the answer.
+
+## The conformance kit
+
+A Protocol says which methods a backend has. It cannot say that a charge which does not fit
+leaves every counter where it was, or that a sink hands records back in the order it was
+given them. Those obligations are written down once, as checks, in
+`sentrykit.testing.conformance`. The backends that ship are held to exactly these checks, and
+a backend of your own is held to them by running the same ones in your own test suite.
+
+Here is a counter store with a fault that the Protocol cannot see. It counts in a dict, which
+stands in for the table or the key space yours counts in:
+
+```python
+import threading
+from decimal import Decimal
+
+from sentrykit.budgets import ChargeResult, spend
+
+
+def counter(line):
+    return (line.key, line.subject, line.window_start)
+
+
+class OurCounterStore:
+    name = "ours"
+
+    def __init__(self):
+        self.used = {}
+        self.lock = threading.Lock()
+
+    def usage(self, charges):
+        return tuple(self.used.get(counter(line), Decimal(0)) for line in charges)
+
+    def charge(self, charges, *, now):
+        with self.lock:
+            before = self.usage(charges)
+            for line in charges:
+                total = spend(self.used.get(counter(line), Decimal(0)), line.amount)
+                if total > line.limit:
+                    return ChargeResult(False, before)
+                self.used[counter(line)] = total
+            return ChargeResult(True, self.usage(charges))
+```
+
+One call runs every check a counter store owes, each against a store of its own:
+
+```python
+from sentrykit.testing.conformance import check_counter_store
+
+check_counter_store(OurCounterStore)
+```
+
+```text
+AssertionError: 1 of 16 counter store obligations are not met
+
+counter store obligation 'charge-is-all-or-nothing' is not met
+  owed:     When one charge in a call does not fit, no charge in that call is applied, whichever order they are given in.
+  observed: given kit.roomy then kit.tight, the refused call left (kit.roomy, kit.tight) at (10, 5); both stood at 5
+```
+
+The store wrote the first charge before it knew the second would fit. A call that meets two
+budgets and is refused by the second has then spent the first, on a call that never ran.
+Working every total out before writing any of them is the fix:
+
+```python
+def charge(self, charges, *, now):
+    with self.lock:
+        pending = {}
+        for line in charges:
+            held = pending.get(counter(line), self.used.get(counter(line), Decimal(0)))
+            total = spend(held, line.amount)
+            if total > line.limit:
+                return ChargeResult(False, self.usage(charges))
+            pending[counter(line)] = total
+        self.used.update(pending)
+        return ChargeResult(True, self.usage(charges))
+
+
+OurCounterStore.charge = charge
+
+print(check_counter_store(OurCounterStore).render())
+```
+
+```text
+counter store: 13 obligations met; optional capabilities: none
+  not applicable: peer-handles-share-one-budget: it is about two handles on the same state, and no peer= was given
+  not applicable: concurrent-peers-respect-the-limit: it is about two handles on the same state, and no peer= was given
+  not applicable: close-is-idempotent: the backend does not offer close()
+```
+
+`check_grant_store` and `check_audit_sink` do the same for the other two kinds. Each returns a
+`Report` of what was met, what did not apply and why, and which optional capabilities the
+backend was found to offer, and each raises one `AssertionError` naming every obligation that
+is not met.
+
+### One test per obligation
+
+`counter_store_checks()`, `grant_store_checks()` and `audit_sink_checks()` return the checks
+themselves, so a test can be parametrized over them and a failure is reported under the name
+of the obligation it broke:
+
+```python
+import pytest
+
+from sentrykit.testing.conformance import NotApplicable, counter_store_checks
+
+
+@pytest.mark.parametrize("check", counter_store_checks(), ids=str)
+def test_our_counter_store(check):
+    try:
+        check.run(OurCounterStore)
+    except NotApplicable as why:
+        pytest.skip(str(why))
+```
+
+A check has a `name`, the `obligation` in one sentence, `needs_peer` and the `capability` it
+is about, and `check.run(make, peer=...)` holds one backend to it. The kit imports no test
+framework: a check that fails raises `AssertionError`, and one that does not apply raises
+`NotApplicable`, which the test above turns into a skip.
+
+### What you hand the kit
+
+**`make` returns a fresh, empty backend every time it is called.** Every check builds its own,
+so none starts from what another left behind, and `check.run` calls `make` once. A store over
+a file or a database needs a new path or a new schema per call; under pytest, `tmp_path` in a
+parametrized test is already a new directory for each check. The kit closes every backend it
+was handed, when the backend has a `close()`.
+
+**`peer` returns a second handle on the same state.** It is given a backend `make` returned
+and opens what another worker process would hold: a second connection to the same database, a
+second sink on the same file. For a store built over a path that is
+`peer=lambda first: OurCounterStore(first.path)`. Give it a handle that shares nothing with
+the first but the state underneath. Two references to one in-process object, or two objects
+behind one in-process lock, pass the checks and prove nothing about two processes. Leave
+`peer` out for a backend that lives in one process by design, and the checks that need it are
+reported as not applicable.
+
+**Optional capabilities are checked where the backend offers them.** `close()` on any kind,
+`all_grants()` on a grant store, and on a sink its tail (`tail_hash()` with `tail_sequence()`)
+and `exclusive()`. A backend without one is not asked about it, and the report lists the ones
+that were found, so a capability you meant to offer and misspelled shows up as missing.
+
+The checks read the clock. A counter store may drop a window once it has ended and a grant
+store judges an expiry against the current time, so the windows the kit charges and the
+expiries it grants are placed around the moment the check runs.
+
+### What the kit does not check
+
+- **Failure.** A counter store that cannot be read or written has to raise, never answer "no
+  room" or a usage of zero, and a sink whose write was not made durable has to raise
+  `AuditUnavailable`. Nothing provokes either fault in a backend the kit knows nothing about.
+  Break your own storage in your own tests and assert what comes out.
+- **Several processes.** The kit runs in one. Its two handles race from threads, which finds
+  a store that is not atomic across connections and cannot find one whose guarantee depends
+  on the process it is in.
+- **What the Protocol leaves open.** Whether a counter store drops a window that has ended,
+  which nodes a grant store contributes to the entity graph beyond never contributing a
+  principal, and how a store answers the revocation of a grant already revoked are the
+  backend's to decide, so no check holds it to one answer.
+- **Anything about one backend.** A file layout, a schema, a rotation and a retention rule
+  belong in that backend's own tests.
+
+### What a counter store owes
+
+| Check | What the backend must do | Applies |
+| --- | --- | --- |
+| `satisfies-the-protocol` | The backend has every member of the `CounterStore` protocol, and its `name` is non-empty text. | always |
+| `usage-reads-without-spending` | `usage` answers one figure per charge in the order given, zero for a window nothing was spent in, and leaves every count as it was. | always |
+| `charge-that-fits-is-counted` | A charge that fits is applied, answers the usage including itself, and reads back through `usage`. | always |
+| `limit-is-inclusive` | Usage may reach its limit exactly; only a sum above the limit is refused. | always |
+| `charge-that-does-not-fit-changes-nothing` | A charge that would take a window past its limit is refused, answers the usage as it stood, and spends nothing. | always |
+| `charge-is-all-or-nothing` | When one charge in a call does not fit, no charge in that call is applied, whichever order they are given in. | always |
+| `result-reports-each-window` | `charge` answers `charged` as true or false and one finite, non-negative usage per charge, in the order given, whether or not it applied them. | always |
+| `counters-are-kept-apart` | Usage is counted separately for each key and each subject, so a budget spent in full leaves every other where it was. | always |
+| `new-window-starts-empty` | Usage is counted separately for each window, so a new window starts at zero however full the one before it was. | always |
+| `open-window-outlives-an-ended-one` | A window that is still open keeps its count when another window ends. | always |
+| `sums-are-exact` | Usage is summed exactly: three charges of 0.1 reach a limit of 0.3, and then nothing more fits. | always |
+| `zero-charge-is-applied` | A charge of zero is applied, even to a window already at its limit, and changes no count. | always |
+| `concurrent-charges-respect-the-limit` | Charges made from several threads at once never take a window past its limit and never lose a count: a limit of M admits exactly M. | always |
+| `peer-handles-share-one-budget` | Two handles on the same state spend one budget: what one charges, the other reads and is refused for. | with `peer` |
+| `concurrent-peers-respect-the-limit` | Charges made at once through two handles on the same state admit exactly the limit between them. | with `peer` |
+| `close-is-idempotent` | A backend that offers `close()` can be closed twice. | if it offers `close()` |
+
+### What a grant store owes
+
+| Check | What the backend must do | Applies |
+| --- | --- | --- |
+| `satisfies-the-protocol` | The backend has every member of the `GrantStore` protocol, and its `name` is non-empty text. | always |
+| `unknown-principal-is-none` | A principal the store holds nothing about materializes as `None` and has no grants; neither is an error. | always |
+| `grant-returns-its-record` | `grant` returns a record with a non-empty id of its own, the grant as given, and the `now` it was passed as `granted_at`. | always |
+| `grant-is-visible-at-once` | A grant is visible through `get_principal` and `grants_for` as soon as `grant` returns. | always |
+| `role-reaches-the-principal` | A `role` grant reaches the materialized principal as a parent edge to the `Role` its subject names. | always |
+| `parent-reaches-the-principal` | A `parent` grant reaches the materialized principal as a parent edge to the entity its subject names. | always |
+| `attribute-reaches-the-principal` | An `attribute` grant reaches the materialized principal as an attribute holding the granted value. | always |
+| `constraint-reaches-the-principal` | A `constraint` grant reaches the materialized principal with its rules intact, and one granted without a default does not gain one. | always |
+| `constraint-is-scoped-to-its-action` | A constraint applies to the action it was granted for, spelled as a uid or as a bare id, to every action when granted for `*`, and to no other. | always |
+| `principals-are-kept-apart` | Grants belong to one principal: a bare id means a `User`, and the same id under another entity type is somebody else. | always |
+| `grants-are-listed-oldest-first` | `grants_for` lists a principal's grants in the order they were made. | always |
+| `revoked-grant-stops-applying` | A revoked grant is left out of the materialized principal and out of `grants_for`, and no other grant is. | always |
+| `revocation-marks-the-record` | `revoke` returns the record marked with when, by whom and why, and the record keeps its place in `grants_for(include_inactive=True)`. | always |
+| `expired-grant-stops-applying` | A grant applies until the instant its `expires_at` names and not from then on: `get_principal` judges that against the `now` it is passed, or the clock when passed none, and `grants_for` leaves the grant out unless asked for inactive ones. | always |
+| `revoking-an-unknown-grant-fails` | Revoking an id the store does not hold raises `ConfigurationError` and changes nothing. | always |
+| `unsatisfiable-constraint-is-refused` | A `constraint` grant that carries no constraint, or one no value could satisfy, is refused with `ConfigurationError` at the write, and nothing is stored. | always |
+| `entities-never-include-a-principal` | `entities()` returns `Entity` nodes, and never a principal the store holds grants for. | always |
+| `listing-covers-every-principal` | `all_grants` lists every principal's grants in the order they were made. | if it offers `all_grants()` |
+| `listing-leaves-out-inactive-unless-asked` | `all_grants` leaves out revoked and expired grants unless `include_inactive` is set, and then lists them where they were. | if it offers `all_grants()` |
+| `peer-sees-a-grant` | A grant made through one handle is seen by another handle on the same state the next time it reads. | with `peer` |
+| `peer-sees-a-revocation` | A grant made through one handle can be revoked through another, and the first sees the revocation the next time it reads. | with `peer` |
+| `close-is-idempotent` | A backend that offers `close()` can be closed twice. | if it offers `close()` |
+
+### What an audit sink owes
+
+Every record in these checks reaches the sink through an `AuditTrail`, masked and chained, as
+a record always does.
+
+| Check | What the backend must do | Applies |
+| --- | --- | --- |
+| `satisfies-the-protocol` | The backend has every member of the `AuditSink` protocol, and its `name` is non-empty text. | always |
+| `empty-sink-reads-back-nothing` | A sink nothing has been written to reads back no records. | always |
+| `records-read-back-unaltered` | Every record written is read back, once, and the `record_hash` it was written with still verifies against its content. | always |
+| `records-read-back-in-write-order` | `query` yields records oldest first, in the order they were written. | always |
+| `reading-changes-nothing` | Reading does not consume the log: a second `query`, or one after a read left half-finished, returns the same records. | always |
+| `window-selects-what-matches-accepts` | `query(window)` returns exactly the records `AuditWindow.matches` accepts, in write order. | always |
+| `window-limit-stops-the-read` | `query` returns no more records than the window's `limit`, and they are the oldest that match. | always |
+| `trail-writes-one-chain` | The records an `AuditTrail` writes to the sink read back as one hash chain that `verify_chain` accepts as a whole log. | always |
+| `tail-agrees-with-the-log` | A sink that reports its tail reports the genesis hash and no record for an empty log, and the last record's hash and sequence after each write. | if it reports its tail |
+| `new-trail-continues-the-chain` | A second `AuditTrail` built over a sink that reports its tail continues the chain where the log ends. | if it reports its tail |
+| `peer-reads-what-was-written` | A record written through one handle is read back, unaltered and in order, through another handle on the same log. | with `peer` |
+| `peer-trail-continues-the-chain` | A trail over a second handle, opened after the first has written, continues the same chain. | with `peer`, if it reports its tail |
+| `peers-interleave-into-one-chain` | Two trails over two handles on a sink that offers `exclusive()` interleave their records into one chain that verifies. | with `peer`, if it offers `exclusive()` |
+| `concurrent-peers-share-one-chain` | Trails writing at once from several threads, through two handles on a sink that offers `exclusive()`, produce one chain with every record in it. | with `peer`, if it offers `exclusive()` |
+| `close-is-idempotent` | A backend that offers `close()` can be closed twice. | if it offers `close()` |
