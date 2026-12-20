@@ -49,6 +49,15 @@ mcp = ">=2.2,<3"
 pydantic-ai = ">=2.44,<3"
 anyio = ">=4.3"
 
+# ---- Feature: the object-storage backend --------------------------------
+# `boto3` is the published `s3` extra's one dependency, in the same range. `moto` is the
+# emulator the backend and the DynamoDB counter-store sample under `examples/` are tested
+# against, in process: it is a test dependency and no extra brings it. Its floor is the
+# first release that honours both conditional writes on `PutObject`.
+[feature.aws.pypi-dependencies]
+boto3 = ">=1.36,<2"
+moto = ">=5.1.5,<6"
+
 # ---- Feature: the example apps' own data layer -----------------------------
 # The examples query a seeded SQLite database so that a narrowed argument changes a real
 # result set rather than a literal. That needs an ORM, and the ORM must not reach the
@@ -148,7 +157,9 @@ python = "3.14.*"
 default = ["core", "demo", "dev"]
 web = ["core", "demo", "web", "dev"]
 agent = ["core", "demo", "agent", "dev"]
-all = ["core", "demo", "web", "agent", "dev"]
+all = ["core", "demo", "web", "agent", "aws", "dev"]
+# The object-storage backend and nothing else optional, for working on it alone.
+aws = ["core", "demo", "aws", "dev"]
 # Brand assets, and nothing else: `no-default-feature` drops the editable install of
 # sentrykit and its runtime dependencies, because the renderer imports nothing from the
 # library and an environment that exists to draw pictures has no business resolving a
@@ -158,19 +169,19 @@ art = { features = ["art"], no-default-feature = true }
 py311-default = ["py311", "core", "demo", "dev"]
 py311-web = ["py311", "core", "demo", "web", "dev"]
 py311-agent = ["py311", "core", "demo", "agent", "dev"]
-py311-all = ["py311", "core", "demo", "web", "agent", "dev"]
+py311-all = ["py311", "core", "demo", "web", "agent", "aws", "dev"]
 py312-default = ["py312", "core", "demo", "dev"]
 py312-web = ["py312", "core", "demo", "web", "dev"]
 py312-agent = ["py312", "core", "demo", "agent", "dev"]
-py312-all = ["py312", "core", "demo", "web", "agent", "dev"]
+py312-all = ["py312", "core", "demo", "web", "agent", "aws", "dev"]
 py313-default = ["py313", "core", "demo", "dev"]
 py313-web = ["py313", "core", "demo", "web", "dev"]
 py313-agent = ["py313", "core", "demo", "agent", "dev"]
-py313-all = ["py313", "core", "demo", "web", "agent", "dev"]
+py313-all = ["py313", "core", "demo", "web", "agent", "aws", "dev"]
 py314-default = ["py314", "core", "demo", "dev"]
 py314-web = ["py314", "core", "demo", "web", "dev"]
 py314-agent = ["py314", "core", "demo", "agent", "dev"]
-py314-all = ["py314", "core", "demo", "web", "agent", "dev"]
+py314-all = ["py314", "core", "demo", "web", "agent", "aws", "dev"]
 
 # ---------------------------------------------------------------------------
 # Governance tasks — run with `pixi run <name>` (add `-e web|agent|all` as needed).

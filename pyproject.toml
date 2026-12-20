@@ -46,9 +46,13 @@ flask = ["flask>=3.0"]
 # ranges.
 mcp = ["mcp>=2.2,<3"]
 pydantic-ai = ["pydantic-ai>=2.44,<3"]
+# The object-storage backend for grants and audit. `boto3` is imported by one module,
+# `sentrykit.remote.s3`, and only when a DSN names `s3://`. The floor is a release whose
+# `put_object` carries both conditional writes the backend is built on.
+s3 = ["boto3>=1.36,<2"]
 web = ["sentrykit[fastapi,flask]"]
 agents = ["sentrykit[mcp,pydantic-ai]"]
-all = ["sentrykit[web,agents]"]
+all = ["sentrykit[web,agents,s3]"]
 
 [project.scripts]
 sentrykit = "sentrykit.cli:main"
@@ -64,11 +68,13 @@ pack = "sentrykit.policy.loader:PackPolicySource"
 [project.entry-points."sentrykit.grant_stores"]
 jsonfile = "sentrykit.stores.jsonfile:JsonFileGrantStore"
 memory = "sentrykit.stores.memory:InMemoryGrantStore"
+s3 = "sentrykit.remote.s3:S3GrantStore"
 sqlite = "sentrykit.stores.sqlite:SqliteGrantStore"
 
 [project.entry-points."sentrykit.audit_sinks"]
 jsonl = "sentrykit.stores.jsonl:JsonlAuditSink"
 memory = "sentrykit.stores.memory:InMemoryAuditSink"
+s3 = "sentrykit.remote.s3:S3AuditSink"
 sqlite = "sentrykit.stores.sqlite:SqliteAuditSink"
 
 [project.entry-points."sentrykit.counter_stores"]
@@ -180,6 +186,8 @@ disallow_subclassing_any = false
 
 [[tool.mypy.overrides]]
 module = [
+  "boto3.*",
+  "botocore.*",
   "cedarpy.*",
   "fastapi.*",
   "flask.*",

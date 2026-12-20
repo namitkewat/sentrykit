@@ -14,5 +14,6 @@ sentrykit
 core
 policy
 stores
+remote
 integrations
 ```

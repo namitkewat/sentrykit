@@ -13,8 +13,13 @@ generated ``policy0``" is itself part of the contract under test.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
+import threading
 from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -185,6 +190,249 @@ def clean_registry() -> Iterator[None]:
         for plugins in saved.values():
             for plugin in plugins.values():
                 remember(plugin)
+
+
+class EmulatedS3:
+    """An S3 emulator running in this process, and the means to reach it.
+
+    Attributes:
+        region: The region every client made here is given.
+    """
+
+    region = "us-east-1"
+
+    def __init__(self, boto3: Any) -> None:
+        self._boto3 = boto3
+
+    def client(self) -> Any:
+        """Build a new S3 client. Each call returns one that shares nothing with the others."""
+        return self._boto3.client("s3", region_name=self.region)
+
+    def bucket(self, name: str) -> str:
+        """Create an empty bucket and return its name."""
+        self.client().create_bucket(Bucket=name)
+        return name
+
+
+@pytest.fixture
+def emulated_s3(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[EmulatedS3]:
+    """Stand an S3 emulator up in this process, where nothing can reach a real account.
+
+    Skips the test where ``boto3`` or ``moto`` is not installed, which is every environment
+    without the object-storage extra.
+
+    Three things are arranged before any client exists, because a client reads them when it
+    is built. The credentials are fakes and no profile or configuration file is read, so a
+    request that somehow left the process could not be signed for anybody's account. The
+    emulator is entered, so no request does leave. And requests are sent one at a time.
+
+    That last one is about the emulator and not about the code under test. S3 decides a
+    conditional write as one step: of two ``PutObject`` requests with ``If-None-Match: *``
+    for one key, exactly one is accepted. The emulator checks the precondition and then
+    stores the object, as two steps with nothing holding the key between them, so two
+    threads can both pass the check. Sending one request at a time gives it the one property
+    the tests rely on the service for. It also means these tests show what the backend does
+    with a refusal, and not that S3 refuses: that is the service's to guarantee.
+
+    Yields:
+        The emulator, with a factory for clients and for buckets.
+    """
+    boto3 = pytest.importorskip("boto3")
+    moto = pytest.importorskip("moto")
+    from botocore.client import BaseClient
+
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(name, "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", EmulatedS3.region)
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
+
+    # Re-entrant, because the SDK can make a request of its own while handling an answer.
+    gate = threading.RLock()
+    send = BaseClient._make_api_call
+
+    def one_at_a_time(self: Any, operation_name: str, api_params: Any) -> Any:
+        with gate:
+            return send(self, operation_name, api_params)
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", one_at_a_time)
+    with moto.mock_aws():
+        yield EmulatedS3(boto3)
+
+
+class StandInS3Error(Exception):
+    """What the stand-in client raises for an error answer, shaped as the SDK shapes one."""
+
+    def __init__(self, code: str, status: int) -> None:
+        super().__init__(f"An error occurred ({code})")
+        self.response = {
+            "Error": {"Code": code, "Message": f"{code} from the stand-in"},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        }
+
+
+class StandInS3Unreachable(Exception):
+    """What the stand-in client raises when a request gets no answer at all."""
+
+
+class StandInS3:
+    """Buckets held in a dict, answering the three requests the S3 adapter makes.
+
+    Not an emulator of S3: it knows ``GetObject``, ``PutObject`` with either precondition
+    and ``ListObjectsV2``, and answers each the way the adapter is written to expect. Its
+    job is to run the adapter's own logic — which answer means a refused write, which means
+    an absent object, how a listing is followed — in an environment that has no SDK. Whether
+    the adapter is right about the real interface is what the emulator is for.
+
+    Attributes:
+        buckets: Every bucket's objects, as key to ``(body, etag)``.
+        calls: The name of every request made through any client of this stand-in.
+        answers: Errors to answer the next requests of a kind with, by request name. Each is
+            raised once, in order, in place of the answer the request would have had.
+        built: The arguments of every call that asked for a client.
+    """
+
+    def __init__(self) -> None:
+        self.buckets: dict[str, dict[str, tuple[bytes, str]]] = {}
+        self.calls: list[str] = []
+        self.answers: dict[str, list[Exception]] = {}
+        self.built: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self._lock = threading.Lock()
+
+    def taken(self) -> list[str]:
+        """The requests made since this was last asked, oldest first."""
+        made, self.calls = self.calls, []
+        return made
+
+    @staticmethod
+    def error(code: str, status: int) -> Exception:
+        """An error answer to queue in :attr:`answers`, such as ``("AccessDenied", 403)``."""
+        return StandInS3Error(code, status)
+
+    @staticmethod
+    def no_answer() -> Exception:
+        """A request that got no answer at all, to queue in :attr:`answers`."""
+        return StandInS3Unreachable("the connection was reset")
+
+    def _asked(self, request: str) -> None:
+        """Note a request, and answer it with a queued error if one is waiting."""
+        self.calls.append(request)
+        queued = self.answers.get(request)
+        if queued:
+            raise queued.pop(0)
+
+    def bucket(self, name: str) -> str:
+        """Create an empty bucket and return its name."""
+        self.buckets.setdefault(name, {})
+        return name
+
+    def client(self, *args: Any, **kwargs: Any) -> StandInS3:
+        """Stand in for ``boto3.client``: every client shares these buckets."""
+        self.built.append((args, kwargs))
+        return self
+
+    def _objects(self, bucket: str) -> dict[str, tuple[bytes, str]]:
+        if bucket not in self.buckets:
+            raise StandInS3Error("NoSuchBucket", 404)
+        return self.buckets[bucket]
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+        with self._lock:
+            self._asked("get_object")
+            held = self._objects(Bucket).get(Key)
+        if held is None:
+            raise StandInS3Error("NoSuchKey", 404)
+        return {"Body": io.BytesIO(held[0]), "ETag": held[1]}
+
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        IfNoneMatch: str | None = None,
+        IfMatch: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._asked("put_object")
+            objects = self._objects(Bucket)
+            held = objects.get(Key)
+            if IfNoneMatch == "*" and held is not None:
+                raise StandInS3Error("PreconditionFailed", 412)
+            if IfMatch is not None:
+                if held is None:
+                    raise StandInS3Error("NoSuchKey", 404)
+                if held[1] != IfMatch:
+                    raise StandInS3Error("PreconditionFailed", 412)
+            etag = f'"{hashlib.md5(bytes(Body), usedforsecurity=False).hexdigest()}"'
+            objects[Key] = (bytes(Body), etag)
+        return {"ETag": etag}
+
+    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+        with self._lock:
+            self._objects(Bucket).pop(Key, None)
+        return {}
+
+    def list_objects_v2(
+        self,
+        *,
+        Bucket: str,
+        Prefix: str = "",
+        StartAfter: str | None = None,
+        Delimiter: str | None = None,
+        MaxKeys: int = 1000,
+        ContinuationToken: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._asked("list_objects_v2")
+            keys = sorted(
+                (key for key in self._objects(Bucket) if key.startswith(Prefix)),
+                key=lambda key: key.encode("utf-8"),
+            )
+        entries: list[tuple[str, str]] = []
+        for key in keys:
+            if StartAfter is not None and key.encode("utf-8") <= StartAfter.encode("utf-8"):
+                continue
+            rest = key[len(Prefix) :]
+            if Delimiter and Delimiter in rest:
+                rolled = ("CommonPrefixes", Prefix + rest.split(Delimiter, 1)[0] + Delimiter)
+                if rolled not in entries:
+                    entries.append(rolled)
+            else:
+                entries.append(("Contents", key))
+        first = int(ContinuationToken) if ContinuationToken is not None else 0
+        page = entries[first : first + MaxKeys]
+        answer: dict[str, Any] = {
+            "Contents": [{"Key": name} for kind, name in page if kind == "Contents"],
+            "CommonPrefixes": [{"Prefix": name} for kind, name in page if kind != "Contents"],
+            "IsTruncated": first + MaxKeys < len(entries),
+        }
+        if answer["IsTruncated"]:
+            answer["NextContinuationToken"] = str(first + MaxKeys)
+        return answer
+
+
+@pytest.fixture
+def stand_in_s3(monkeypatch: pytest.MonkeyPatch) -> StandInS3:
+    """Put a stand-in where the S3 adapter looks for its SDK, in any environment.
+
+    ``sentrykit.remote.s3`` takes three things from ``boto3`` and ``botocore``: the factory
+    for a client and the two exception types. This hands it :class:`StandInS3` for all three,
+    so the adapter's own code runs where the SDK is not installed. A store built with no
+    ``client`` gets the stand-in, as one built from an ``s3://`` address does.
+
+    Returns:
+        The stand-in, with its buckets and a note of every request made.
+    """
+    from sentrykit.remote import s3
+
+    stand_in = StandInS3()
+    monkeypatch.setattr(
+        s3, "_sdk", lambda: s3._Sdk(stand_in.client, StandInS3Error, StandInS3Unreachable)
+    )
+    return stand_in
 
 
 @pytest.fixture

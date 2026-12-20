@@ -19,13 +19,19 @@ rather than a property.
 | Kind | Protocol | Entry-point group | Ships with |
 | --- | --- | --- | --- |
 | Policy source | `PolicySource` | `sentrykit.policy_sources` | `file`, `pack` |
-| Grant store | `GrantStore` | `sentrykit.grant_stores` | `jsonfile`, `memory`, `sqlite` |
-| Audit sink | `AuditSink` | `sentrykit.audit_sinks` | `jsonl`, `memory`, `sqlite` |
+| Grant store | `GrantStore` | `sentrykit.grant_stores` | `jsonfile`, `memory`, `sqlite`, and `s3` with the `s3` extra |
+| Audit sink | `AuditSink` | `sentrykit.audit_sinks` | `jsonl`, `memory`, `sqlite`, and `s3` with the `s3` extra |
 | Counter store | `CounterStore` | `sentrykit.counter_stores` | `memory`, `sqlite` |
 | Context provider | `ContextProvider` | `sentrykit.context_providers` | `fastapi`, `flask`, `mcp`, `pydantic-ai` |
 
 A counter store is needed only where a policy declares a [budget](policies.md#budgets), and
 it is required there. See [The counter store](#the-counter-store).
+
+`s3` keeps grants and audit records in a bucket, for instances that share no disk. It is
+registered whether or not its SDK is installed, and building one without it raises a
+`ConfigurationError` that names the extra: `pip install 'sentrykit[s3]'`. What it costs and
+how the bucket has to be configured is on the
+[deployment page](deployment.md#grants-and-audit-in-a-bucket).
 
 ## Addressing a backend: the DSN
 
@@ -44,6 +50,8 @@ The scheme selects the backend; everything after it is that backend's business.
 "jsonl://./var/audit.jsonl?rotate=64MB"  # ... cut into segments, one chain across them
 "jsonfile://./var/grants.json"           # durable grant store, shared across processes
 "sqlite://./var/sentrykit.db"            # audit sink, grant store or counter store, for several workers
+"s3://my-bucket/sentrykit"               # grant store or audit sink, for instances that share no disk
+"s3://my-bucket/sentrykit?cache=30"      # ... answering a principal's grants from a copy for 30 s
 "memory://"                              # in-process grant store, audit sink or counter store
 "memory://tenant-a"                      # ... with a namespace, for routed composites
 ```
@@ -241,7 +249,14 @@ workers would then allow every budget four times.
 | `sqlite://path` | in a SQLite database on local disk | Several worker processes on one host. Options are `synchronous=full` or `normal` and `timeout=`, as for the [other SQLite backends](#the-sqlite-backends), and the file may be the one the audit sink and the grant store use. |
 
 Instances that share no disk — containers behind a load balancer, serverless functions —
-need a counter store the host supplies, over whatever they do share. The contract is two
+need a counter store the host supplies, over whatever they do share. A worked example of
+one is in the repository under `examples/counter_store_dynamodb/`: a counter store on
+DynamoDB in which a charge is one `TransactWriteItems` request, with one conditional update
+for each budget the call is counted against. It is sample code and not a shipped backend:
+it is not in the installed package, nothing registers it, and it is verified against an
+emulator and not against a real account. Copy it into a package of your own, register it
+as below, and run the conformance kit over it against your own table; its README lists
+what to check first. The contract is two
 methods:
 
 ```python
@@ -375,6 +390,78 @@ What these backends are not:
   grant store's read. Build the backends in each worker, which is what happens unless the
   server loads the application before it forks.
 
+## Object storage
+
+`s3://` is two layers, and the split is where another object store plugs in.
+
+`sentrykit.remote.objectstore` holds everything that is not about one provider: a grant store
+and an audit sink written against five operations on a store of named objects, and nothing
+else. It imports no SDK. `sentrykit.remote.s3` performs those five operations against S3 and
+is the only module in sentrykit that imports `boto3`.
+
+The five operations are the `ObjectStore` Protocol:
+
+| Operation | What it does | On S3 |
+| --- | --- | --- |
+| `read(name)` | Returns the object's bytes and a version token, or `None` when there is no such object. | `GetObject`; the token is the `ETag` |
+| `write_if_absent(name, body)` | Creates the object unless the name is taken, and says whether it did. | `PutObject` with `If-None-Match: *` |
+| `write_if_unchanged(name, body, version)` | Replaces the object unless it changed since it was read, and says whether it did. An object that has gone counts as changed. | `PutObject` with `If-Match` |
+| `list_names(prefix, after=None)` | Lists the names under a prefix in order, optionally only those after a given name. | `ListObjectsV2` with `StartAfter` |
+| `list_prefixes(prefix)` | Lists the prefixes one level below a prefix, in order. | `ListObjectsV2` with a delimiter |
+
+An implementation owes four things beyond the shape. A conditional write is decided by the
+store in one step, so that of two writers exactly one is told it wrote. A write that returned
+true is visible to every read and listing that starts afterwards. Listings are complete and
+in the order of the names' bytes. And a failure of the store is raised, as `ObjectStoreError`,
+never returned as an answer: a read that failed is not an absent object, because an absent
+grant document is a principal with no grants.
+
+The two backends then run over it unchanged:
+
+```python
+from sentrykit.remote.objectstore import InMemoryObjectStore, ObjectAuditSink, ObjectGrantStore
+
+objects = InMemoryObjectStore()            # or your adapter
+grants = ObjectGrantStore(objects, prefix="grants/")
+audit = ObjectAuditSink(objects, prefix="audit/")
+```
+
+`InMemoryObjectStore` is the reference for the five operations. The shipped tests compare
+the S3 adapter with it operation for operation, and it is what to run your own code against
+in a unit test: two backends over one `InMemoryObjectStore` are two instances that share a
+bucket.
+
+**Azure Blob Storage and Google Cloud Storage offer the same two conditional writes** —
+`If-None-Match: *` and `If-Match` on Put Blob, and a generation precondition of zero or of
+the generation that was read — so each is an adapter of this Protocol and not a second
+design. **Neither adapter is shipped.** If you write one, the operation to check against your
+store is `list_names` with `after`: the audit sink uses it to look only past the last record
+it knows, and a store whose listings can only continue from the store's own marker needs
+that supplied some other way. Then hold the result to
+[the conformance kit](#the-conformance-kit) against a real container, with `peer` a second
+backend that has its own client.
+
+To give an adapter a DSN scheme, subclass the two backends and register them:
+
+```python
+from sentrykit import register_audit_sink, register_grant_store
+from sentrykit.remote.objectstore import ObjectAuditSink, ObjectGrantStore
+
+
+@register_grant_store("ourblob")
+class OurBlobGrantStore(ObjectGrantStore):
+    @classmethod
+    def from_dsn(cls, dsn):
+        return cls(OurBlobStore(dsn.target), prefix="grants/")
+
+
+@register_audit_sink("ourblob")
+class OurBlobAuditSink(ObjectAuditSink):
+    @classmethod
+    def from_dsn(cls, dsn):
+        return cls(OurBlobStore(dsn.target), prefix="audit/")
+```
+
 ## Writing a third-party backend
 
 A backend needs a `from_dsn` classmethod and the Protocol's methods. It imports nothing from
@@ -478,8 +565,8 @@ wins — so the names exist to namespace policy ids, not to establish precedence
 ```python
 from sentrykit import available
 
-available("audit_sink")     # ('jsonl', 'memory', 'sqlite')
-available("grant_store")    # ('jsonfile', 'memory', 'sqlite')
+available("audit_sink")     # ('jsonl', 'memory', 's3', 'sqlite')
+available("grant_store")    # ('jsonfile', 'memory', 's3', 'sqlite')
 available("policy_source")  # ('file', 'pack')
 available("counter_store")  # ('memory', 'sqlite')
 ```
@@ -496,12 +583,29 @@ you start the process, not when an auditor runs a report.
 - **A sink may raise.** Signal a failed append with `AuditUnavailable`; under
   `fail_mode="closed"` sentrykit refuses the governed call rather than let an unprovable
   action through.
-- **A sink may report its tail, and may be shared.** Three optional members, none part of the
-  Protocol: `tail_hash()` and `tail_sequence()` let a trail continue a chain across a
-  restart, and `exclusive()` — a context manager — tells it the log can be appended to by
-  other processes. When a sink offers `exclusive()`, the trail enters it, re-reads the tail,
-  chains the record and writes it before leaving, so several writers produce one chain. A
-  sink with one writer by construction offers none of them.
+- **A sink may report its tail.** Two optional members, neither part of the Protocol:
+  `tail_hash()` and `tail_sequence()` let a trail continue a chain across a restart. A sink
+  with one writer by construction that never restarts into an existing log offers neither.
+- **A sink that several writers share keeps one chain, in one of two ways.** A record reaches
+  `write` already chained: it names its sequence number and carries the hash of the record
+  before it. Two writers that each remember their own tail therefore fork the chain, every
+  record genuine and verification reporting tampering. A shared sink prevents that by one of
+  these, and must also report a tail that reflects what the other writers wrote:
+  - **It can be held.** The sink offers `exclusive()`, a context manager. The trail enters it,
+    reads the tail, chains the record and writes it before leaving, so no other writer comes
+    between the read and the write. This is what a file with a lock beside it and a database
+    transaction give: `jsonl://` and `sqlite://` work this way.
+  - **It refuses a taken position.** The sink has nothing to hold, and instead makes the
+    write conditional: a record for a sequence number the log already has is not written,
+    and `write` raises `AuditConflict`. The trail then reads the tail again, chains the same
+    record on it and writes again, up to sixteen times with a few milliseconds between
+    attempts. This is what a store with a write-if-absent gives: `s3://` works this way.
+    `AuditConflict` is an `AuditUnavailable`, so a caller that does not know it reads a
+    failed write; raise it only when nothing was written.
+
+  The conformance kit checks the outcome and not the mechanism: given two handles on one
+  log, two trails must end up with one chain that verifies, by either means. A sink that
+  shares its log and does neither fails those checks.
 - **Policy sources own their provenance.** `PolicyBundle.from_text` builds the annotation
   index; set each entry's `origin` to something an auditor can resolve — a file path, an S3
   version id, a git commit. It also parses any
@@ -668,9 +772,12 @@ behind one in-process lock, pass the checks and prove nothing about two processe
 reported as not applicable.
 
 **Optional capabilities are checked where the backend offers them.** `close()` on any kind,
-`all_grants()` on a grant store, and on a sink its tail (`tail_hash()` with `tail_sequence()`)
-and `exclusive()`. A backend without one is not asked about it, and the report lists the ones
-that were found, so a capability you meant to offer and misspelled shows up as missing.
+`all_grants()` on a grant store, and on a sink its tail (`tail_hash()` with
+`tail_sequence()`). A backend without one is not asked about it, and the report lists the
+ones that were found, so a capability you meant to offer and misspelled shows up as missing.
+The report also says whether a sink offers `exclusive()`. No check asks for it by name: a
+sink that reports its tail and is given a `peer` is checked for one chain between two
+writers, which it may keep by being held or by refusing a taken position.
 
 The checks read the clock. A counter store may drop a window once it has ended and a grant
 store judges an expiry against the current time, so the windows the kit charges and the
@@ -759,6 +866,6 @@ a record always does.
 | `new-trail-continues-the-chain` | A second `AuditTrail` built over a sink that reports its tail continues the chain where the log ends. | if it reports its tail |
 | `peer-reads-what-was-written` | A record written through one handle is read back, unaltered and in order, through another handle on the same log. | with `peer` |
 | `peer-trail-continues-the-chain` | A trail over a second handle, opened after the first has written, continues the same chain. | with `peer`, if it reports its tail |
-| `peers-interleave-into-one-chain` | Two trails over two handles on a sink that offers `exclusive()` interleave their records into one chain that verifies. | with `peer`, if it offers `exclusive()` |
-| `concurrent-peers-share-one-chain` | Trails writing at once from several threads, through two handles on a sink that offers `exclusive()`, produce one chain with every record in it. | with `peer`, if it offers `exclusive()` |
+| `peers-interleave-into-one-chain` | Two trails over two handles, writing in turn, interleave their records into one chain that verifies, whether the sink is held with `exclusive()` or refuses a taken position with `AuditConflict`. | with `peer`, if it reports its tail |
+| `concurrent-peers-share-one-chain` | Trails writing at once from several threads, through two handles, produce one chain with every record in it, by either of those two means. | with `peer`, if it reports its tail |
 | `close-is-idempotent` | A backend that offers `close()` can be closed twice. | if it offers `close()` |
