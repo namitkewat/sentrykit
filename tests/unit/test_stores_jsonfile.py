@@ -400,23 +400,6 @@ def test_the_listing_sees_a_grant_another_process_made(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_a_write_through_one_store_is_visible_to_a_read_through_another(
-    tmp_path: Path,
-) -> None:
-    """Two objects over one path stand in for two processes; neither calls ``reload``."""
-    path = _grants(tmp_path)
-    writer = JsonFileGrantStore(path)
-    reader = JsonFileGrantStore(path)
-    assert reader.get_principal("alice", now=TUESDAY) is None
-
-    writer.grant(_role(), now=MONDAY)
-
-    principal = reader.get_principal("alice", now=TUESDAY)
-    assert principal is not None
-    assert principal.roles == ("support",)
-
-
-@pytest.mark.unit
 def test_a_revocation_through_one_store_is_visible_to_a_read_through_another(
     tmp_path: Path,
 ) -> None:
@@ -704,11 +687,6 @@ def test_a_closed_store_refuses_a_write_rather_than_dropping_it(tmp_path: Path) 
 
 
 # --- wiring ------------------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_the_store_satisfies_the_grant_store_contract(tmp_path: Path) -> None:
-    assert isinstance(JsonFileGrantStore(_grants(tmp_path)), GrantStore)
 
 
 @pytest.mark.unit

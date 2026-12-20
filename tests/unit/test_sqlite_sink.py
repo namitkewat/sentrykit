@@ -695,13 +695,6 @@ def test_a_database_file_that_has_gone_reads_as_an_empty_log_and_is_not_recreate
     assert not log.exists()
 
 
-def test_closing_twice_is_harmless(tmp_path: Path) -> None:
-    sink = SqliteAuditSink(tmp_path / "audit.db")
-
-    sink.close()
-    sink.close()
-
-
 def test_a_sink_built_before_a_fork_refuses_to_write_after_it(
     tmp_path: Path, make_record: RecordFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -920,12 +913,6 @@ def test_an_empty_log_reads_back_as_nothing_and_verifies(tmp_path: Path) -> None
 
 
 # --- resuming ------------------------------------------------------------------------------
-
-
-def test_the_tail_of_an_empty_log_is_the_genesis_hash(tmp_path: Path) -> None:
-    with SqliteAuditSink(tmp_path / "audit.db") as sink:
-        assert sink.tail_hash() == GENESIS_HASH
-        assert sink.tail_sequence() == -1
 
 
 def test_the_tail_survives_a_close_and_reopen(

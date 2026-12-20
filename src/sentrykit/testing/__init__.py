@@ -30,6 +30,9 @@ of the same name is asked about through :func:`explain` instead.
 
 Nothing here depends on a test framework. The helpers raise :class:`AssertionError`, which
 pytest and unittest both report as a failure.
+
+A backend of your own — a grant store, an audit sink, a counter store — is tested against the
+contract of its kind, which :mod:`sentrykit.testing.conformance` holds as named checks.
 """
 
 from __future__ import annotations

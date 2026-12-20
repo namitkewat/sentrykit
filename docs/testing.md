@@ -331,6 +331,14 @@ allowed: Action::"refunds.issue" on Resource::"refunds.issue"
 Build a fresh `InMemoryCounterStore` for each test, or call its `reset()` between two cases,
 so one test's spending is not another's starting point.
 
+## Testing a backend of your own
+
+Everything above tests a policy. A grant store, an audit sink or a counter store you wrote
+yourself is tested against the contract of its kind instead: `sentrykit.testing.conformance`
+holds each obligation as a named check, the same checks the shipped backends are held to.
+[The conformance kit](plugins.md#the-conformance-kit) shows how to run them and lists what
+each kind owes.
+
 ## What the helpers ask of your test runner
 
 Nothing. They raise `AssertionError` and import no test framework, so pytest and unittest both

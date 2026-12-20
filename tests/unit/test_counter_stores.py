@@ -1,15 +1,18 @@
-"""The two counter stores that ship, held to the one contract.
+"""The two counter stores that ship: what each does beyond the contract every one owes.
 
 A counter store keeps one number per budget, per subject, per window, and owes exactly one
 thing: a charge reads, compares and writes as a single step, so that two callers racing for
-the last unit of a budget are not both told it was theirs. The first half of this file asks
-both backends the same questions. The second is the reason the SQLite one exists: several
-threads and several *processes* charge one database, against a limit of ``M``, and exactly
-``M`` charges are applied.
+the last unit of a budget are not both told it was theirs. That contract is stated once, in
+``sentrykit.testing.conformance``, and both stores are held to it in
+``test_conformance_builtin.py`` — all-or-nothing charges, exact sums, counters kept apart,
+threads racing for a limit.
 
-The in-memory store is asked the thread question too, and not the process one. It counts
-inside one process by construction, which is what its documentation says and what the last
-test here shows.
+What is here is the rest. The first part asks both stores about behaviour they share and the
+contract leaves open: what happens to a window once it has ended, two lines against one
+counter, a clock with no timezone. The second is the reason the SQLite one exists: several
+*processes* charge one database, against a limit of ``M``, and exactly ``M`` charges are
+applied. The in-memory store is not asked that. It counts inside one process by
+construction, which is what its documentation says and what a test here shows.
 """
 
 from __future__ import annotations
@@ -18,7 +21,6 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
-import threading
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -81,44 +83,12 @@ def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[CounterSto
         yield opened
 
 
-# --- the contract, asked of both ----------------------------------------------------------
+# --- what both stores do, beyond the contract ---------------------------------------------
 
 
 def test_each_store_satisfies_the_protocol(store: CounterStore) -> None:
     assert isinstance(store, CounterStore)
     assert store.name in ("memory", "sqlite")
-
-
-def test_a_window_nothing_was_spent_in_reads_as_zero(store: CounterStore) -> None:
-    assert store.usage([line(), line(key="other")]) == (Decimal(0), Decimal(0))
-
-
-def test_a_charge_that_fits_is_applied_and_reports_the_usage_after_it(
-    store: CounterStore,
-) -> None:
-    assert store.charge([line(4)], now=NOON) == ChargeResult(True, (Decimal(4),))
-    assert store.charge([line(6)], now=NOON) == ChargeResult(True, (Decimal(10),))
-    assert store.usage([line()]) == (Decimal(10),)
-
-
-def test_a_charge_that_does_not_fit_is_refused_and_reports_the_usage_as_it_stood(
-    store: CounterStore,
-) -> None:
-    store.charge([line(7)], now=NOON)
-
-    assert store.charge([line(4)], now=NOON) == ChargeResult(False, (Decimal(7),))
-    assert store.usage([line()]) == (Decimal(7),)
-
-
-def test_several_budgets_are_charged_together_or_not_at_all(store: CounterStore) -> None:
-    roomy = line(5, key="roomy", limit=100)
-    tight = line(5, key="tight", limit=8)
-
-    assert store.charge([roomy, tight], now=NOON).charged
-    refused = store.charge([roomy, tight], now=NOON)
-
-    assert refused == ChargeResult(False, (Decimal(5), Decimal(5)))
-    assert store.usage([roomy, tight]) == (Decimal(5), Decimal(5)), "the roomy one was not spent"
 
 
 def test_the_order_of_the_lines_does_not_decide_what_is_spent(store: CounterStore) -> None:
@@ -136,32 +106,6 @@ def test_two_lines_against_one_counter_add_up(store: CounterStore) -> None:
     assert store.charge([line(5), line(5)], now=NOON) == ChargeResult(
         True, (Decimal(10), Decimal(10))
     )
-
-
-def test_counters_are_kept_apart_by_budget_subject_and_window(store: CounterStore) -> None:
-    alice = line(10)
-    bob = line(10, subject='User::"bob"')
-    other = line(10, key="other")
-    tomorrow = line(10, start=TODAY + DAY)
-
-    for each in (alice, bob, other, tomorrow):
-        assert store.charge([each], now=NOON).charged
-    for each in (alice, bob, other, tomorrow):
-        assert not store.charge([each], now=NOON).charged
-
-
-def test_a_sum_of_decimals_is_exact_at_the_limit(store: CounterStore) -> None:
-    for _ in range(3):
-        assert store.charge([line("0.1", limit="0.3")], now=NOON).charged
-
-    assert store.usage([line(limit="0.3")]) == (Decimal("0.3"),)
-    assert not store.charge([line("0.0000001", limit="0.3")], now=NOON).charged
-
-
-def test_a_charge_of_nothing_is_applied_and_changes_nothing(store: CounterStore) -> None:
-    store.charge([line(10)], now=NOON)
-
-    assert store.charge([line(0)], now=NOON) == ChargeResult(True, (Decimal(10),))
 
 
 def test_a_window_that_has_ended_is_dropped_when_a_later_charge_is_applied(
@@ -193,27 +137,6 @@ def test_a_naive_clock_is_read_as_utc(store: CounterStore) -> None:
     store.charge([line(1)], now=NOON.replace(tzinfo=None))
 
     assert store.usage([line(start=TODAY - DAY)]) == (Decimal(0),)
-
-
-def test_many_threads_charging_a_limit_of_m_apply_exactly_m(store: CounterStore) -> None:
-    limit, threads, each = 25, 8, 10
-    applied: list[bool] = []
-    barrier = threading.Barrier(threads)
-
-    def work() -> None:
-        barrier.wait()
-        for _ in range(each):
-            applied.append(store.charge([line(1, limit=limit)], now=NOON).charged)
-
-    workers = [threading.Thread(target=work) for _ in range(threads)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
-
-    assert len(applied) == threads * each
-    assert applied.count(True) == limit
-    assert store.usage([line(limit=limit)]) == (Decimal(limit),)
 
 
 # --- the in-memory store ------------------------------------------------------------------
@@ -270,15 +193,6 @@ def test_a_charge_survives_closing_and_reopening_the_database(tmp_path: Path) ->
     with SqliteCounterStore(path) as second:
         assert second.usage([line()]) == (Decimal(7),)
         assert not second.charge([line(4)], now=NOON).charged
-
-
-def test_two_stores_over_one_database_share_one_count(tmp_path: Path) -> None:
-    path = tmp_path / "counters.db"
-    with SqliteCounterStore(path) as first, SqliteCounterStore(path) as second:
-        assert first.charge([line(6)], now=NOON).charged
-        assert second.charge([line(4)], now=NOON).charged
-        assert not first.charge([line(1)], now=NOON).charged
-        assert second.usage([line()]) == (Decimal(10),)
 
 
 def test_usage_is_stored_as_the_digits_that_were_summed(tmp_path: Path) -> None:
