@@ -58,6 +58,11 @@ scattered across `if` statements. That is Cedar's strength and sentrykit inherit
 foundation the argument layer stands on, rather than the thing that distinguishes sentrykit
 from the engine underneath (ADR-008, amended).
 
+**Budgets are an optional layer, not the headline.** A permit may state a budget (`@budget`),
+counted in a counter store — a fifth plugin kind. It is the one capability that keeps state
+between requests: off unless a policy declares it, free when off, and it does not grow in the
+core. A host that needs more supplies its own `CounterStore` (ADR-063, ADR-064).
+
 Positioning we are committed to: **self-hosted, framework-agnostic (web *and* agents),
 Cedar-based, audit-first, one decorator.** We are not a content filter and not an output
 validator. We refuse the *side effect* before it happens. Where a comparison genuinely helps
@@ -95,6 +100,11 @@ above that answer. No comparison tables, no scorecards, no "unlike".
    (tokenization) never live in the audit store.
 7. **Typed and documented.** Public API is fully type-annotated (mypy strict) and carries
    docstrings. No `Any` on public signatures without justification.
+8. **The core ships Protocols and in-process backends only.** A backend that needs a network
+   service or a cloud SDK lives behind an extra or in a separate distribution, registered
+   through the same entry points; sample code for one may live under `examples/`. A capability
+   that needs state between requests is an optional layer: off unless declared, and it needs a
+   stated reason to be in the core at all (ADR-064).
 
 ---
 
@@ -208,7 +218,7 @@ dev-docs/                     ← internal: architecture, decisions, standards, 
 docs/                         ← user docs (Sphinx + MyST → HTML, PDF, llms.txt, llms-full.txt)
 brand/                        ← social-preview cards + the palette (dev-only, `pixi run -e art brand`)
 src/sentrykit/                ← the library (core has NO framework imports)
-  stores/                     ← PolicySource / GrantStore / AuditSink + reference impls
+  stores/                     ← PolicySource / GrantStore / AuditSink / CounterStore + reference impls
   policy/pack/                ← shipped Cedar policy pack + schema (data)
   integrations/               ← fastapi, flask, mcp, pydantic_ai (behind extras)
 tests/{unit,integration,scenarios}/

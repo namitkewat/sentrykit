@@ -1,6 +1,6 @@
 # Implementation plan
 
-Five phases, each self-contained and shippable. Every phase is executed with the loop from
+Six phases, each self-contained and shippable. Every phase is executed with the loop from
 `CLAUDE.md` §4 (research → build → test → review → fix & document → repeat 2–3×) and
 decomposed into sub-agent workstreams per `CLAUDE.md` §5. Do not start a phase before the
 prior phase's acceptance criteria pass and `pixi run check` is green.
@@ -302,6 +302,66 @@ generator produces the expected aggregates over a seeded audit log.
 
 **Acceptance.** `pixi run -e all check` green; all four example apps demonstrate the full
 flow; `sentrykit audit-report` emits a document; `pixi run build` succeeds.
+
+---
+
+## Phase 6 — CLI constraint grants, a conformance kit, the first remote backend — **planned**
+
+Decided 2026-12-20. The rule it follows is ADR-064: the core ships Protocols and in-process
+backends, a backend that needs a network service lives outside the core, and a capability
+that needs state between requests is an optional layer. **One release carries all of it.**
+The workstreams are listed in the order they are built; C comes before D and E because both
+are held to it.
+
+**Goal.** sentrykit runs on a function runtime — many instances that share no disk — as well
+as on a long-lived server, without the core gaining a network dependency; and a host that
+brings its own backend can prove it correct with the tests the built-ins pass.
+
+**Deliverables.**
+- **A. The rule, written down.** ADR-064, and `CLAUDE.md` §1, §2 (rule 8) and §7.
+- **B. `cli.py` — constraint grants.** `sentrykit grant` can write a per-(principal, action)
+  argument constraint, which today only Python can. The store already refuses a constraint
+  no value could satisfy; with `--app MODULE` the command also refuses, at the write, an
+  argument name the protected callable does not have. That closes what ADR-061 left open:
+  `policy validate --grants` no longer has to be run again after provisioning to catch a
+  misspelled argument.
+- **C. `sentrykit.testing` — a conformance kit.** The assertions the built-in backends are
+  held to, importable by a host, for `GrantStore`, `AuditSink` and `CounterStore`: one atomic
+  all-or-nothing charge, the tail and order of the chain, what a revoked or expired grant
+  must not return. The built-in backends are tested through the kit, so there is one copy.
+- **D. `examples/` — a DynamoDB counter store, as sample code.** Not under `src/`, no entry
+  point, no compatibility promise, its SDK a dependency of the examples' environment only.
+  It passes the kit against an emulator and its README says it is a sample.
+- **E. A reference remote backend for grants and audit, on object storage.** Outside the
+  core, behind an extra. The research step of this workstream settles ADR-058's open
+  choices first — how the chain is ordered, an extra or a separate distribution, whether a
+  sink declares its delivery guarantee, how stale a grant may be — and records them as a
+  decision before any code. Working assumption, to be confirmed there: S3 first, with the
+  same design carried to Azure Blob Storage and Google Cloud Storage afterwards.
+- **Docs.** The deployment page's row for instances that share no disk names the backend
+  instead of "a store you supply"; a recipe for production audit volume — `audit_scope`
+  `"exceptions"` process-wide, with `override_action(..., audit_scope="all")` for the
+  actions that must always be recorded; the plugins page gains the kit.
+
+**Sub-agent split.** (a) B — CLI, tests, docs; (b) C — the kit and the refit of the built-in
+store tests onto it. Then, once C is merged into the working tree: (c) D; (d) E.
+
+**Tests.** Every built-in backend through the kit. The DynamoDB sample and the remote
+backend through the kit against an emulator. A scenario with two governors that share
+nothing but the remote backend: a grant written through one is seen by the other, a
+revocation likewise, and the audit records of both verify as one chain. A scenario for B: a
+misspelled argument is refused at `sentrykit grant --app`, and the same grant without
+`--app` is caught by `policy validate --grants`.
+
+**Acceptance.** `pixi run check` green in every environment, including the one that carries
+the new extra; `pixi run docs` clean; `pixi run release-check` installs the wheel with the
+new extra; the documentation says the remote backend and the sample were verified against
+an emulator, and that a run against a real account is the maintainer's to make.
+
+**Not in this phase.** Per-principal budgets as grant data, a sliding window, a refund
+(ADR-064). A generic middleware or hook framework: budgets are the only example of the
+pattern, and one example is not enough to shape one. Backends for Azure and GCP. A
+PostgreSQL sample.
 
 ---
 
