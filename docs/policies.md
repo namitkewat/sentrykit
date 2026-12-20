@@ -343,9 +343,11 @@ are `unbound_grant_arguments` and `grant_warnings`, beside `grant_store` and
 What the check does not do:
 
 - **It reads the store as it is at that moment.** A grant made a minute later is not covered
-  until the command runs again. Constraint grants are written by your own code, through
-  `store.grant(...)`, so run the check after the step that writes them as well as in the
-  build.
+  until the command runs again. A constraint grant made with
+  [`sentrykit grant --constraint ... --app`](#granting-a-constraint) is compared at the write,
+  by this same rule, so it is not one this check will report. One made without `--app`, or
+  by your own code through `store.grant(...)`, is compared by nobody until this command
+  runs, so run the check after the step that writes them as well as in the build.
 - **It needs a store that can list its grants.** The shipped stores can. One that cannot
   fails the command by name rather than passing as though it held nothing; see
   [What a backend can rely on](plugins.md#what-a-backend-can-rely-on).
@@ -1092,9 +1094,12 @@ store.grant(
 ```
 
 What the store cannot check is the argument's *name*. It holds grants and knows nothing about
-signatures, so a grant on `regoin` is stored and bounds nothing.
-`sentrykit policy validate --app ... --grants` compares the names with your callables; see
-[What is checked, and when](#what-is-checked-and-when).
+signatures, so a grant on `regoin` is stored and bounds nothing. Two commands compare the name
+with your callables, by one rule. `sentrykit grant --constraint ... --app` writes the same
+grant from the command line and refuses a name no callable accepts before anything is
+written; see [Granting a constraint](#granting-a-constraint).
+`sentrykit policy validate --app ... --grants` reads the grants a store already holds,
+however they were written; see [What is checked, and when](#what-is-checked-and-when).
 
 ## Administering grants
 
@@ -1206,13 +1211,128 @@ An operator who asks for `--role admin` now stores a grant of `oncall`, and the 
 says so. That is the same proposes/decides split as everywhere else in the library, applied
 to the surface that hands out authority.
 
+### Granting a constraint
+
+`--constraint ARGUMENT=JSON` writes a [per-argument grant](#per-argument-grants): a
+constraint on one argument of the action `--action` names, or of every action when
+`--action` is left out.
+
+```bash
+sentrykit grant 'User::"ana"' --constraint 'limit={"maximum": 50, "default": 20}' \
+    --action desk.search --app myservice.api --reason "trial account" \
+    --store jsonfile://./var/grants.json --policy file://./policies \
+    --as 'User::"root"'
+```
+
+```text
+Granted constraint 'limit' to User::"ana".
+  grant id: 1c9e4b7a52d84f06a3b1e8d2c6f0a947
+  action:   desk.search
+  rules:    {"has_default": true, "maximum": 50, "required": false}
+  expires:  never
+  reason:   trial account
+```
+
+`JSON` is one object in `ArgumentConstraint`'s own field names. Those are the rules a
+[ceiling](#argument-ceilings) may set for one argument — `allow`, `deny`, `pattern`,
+`minimum`, `maximum`, `max_length`, `min_items`, `max_items`, `each`, `required` — and the two
+a ceiling may not, `default` and `policy`, which are grant data. `rules` is the constraint as
+the grant record describes it: it says that a default exists and never what it is.
+
+Quoting JSON for a shell is error-prone, and some shells — older PowerShell among them —
+strip the double quotes before the command sees them. So the object can be read from a UTF-8
+file instead, written `ARGUMENT=@PATH`:
+
+```bash
+sentrykit grant 'User::"ana"' --constraint status=@status.json --action desk.search \
+    --store jsonfile://./var/grants.json --policy file://./policies \
+    --as 'User::"root"'
+```
+
+Three things are checked before policy is asked, and a grant that fails one of them opens no
+store, writes no audit record and exits non-zero with one line saying what was wrong:
+
+- **The spelling.** No `=`, no argument name, JSON that does not parse or is not an object, a
+  field named twice, a field a constraint does not have, a value of the wrong type. The
+  message names the field and never repeats the value.
+- **Whether any value could satisfy it** — the check a store runs at the write, made early so
+  that no decision to allow an impossible grant is left on record.
+- **With `--app`, the argument's name.**
+
+`--app` is the option [`policy validate`](#what-is-checked-and-when) takes, spelled the same
+way and repeatable, and it compares the name by the rule `policy validate --app --grants`
+applies to a grant already in a store:
+
+| The grant's action | Compared with | A name nothing there accepts |
+| --- | --- | --- |
+| one action, as a uid or a bare id | the callables protected as that action | refused; when the application protects no callable as that action the grant is made, with a warning that the name was compared with nothing, since one store can serve two applications |
+| `*`, every action | every protected callable | refused |
+
+`**kwargs` and `Injected` are read exactly as they are for a ceiling. A refusal names the
+argument, the action and the parameters the callable does accept:
+
+```text
+sentrykit: --app myservice.api: the grant was not made. For desk.search, the constraint names 'limt', but myservice.api.search_orders (Action::"desk.search") has no parameter of that name, so it bounds nothing (parameters: limit, query, status). The grant store was not touched.
+```
+
+So a grant made with `--app` is one `policy validate --app --grants` passes, for the
+application as it was imported at that moment. What `--app` does not do:
+
+- **It covers the grant being made, and no other.** A grant written without it, or by your
+  own code, is still compared by nobody until `policy validate --app --grants` runs.
+- **It does not follow the application.** A parameter renamed next month leaves the grant
+  naming the old one. That is what the check in the build is for.
+- **It has nothing to compare for a role, a parent or an attribute.** None of them names an
+  argument, so `--app` beside one is accepted and the application is not imported.
+
+The proposal is governed like every other grant. It reaches policy with `context.args.kind`
+equal to `"constraint"`, the argument's name as `context.args.subject`, the action as
+`context.args.action` and the fields that were written as `context.args.constraint`, so a
+policy can say who may grant a constraint at all:
+
+```cedar
+@id("only-stewards-grant-constraints")
+forbid (
+  principal,
+  action == Action::"admin.grant",
+  resource == Resource::"admin.grants"
+) when {
+  context.args.kind == "constraint"
+} unless {
+  principal in Role::"data-steward"
+};
+```
+
+An operator's own constraint on `subject` governs every kind of grant they make, because
+`subject` is a role's name in one and an argument's name in another. The operator above, held
+to `oncall`, who asks for a constraint on `limit` has the name refilled with `oncall`. What is
+stored is what came back, so with `--app` the name is compared a second time once policy has
+answered, and that grant is refused before the store is written. The decision that allowed
+the proposal is on record by then, and it is the only record that refusal leaves.
+
+`sentrykit grants` ends a constraint grant's line with the same description, and
+`sentrykit revoke` withdraws it by id like any other:
+
+```text
+User::"ana" holds 1 grant(s).
+  id=1c9e4b7a52d84f06a3b1e8d2c6f0a947  kind=constraint  subject=limit  value=-  action=desk.search  expires_at=-  revoked_at=-  constraint={"has_default": true, "maximum": 50, "required": false}
+```
+
+With `--json` the command prints `outcome` and the `grant` record, and with `--app` a
+`warnings` list beside them, empty when the name was compared and accepted.
+
+In the audit trail the mutation record carries the constraint as the grant record describes
+it. The decision record carries the proposal as an argument, with the default's value
+redacted and `constraint.default` listed under `masked`.
+
 ### Two records, or one
 
 An allowed mutation writes **two** audit records — the decision that permitted it, then the
 mutation itself — and one that policy refuses writes **one**, the refusal, leaving the store
 untouched. A command run with no operator, or as one the grant store has never heard of, is
 stopped before policy is asked and writes none: there is no principal to make a decision
-about.
+about. A constraint grant refused for its spelling, for being unsatisfiable or for the name
+the operator gave it under `--app` is stopped at the same point and writes none either.
 `sentrykit grants` mutates nothing, is ungoverned, and writes none.
 
 ### Bootstrapping the first operator

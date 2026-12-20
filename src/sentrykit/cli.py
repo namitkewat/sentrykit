@@ -10,6 +10,8 @@ sentrykit policy validate ./policies --app myservice.api
 sentrykit policy validate ./policies --app myservice.api --grants jsonfile://./var/grants.json
 sentrykit grant 'User::"ana"' --role oncall --expires 2026-09-01 \
     --store memory:// --as 'User::"root"'
+sentrykit grant 'User::"ana"' --constraint 'limit={"maximum": 50, "default": 20}' \
+    --action orders.search --app myservice.api --store memory:// --as 'User::"root"'
 sentrykit revoke 4f2c... --reason "shift ended" --store memory:// --as 'User::"root"'
 sentrykit audit-report --from 2026-01-01 --to 2026-12-31 \
     --out audit.md --sink jsonl://./audit.jsonl
@@ -32,9 +34,9 @@ framework-free.
 ``@protect``-ed callable, decided by the same :class:`~sentrykit.engine.Governor` the
 application uses, against ``Action::"admin.grant"`` / ``Action::"admin.revoke"`` on
 ``Resource::"admin.grants"`` — so a policy can say who may administer grants, *and which
-grants they may make*, because the proposed subject and role are ordinary arguments subject to
-ordinary argument filtering. The mutation is then written to the audit sink as its own
-record (architecture §5).
+grants they may make*, because the proposed subject, role and argument constraint are ordinary
+arguments subject to ordinary argument filtering. The mutation is then written to the audit
+sink as its own record (architecture §5).
 
 That means an allowed ``grant`` writes **two** audit records — the decision that permitted it,
 and the mutation that happened — and a refused one writes **one**, the refusal. The scenario
@@ -53,10 +55,13 @@ import os
 import re
 import sys
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, NamedTuple, cast
+
+from pydantic import BaseModel, ValidationError
 
 from sentrykit import __version__
 from sentrykit.audit import AuthzAuditRecord, ChainVerdict, verify_chain
@@ -76,6 +81,7 @@ from sentrykit.decorator import ProtectedMeta, protect, protected_callables, pro
 from sentrykit.engine import install
 from sentrykit.envelope import ENVELOPE_KEY, last_envelope
 from sentrykit.errors import AuditUnavailable, ConfigurationError, SentrykitError
+from sentrykit.masking import Sensitive
 from sentrykit.policy.loader import STARTERS, pack_root, pack_starter
 from sentrykit.registry import build_audit_sink, build_grant_store
 from sentrykit.stores.base import (
@@ -89,7 +95,7 @@ from sentrykit.stores.base import (
 from sentrykit.stores.memory import check_grant
 
 if TYPE_CHECKING:  # pragma: no cover - imported for annotations only
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from sentrykit.engine import Governor
     from sentrykit.stores.base import GrantKind, GrantRecord, GrantStore
@@ -144,9 +150,10 @@ _DATE_ONLY: Final = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 """A bare date, as opposed to a full timestamp. The two are windowed differently."""
 
 _GRANT_COLUMNS: Final = ("id", "kind", "subject", "value", "action", "expires_at", "revoked_at")
-"""Fields ``sentrykit grants`` prints, all of them read off
+"""Fields ``sentrykit grants`` prints for every grant, all of them read off
 :meth:`~sentrykit.stores.base.GrantRecord.as_record` so the listing cannot show anything a
-grant record does not already expose."""
+grant record does not already expose. A constraint grant's line ends with its ``constraint``,
+read off the same rendering."""
 
 
 # --- report model --------------------------------------------------------------------------
@@ -593,6 +600,28 @@ def _tamper_evidence(report: AuditReport) -> list[str]:
 # --- the self-governed admin surface ---------------------------------------------------------
 
 
+class _ProposedConstraint(ArgumentConstraint):
+    """The shape of the argument constraint a grant proposes, with its default marked sensitive.
+
+    :class:`~sentrykit.constraints.ArgumentConstraint` field for field. A grant record
+    describes its constraint and says only *that* a default exists, because a per-principal
+    default is a value -- someone's tenant id -- and not a rule. The decision that permits the
+    grant records the proposal as an argument, and unmarked it would carry that same value
+    into the log in the clear.
+
+    The proposal itself travels as a plain mapping, so that an operator's own grant can match
+    it against a set of permitted mappings and refill it like any other argument. This type
+    stands beside ``dict`` in the parameter's annotation to say where in that mapping the
+    sensitive field is: the audit trail reads a declared type's markers onto a mapping that
+    never became an instance of it. Policy still decides on the real value -- the marker
+    shapes what is written down, not what is evaluated.
+    """
+
+    # Redacted outright rather than by the configured default strategy: a digest needs a key,
+    # and a grant must not become impossible to make because none is configured.
+    default: Annotated[object | None, Sensitive("redact")] = None
+
+
 @protect(action=GRANT_ACTION, resource=ADMIN_RESOURCE)
 def _propose_grant(
     *,
@@ -600,6 +629,7 @@ def _propose_grant(
     kind: str,
     subject: str,
     value: str | None = None,
+    constraint: dict[str, object] | _ProposedConstraint | None = None,
     action: str = WILDCARD_ACTION,
     expires_at: datetime | None = None,
     reason: str | None = None,
@@ -615,9 +645,12 @@ def _propose_grant(
 
     Args:
         principal: Who is to receive the grant, as a Cedar uid or a bare id.
-        kind: ``role``, ``parent`` or ``attribute``.
-        subject: The role name, parent uid or attribute name.
+        kind: ``role``, ``parent``, ``attribute`` or ``constraint``.
+        subject: The role name, parent uid, attribute name or argument name.
         value: The attribute value, for ``kind="attribute"``.
+        constraint: The argument constraint, for ``kind="constraint"``, proposed as a mapping
+            of :class:`~sentrykit.constraints.ArgumentConstraint` fields. A policy reads it as
+            ``context.args.constraint``.
         action: Which action the grant applies to; ``*`` for every action.
         expires_at: When the grant stops applying.
         reason: The justification recorded on the grant and in the audit trail.
@@ -630,6 +663,7 @@ def _propose_grant(
         "kind": kind,
         "subject": subject,
         "value": value,
+        "constraint": constraint,
         "action": action,
         "expires_at": expires_at,
         "reason": reason,
@@ -1045,7 +1079,9 @@ ACCEPTED_SHOWN: Final = 12
 """How many parameter names a finding lists before it says how many more there are."""
 
 
-def _protected_by(applications: Sequence[str]) -> tuple[ProtectedMeta, ...]:
+def _protected_by(
+    applications: Sequence[str], *, against: str = "a ceiling"
+) -> tuple[ProtectedMeta, ...]:
     """Import each named application and return what its callables are protected as.
 
     Importing is what protects a callable, so this needs to know nothing about the framework
@@ -1056,6 +1092,8 @@ def _protected_by(applications: Sequence[str]) -> tuple[ProtectedMeta, ...]:
         applications: ``module`` or ``module:factory``. A factory -- a plain function -- is
             called with no arguments, for an application whose routes are only registered
             when it is built. Any other attribute only has to exist.
+        against: What the signatures are wanted for, as the refusal names it when there are
+            none.
 
     Returns:
         One entry per callable the applications protect, in the order they were protected.
@@ -1098,7 +1136,7 @@ def _protected_by(applications: Sequence[str]) -> tuple[ProtectedMeta, ...]:
     if not metas:
         raise ConfigurationError(
             f"--app {', '.join(applications)}: nothing imported protects a callable, so "
-            "there is no signature to check a ceiling against"
+            f"there is no signature to check {against} against"
         )
     return metas
 
@@ -1378,6 +1416,69 @@ def _reached_by(action: str, metas: Sequence[ProtectedMeta]) -> tuple[bool, list
     return key == WILDCARD_ACTION, reached
 
 
+class _Binding(NamedTuple):
+    """What comparing one constraint's argument with an application found.
+
+    Attributes:
+        scope: How the constraint's action reads in a finding: the action as the grant
+            carries it, or ``every action``.
+        reached: Whether the application protects any callable the constraint applies to. A
+            name compared with nothing is neither right nor wrong.
+        fault: Why the constraint bounds nothing, as a clause a finding completes, or
+            ``None`` when a callable it reaches accepts the argument.
+    """
+
+    scope: str
+    reached: bool
+    fault: str | None
+
+
+def _binding(argument: str, action: str, metas: Sequence[ProtectedMeta]) -> _Binding:
+    """Compare the argument one constraint names with the callables its action reaches.
+
+    The one rule a constraint grant is held to, whether it is read back out of a store by
+    ``policy validate --app --grants`` or is about to be written by ``grant --app``, so the
+    two cannot answer the same question differently.
+
+    A constraint for one action is compared with the callables protected as that action and
+    no others. A constraint for every action is compared with every protected callable, and
+    is at fault only when none of them accepts the name.
+
+    Args:
+        argument: The argument the constraint names.
+        action: The action as the grant carries it: ``*``, a bare id or a full uid.
+        metas: What the application's callables are protected as.
+
+    Returns:
+        What the comparison found. The fault never carries the constraint's rules: an
+        allow-set can enumerate the very values it fences off.
+    """
+    everywhere, candidates = _reached_by(action, metas)
+    scope = "every action" if everywhere else action
+    if not candidates:
+        return _Binding(scope, reached=False, fault=None)
+    if any(_accepts(meta, argument) for meta in candidates):
+        return _Binding(scope, reached=True, fault=None)
+    supplied = [meta for meta in candidates if argument in meta.spec.injected]
+    if supplied:
+        return _Binding(
+            scope,
+            reached=True,
+            fault=(
+                f"the constraint names {argument!r}, which the framework supplies to "
+                f"{supplied[0].spec.name} and no caller proposes, so it bounds nothing"
+            ),
+        )
+    return _Binding(
+        scope,
+        reached=True,
+        fault=(
+            f"the constraint names {argument!r}, but {_lacking(candidates)}, so it bounds "
+            f"nothing (parameters: {_parameters_of(candidates)})"
+        ),
+    )
+
+
 def _unbound_grants(
     grants: Sequence[GrantRecord], metas: Sequence[ProtectedMeta]
 ) -> tuple[list[str], list[str]]:
@@ -1408,30 +1509,63 @@ def _unbound_grants(
     warnings: list[str] = []
     for record in grants:
         spec = record.spec
-        argument = spec.subject
-        everywhere, candidates = _reached_by(spec.action, metas)
-        scope = "every action" if everywhere else spec.action
-        grant = f"grant {record.id} to {spec.principal!s} for {scope}"
-        if not candidates:
+        binding = _binding(spec.subject, spec.action, metas)
+        grant = f"grant {record.id} to {spec.principal!s} for {binding.scope}"
+        if not binding.reached:
             warnings.append(
-                f"{grant} constrains {argument!r}, and no callable in the application is "
+                f"{grant} constrains {spec.subject!r}, and no callable in the application is "
                 "protected as that action"
             )
-            continue
-        if any(_accepts(meta, argument) for meta in candidates):
-            continue
-        supplied = [meta for meta in candidates if argument in meta.spec.injected]
-        if supplied:
-            errors.append(
-                f"{grant}: the constraint names {argument!r}, which the framework supplies "
-                f"to {supplied[0].spec.name} and no caller proposes, so it bounds nothing"
-            )
-            continue
-        errors.append(
-            f"{grant}: the constraint names {argument!r}, but {_lacking(candidates)}, so "
-            f"it bounds nothing (parameters: {_parameters_of(candidates)})"
-        )
+        elif binding.fault is not None:
+            errors.append(f"{grant}: {binding.fault}")
     return errors, warnings
+
+
+def _held_to_application(
+    argument: str,
+    action: str,
+    metas: Sequence[ProtectedMeta],
+    applications: Sequence[str],
+    *,
+    changed: bool = False,
+) -> list[str]:
+    """Refuse a constraint grant whose argument the application's callables do not accept.
+
+    The check ``policy validate --app --grants`` makes over a stored grant, made at the write
+    instead, by the same rule: see :func:`_binding`. What is an error there is a refusal
+    here, and what is a warning there is a warning here, so a grant this command writes is
+    one that command passes.
+
+    Args:
+        argument: The argument the constraint names.
+        action: The action the grant is for, in its stored spelling.
+        metas: What the application's callables are protected as.
+        applications: The ``--app`` values, as a message names them.
+        changed: Whether the name or the action is one policy put in place of the operator's
+            own, which the refusal then says.
+
+    Returns:
+        The warnings: one when no callable in the application is protected as the grant's
+        action, so that the name was compared with nothing, and none otherwise.
+
+    Raises:
+        ConfigurationError: If a callable the grant reaches exists and none accepts the
+            argument.
+    """
+    binding = _binding(argument, action, metas)
+    named = ", ".join(applications)
+    if not binding.reached:
+        return [
+            f"--app {named}: no callable in the application is protected as "
+            f"{binding.scope}, so the argument name {argument!r} was compared with nothing"
+        ]
+    if binding.fault is not None:
+        opening = "Policy changed the proposal, and for" if changed else "For"
+        raise ConfigurationError(
+            f"--app {named}: the grant was not made. {opening} {binding.scope}, "
+            f"{binding.fault}. The grant store was not touched."
+        )
+    return []
 
 
 def _ceiling_error(policies: str) -> str | None:
@@ -1639,6 +1773,13 @@ def _run_grant(args: argparse.Namespace) -> int:
 
     Returns:
         :data:`EXIT_OK` when the grant was made, :data:`EXIT_FAILED` when policy refused it.
+
+    Raises:
+        ConfigurationError: If the grant is misspelled, could never be satisfied, or -- with
+            ``--app`` -- constrains an argument no protected callable it reaches accepts. For
+            the grant as the operator wrote it, all three are raised before policy is asked
+            and before the store is opened; a name policy put in the operator's place is
+            compared once policy has answered, and still before the store is written.
     """
     principal: str = args.principal
     action: str = args.action or WILDCARD_ACTION
@@ -1646,8 +1787,9 @@ def _run_grant(args: argparse.Namespace) -> int:
     reason: str | None = args.reason
     actor_uid: str | None = args.actor
     as_json: bool = args.json
+    applications: list[str] = list(args.app or ())
 
-    kind, subject, value = _grant_target(args)
+    kind, subject, value, constraint = _grant_target(args)
     expires_at = _parse_instant(expires, "--expires")[0] if expires else None
     # One spelling of everything, *before* policy is asked. A rule about who may be granted
     # what is a rule about values, and it must not be answerable by respelling one:
@@ -1663,11 +1805,21 @@ def _run_grant(args: argparse.Namespace) -> int:
             kind=cast("GrantKind", kind),
             subject=subject,
             value=value,
+            constraint=constraint,
             action=action,
             expires_at=expires_at,
             reason=reason,
         )
     )
+    # A constraint names an argument, and only an application says which arguments exist.
+    # Compared here, ahead of the gate, for the reason the check above sits here: a grant
+    # that is going to be refused should be refused before a decision to allow it is on
+    # record. Any other kind of grant names no argument, so the application is not imported.
+    metas: tuple[ProtectedMeta, ...] = ()
+    warnings: list[str] = []
+    if applications and constraint is not None:
+        metas = _protected_by(applications, against="a constraint")
+        warnings = _held_to_application(subject, action, metas, applications)
     governor, store = _install_from(args)
     actor = _resolve_actor(store, actor_uid)
 
@@ -1678,6 +1830,14 @@ def _run_grant(args: argparse.Namespace) -> int:
                 kind=kind,
                 subject=subject,
                 value=value,
+                # As plain JSON, the way any caller proposes an argument. Only the fields
+                # that were written: a default that was never set must not come back as one
+                # that was set to nothing.
+                constraint=(
+                    None
+                    if constraint is None
+                    else constraint.model_dump(mode="json", exclude_unset=True)
+                ),
                 action=action,
                 expires_at=expires_at,
                 reason=reason,
@@ -1693,11 +1853,20 @@ def _run_grant(args: argparse.Namespace) -> int:
         kind=cast("GrantKind", processed["kind"]),
         subject=str(processed["subject"]),
         value=processed["value"],
+        constraint=_granted_constraint(processed["constraint"], str(processed["subject"])),
         action=str(processed["action"]),
         granted_by=str(actor.uid),
         expires_at=cast("datetime | None", processed["expires_at"]),
         reason=cast("str | None", processed["reason"]),
     )
+    if metas and spec.kind == "constraint" and (spec.subject, spec.action) != (subject, action):
+        # Policy refilled the argument's name or the action, so the constraint that would be
+        # stored is not the one that was compared. It is held to the same rule before it is.
+        warnings = _held_to_application(
+            spec.subject, action_key(spec.action), metas, applications, changed=True
+        )
+    for warning in warnings:
+        print(f"sentrykit: warning: {warning}", file=sys.stderr)
     record = store.grant(spec)
     try:
         _record_mutation(governor, record, actor=actor, outcome="granted", reason=spec.reason)
@@ -1725,49 +1894,230 @@ def _run_grant(args: argparse.Namespace) -> int:
         return EXIT_FAILED
 
     rendered = record.as_record()
-    _emit(
-        {"outcome": "granted", "grant": rendered},
-        as_json=as_json,
-        lines=[
-            f"Granted {spec.kind} {spec.subject!r} to {spec.principal}.",
-            f"  grant id: {record.id}",
-            f"  expires:  {rendered['expires_at'] or 'never'}",
-            f"  reason:   {rendered['reason'] or 'none given'}",
-        ],
-    )
+    lines = [
+        f"Granted {spec.kind} {spec.subject!r} to {spec.principal}.",
+        f"  grant id: {record.id}",
+    ]
+    if "constraint" in rendered:
+        # The rules as the grant record describes them, which says that a default exists
+        # and not what it is.
+        scope = "every action" if spec.action == WILDCARD_ACTION else spec.action
+        lines += [f"  action:   {scope}", f"  rules:    {_rules(rendered['constraint'])}"]
+    lines += [
+        f"  expires:  {rendered['expires_at'] or 'never'}",
+        f"  reason:   {rendered['reason'] or 'none given'}",
+    ]
+    payload: dict[str, object] = {"outcome": "granted", "grant": rendered}
+    if applications:
+        # Present only with --app, so the document a run without it prints is unchanged.
+        payload["warnings"] = warnings
+    _emit(payload, as_json=as_json, lines=lines)
     return EXIT_OK
 
 
-def _grant_target(args: argparse.Namespace) -> tuple[str, str, str | None]:
-    """Read the mutually exclusive ``--role``/``--parent``/``--attribute`` triple.
+def _rules(described: object) -> str:
+    """Render a described constraint on one line, in a stable order."""
+    return json.dumps(described, sort_keys=True, default=str)
+
+
+def _grant_target(
+    args: argparse.Namespace,
+) -> tuple[str, str, str | None, ArgumentConstraint | None]:
+    """Read the mutually exclusive ``--role``/``--parent``/``--attribute``/``--constraint``.
 
     Args:
         args: The parsed ``grant`` arguments.
 
     Returns:
-        The grant kind, its subject, and the attribute value where there is one.
+        The grant kind, its subject, the attribute value where there is one, and the
+        argument constraint where there is one.
 
     Raises:
-        ConfigurationError: If ``--attribute`` is not spelled ``key=value``.
+        ConfigurationError: If ``--attribute`` is not spelled ``key=value``, or
+            ``--constraint`` is not an argument name and a JSON object of constraint fields.
     """
     role: str | None = args.role
     parent: str | None = args.parent
     attribute: str | None = args.attribute
+    declared: str | None = args.constraint
     if role:
         # ``--role 'Role::"admin"'`` names the role ``admin``; a uid of any other type is
         # not a role name and is left for the store to refuse.
         named = _as_uid(role)
-        return "role", named.id if named is not None and named.type == "Role" else role, None
+        return (
+            "role",
+            named.id if named is not None and named.type == "Role" else role,
+            None,
+            None,
+        )
     if parent:
         edge = EntityRef.parse(parent)
         # A parent edge to a role *is* a role grant, and has to reach policy as one.
         if edge.type == "Role":
-            return "role", edge.id, None
-        return "parent", str(edge), None
+            return "role", edge.id, None, None
+        return "parent", str(edge), None, None
+    if declared is not None:
+        argument, constraint = _constraint_target(declared)
+        return "constraint", argument, None, constraint
     name, separator, value = (attribute or "").partition("=")
     if not separator or not name.strip():
         raise ConfigurationError(f"--attribute {attribute!r} is not spelled key=value")
-    return "attribute", name.strip(), value
+    return "attribute", name.strip(), value, None
+
+
+CONSTRAINT_FILE_PREFIX: Final = "@"
+"""What marks the JSON half of ``--constraint`` as a path to read rather than as JSON.
+
+No JSON document begins with it, so the two cannot be confused.
+"""
+
+
+def _constraint_target(declared: str) -> tuple[str, ArgumentConstraint]:
+    """Read ``--constraint ARGUMENT=JSON`` into an argument name and its constraint.
+
+    ``JSON`` is one object in :class:`~sentrykit.constraints.ArgumentConstraint`'s own field
+    names -- the vocabulary a ``@constraints`` ceiling uses for one argument, and ``default``
+    and ``policy`` besides, which are grant data. Written ``@PATH`` it is read from that file
+    instead: a shell's quoting rules and JSON's are a poor match, and a file has neither.
+
+    Args:
+        declared: The option's value, as typed.
+
+    Returns:
+        The argument name and the constraint.
+
+    Raises:
+        ConfigurationError: If the value has no ``=`` or no name before it, the file cannot
+            be read, the JSON does not parse, is not an object or names a field twice, or a
+            field is unknown or carries a value of the wrong type.
+    """
+    name, separator, text = declared.partition("=")
+    argument = name.strip()
+    if not separator or not argument:
+        # What was typed is not repeated: with no ``=`` to split on, all of it may be the
+        # constraint, and a constraint can list the very values it fences off.
+        missing = "has no '='" if not separator else "names no argument before the '='"
+        raise ConfigurationError(
+            f"--constraint {missing}; it is spelled ARGUMENT=JSON, for example "
+            'limit={"maximum": 50}'
+        )
+    flag = f"--constraint for argument {argument!r}"
+    text = text.strip()
+    from_file = text.startswith(CONSTRAINT_FILE_PREFIX)
+    if from_file:
+        path = text[len(CONSTRAINT_FILE_PREFIX) :]
+        if not path:
+            raise ConfigurationError(f"{flag} names no file after {CONSTRAINT_FILE_PREFIX}")
+        try:
+            # ``utf-8-sig`` reads plain UTF-8 and also drops the byte-order mark some editors
+            # and shells write in front of it, which is not part of the document.
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigurationError(f"{flag} cannot read {path!r}: {exc}") from exc
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        # JSON allows a key twice and a parser keeps the last, which would store
+        # ``{"maximum": 50, "maximum": 999999999}`` as the larger number.
+        keys = [key for key, _ in pairs]
+        repeated = sorted({key for key in keys if keys.count(key) > 1})
+        if repeated:
+            raise ConfigurationError(
+                f"{flag} names {', '.join(map(repr, repeated))} more than once"
+            )
+        return dict(pairs)
+
+    def constant(spelling: str) -> object:
+        # Python's parser reads these three; JSON has no such values, and a bound that is
+        # not a number is not a bound.
+        raise ConfigurationError(f"{flag} is not valid JSON: {spelling} is not a JSON value")
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=unique, parse_constant=constant)
+    except json.JSONDecodeError as exc:
+        # Typed inline, the likeliest cause is a shell that took the double quotes for its
+        # own. A file has no shell in the way, so the advice would be noise there.
+        advice = (
+            ""
+            if from_file
+            else (
+                ". If the shell removed the quotes, write the object to a file and pass "
+                f"{argument}={CONSTRAINT_FILE_PREFIX}PATH"
+            )
+        )
+        raise ConfigurationError(f"{flag} is not valid JSON: {exc}{advice}") from exc
+    if not isinstance(parsed, dict):
+        raise ConfigurationError(
+            f'{flag} is not a JSON object of constraint fields, for example {{"maximum": 50}}'
+        )
+    return argument, _as_constraint(parsed, flag)
+
+
+def _as_constraint(fields: Mapping[str, object], origin: str) -> ArgumentConstraint:
+    """Build a constraint from its fields, saying which one is wrong when one is.
+
+    The model is the parser: it refuses a field it does not have and a value of the wrong
+    type, so the names and types accepted here are the ones a constraint has and cannot drift
+    from them. Whether the constraint could ever be *satisfied* is not asked here; that is
+    :func:`~sentrykit.stores.memory.check_grant`, which every grant goes through.
+
+    Args:
+        fields: The constraint's fields by name.
+        origin: Where the fields came from, as the refusal names it.
+
+    Returns:
+        The constraint.
+
+    Raises:
+        ConfigurationError: If a field is unknown or carries a value of the wrong type. The
+            message names the field and never repeats the value.
+    """
+    try:
+        return ArgumentConstraint.model_validate(dict(fields))
+    except ValidationError as exc:
+        first = exc.errors(include_input=False, include_url=False)[0]
+        where = ".".join(str(part) for part in first["loc"])
+        if first["type"] == "extra_forbidden":
+            raise ConfigurationError(
+                f"{origin} sets {where!r}, which is not a constraint field; the fields are "
+                f"{', '.join(ArgumentConstraint.model_fields)}"
+            ) from exc
+        # The model keeps a list of values as a tuple; whoever wrote the JSON wrote an array.
+        expected = str(first["msg"]).replace("a valid tuple", "an array")
+        raise ConfigurationError(
+            f"{origin} sets {where!r} to a value of the wrong type: {expected}"
+        ) from exc
+
+
+def _granted_constraint(processed: object, argument: str) -> ArgumentConstraint | None:
+    """Read the constraint that came back from the admin decision.
+
+    Rebuilt from the fields that were set, so the stored constraint is a plain
+    :class:`~sentrykit.constraints.ArgumentConstraint` whether policy left the proposal as it
+    was or an operator's own grant put a default in its place, and so a default that was
+    never set does not come back as one that was set to nothing.
+
+    Args:
+        processed: The ``constraint`` argument as the decision returned it.
+        argument: The argument it constrains, for the refusal.
+
+    Returns:
+        The constraint, or ``None`` when the grant carries none.
+
+    Raises:
+        ConfigurationError: If what came back is not a constraint.
+    """
+    if processed is None:
+        return None
+    origin = f"the constraint policy returned for argument {argument!r}"
+    if isinstance(processed, Mapping):
+        return _as_constraint({str(name): value for name, value in processed.items()}, origin)
+    # The parameter's annotation admits the model beside the mapping, so both are read; the
+    # command itself proposes a mapping, and a mapping is what comes back.
+    if isinstance(processed, BaseModel):  # pragma: no cover - see the comment above
+        return _as_constraint(processed.model_dump(exclude_unset=True), origin)
+    raise ConfigurationError(  # pragma: no cover - the argument model admits nothing else
+        f"{origin} is not a mapping of constraint fields"
+    )
 
 
 def _as_uid(text: str) -> EntityRef | None:
@@ -1901,10 +2251,13 @@ def _run_grants(args: argparse.Namespace) -> int:
         _close(store)
 
     lines = [f"{principal} holds {len(rendered)} grant(s)."]
-    lines += [
-        "  " + "  ".join(f"{column}={entry.get(column) or '-'}" for column in _GRANT_COLUMNS)
-        for entry in rendered
-    ]
+    for entry in rendered:
+        line = "  " + "  ".join(f"{column}={entry.get(column) or '-'}" for column in _GRANT_COLUMNS)
+        if "constraint" in entry:
+            # A constraint grant has no value: what it confers is its rules, and a listing
+            # that left them out would show a restriction without saying what it restricts.
+            line += f"  constraint={_rules(entry['constraint'])}"
+        lines.append(line)
     _emit({"principal": principal, "grants": rendered}, as_json=as_json, lines=lines)
     return EXIT_OK
 
@@ -2075,8 +2428,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Confers a grant. The mutation is itself authorized against "
             f"{GRANT_ACTION} on {ADMIN_RESOURCE}, so a policy decides both who may "
-            "administer grants and which grants they may make; the proposed role, subject "
-            "and expiry are ordinary arguments and are filtered like any others."
+            "administer grants and which grants they may make; the proposed role, subject, "
+            "argument constraint and expiry are ordinary arguments and are filtered like any "
+            "others."
         ),
     )
     grant.add_argument("principal", help="Who receives the grant, e.g. 'User::\"ana\"'.")
@@ -2084,10 +2438,33 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--role", default=None, help="Grant a role.")
     target.add_argument("--parent", default=None, help="Grant a parent edge, e.g. 'Team::\"eu\"'.")
     target.add_argument("--attribute", default=None, metavar="K=V", help="Grant an attribute.")
+    target.add_argument(
+        "--constraint",
+        default=None,
+        metavar="ARGUMENT=JSON",
+        help=(
+            "Grant a constraint on one argument of the action --action names. JSON is one "
+            'object of constraint fields, e.g. limit={"maximum": 50, "default": 20}; '
+            "ARGUMENT=@PATH reads the object from a UTF-8 file instead."
+        ),
+    )
     grant.add_argument(
         "--action",
         default=WILDCARD_ACTION,
         help="Action the grant applies to (default: %(default)s, meaning every action).",
+    )
+    grant.add_argument(
+        "--app",
+        action="append",
+        default=None,
+        metavar="MODULE[:FACTORY]",
+        help=(
+            "With --constraint: import this application and refuse the grant, before policy "
+            "is asked and before anything is written, when no protected callable the action "
+            "reaches accepts ARGUMENT. Repeat for several modules. FACTORY, a function, is "
+            "called with no arguments. A grant of any other kind names no argument, so there "
+            "is nothing to check and the application is not imported."
+        ),
     )
     grant.add_argument(
         "--expires",
