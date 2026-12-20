@@ -21,7 +21,7 @@ from sentrykit.audit import AuthzAuditRecord
 from sentrykit.cedar import CedarDecision, CedarRequest, Entity, EntityRef
 from sentrykit.constraints import ArgumentConstraint
 from sentrykit.context import Principal
-from sentrykit.errors import AuditUnavailable, ConfigurationError
+from sentrykit.errors import AuditConflict, AuditUnavailable, ConfigurationError
 from sentrykit.stores.base import (
     AuditWindow,
     GrantRecord,
@@ -32,6 +32,7 @@ from sentrykit.stores.base import (
     SupportsGrantListing,
 )
 from sentrykit.stores.composite import (
+    AuditErrorPolicy,
     CompositeAuditSink,
     CompositeGrantStore,
     CompositePolicySource,
@@ -124,6 +125,14 @@ class ExplodingSink:
 
     def query(self, window: AuditWindow) -> Iterator[AuthzAuditRecord]:
         return iter(())
+
+
+class TakenSink(ExplodingSink):
+    """A sink that finds another writer's record at every position it is offered."""
+
+    def write(self, record: AuthzAuditRecord) -> None:
+        self.attempts += 1
+        raise AuditConflict(self._name)
 
 
 # --- policy source union -------------------------------------------------------------------
@@ -663,6 +672,47 @@ def test_any_failure_refuses_the_write_under_all_or_nothing(
     assert tuple(primary.records) == (record,)
     assert tuple(tail.records) == (record,)
     assert exploding.attempts == 1
+    assert "replica-store" in str(raised.value.failures)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("policy", ["primary-durable", "all-or-nothing"])
+def test_a_primary_that_refuses_a_taken_position_is_passed_on_before_a_replica_is_written(
+    policy: AuditErrorPolicy,
+    make_record: RecordFactory,
+    chained: ChainBuilder,
+) -> None:
+    primary = TakenSink("bucket")
+    replica = InMemoryAuditSink(name="replica-store")
+    composite = CompositeAuditSink([primary, replica], on_error=policy)
+    record = chained([make_record()])[0]
+
+    # Not wrapped as a failure: the trail has to see the conflict to chain the record again,
+    # and nothing has been written anywhere that would have to be taken back.
+    with pytest.raises(AuditConflict):
+        composite.write(record)
+
+    assert primary.attempts == 1
+    assert tuple(replica.records) == ()
+
+
+@pytest.mark.unit
+def test_a_replica_that_refuses_a_taken_position_is_a_failed_write_like_any_other(
+    make_record: RecordFactory,
+    chained: ChainBuilder,
+) -> None:
+    primary = InMemoryAuditSink(name="primary-store")
+    replica = TakenSink("replica-store")
+    composite = CompositeAuditSink([primary, replica], on_error="all-or-nothing")
+    record = chained([make_record()])[0]
+
+    with pytest.raises(AuditUnavailable) as raised:
+        composite.write(record)
+
+    # The chain lives in the primary, which took the record: chaining it again would write
+    # it there twice.
+    assert not isinstance(raised.value, AuditConflict)
+    assert tuple(primary.records) == (record,)
     assert "replica-store" in str(raised.value.failures)
 
 

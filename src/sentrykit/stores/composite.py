@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from sentrykit.cedar import Entity, EntityRef
 from sentrykit.constraints import ConstraintSet
 from sentrykit.context import Principal, action_key
-from sentrykit.errors import AuditUnavailable, ConfigurationError
+from sentrykit.errors import AuditConflict, AuditUnavailable, ConfigurationError
 from sentrykit.stores.base import (
     AuditSink,
     AuditWindow,
@@ -562,6 +562,14 @@ class CompositeAuditSink:
       append-only storage has nothing to roll back to. The guarantee is "you will be told
       that the copies diverged", not "nothing was written".
 
+    One answer from the first sink is not a failure under either policy. A primary that keeps
+    one chain by refusing a position another writer has taken raises
+    :class:`~sentrykit.errors.AuditConflict`, and since the primary is written first, no
+    member holds the record at that point. The conflict is passed on untouched, so the trail
+    chains the record again on the new tail and every member then receives the record that
+    landed. The same answer from a later member is a failed write like any other, because
+    the chain lives in the first.
+
     Args:
         sinks: The members. The first is the primary under ``primary-durable``.
         on_error: The error policy.
@@ -611,6 +619,8 @@ class CompositeAuditSink:
             record: The record, already masked and already chained.
 
         Raises:
+            AuditConflict: If the first sink found another writer's record at this record's
+                position. No member has been written, and the trail chains the record again.
             AuditUnavailable: Under ``primary-durable`` when the first sink failed, and under
                 ``all-or-nothing`` when any sink did. ``failures`` carries one entry per
                 failed member either way.
@@ -621,6 +631,13 @@ class CompositeAuditSink:
             try:
                 sink.write(record)
             except Exception as exc:
+                if position == 0 and isinstance(exc, AuditConflict):
+                    # Not a write that failed: another writer holds this position, and the
+                    # primary is written first, so no member has the record yet. Wrapped as
+                    # a failure it would refuse a call the trail can still record, and under
+                    # ``all-or-nothing`` it would leave the replicas holding a record the
+                    # primary never took.
+                    raise
                 # A sink is arbitrary backend code -- a socket, a file, a stranger's library.
                 # Anything it raises is a write that did not happen, and the policy below is
                 # what decides whether that refuses the governed call.
