@@ -6,9 +6,9 @@ owe, one named check per obligation. This file is where the shipped backends mee
 obligation it broke.
 
 A check that does not apply to a backend is asserted to be not applicable, never skipped. A
-backend that stopped offering ``exclusive()`` would otherwise turn four failures into four
-quiet skips; here it turns them into four failures, because the check ran when this file says
-it should not have.
+backend that stopped reporting its tail would otherwise turn five failures into five quiet
+skips; here it turns them into five failures, because the checks did not run when this file
+says they should have.
 
 What is specific to one backend — a file's layout, a rotation, a schema, what happens when
 the disk is full — stays in that backend's own test file.

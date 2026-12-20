@@ -29,7 +29,7 @@ from sentrykit.budgets import BudgetCharge, ChargeResult, spend
 from sentrykit.cedar import Entity, EntityRef
 from sentrykit.constraints import ArgumentConstraint, ConstraintSet
 from sentrykit.context import Principal
-from sentrykit.errors import ConfigurationError
+from sentrykit.errors import AuditConflict, ConfigurationError
 from sentrykit.stores.base import AuditWindow, GrantRecord, GrantSpec
 from sentrykit.stores.memory import InMemoryGrantStore
 from sentrykit.testing.conformance import (
@@ -1041,6 +1041,48 @@ class ExcludesOnlyItself(Sink):
         super().write(record)
 
 
+class RefusesATakenPosition(Sink):
+    """An honest sink that cannot be held: it refuses a record whose position is taken.
+
+    The other way several writers keep one chain. Nothing excludes anybody; a record that
+    arrives for a sequence number the log already holds is turned away with ``AuditConflict``
+    and the trail chains it again on the tail this sink then reports.
+    """
+
+    name = "refuses-a-taken-position"
+    exclusive = None  # type: ignore[assignment]
+
+    def write(self, record: AuthzAuditRecord) -> None:
+        with self.log.lock:
+            if record.sequence != len(self.log.records):
+                raise AuditConflict(self.name)
+            self.log.records.append(record)
+
+
+class CoordinatesNothing(Sink):
+    """Reports its tail, shares its log with a peer, and neither holds it nor refuses."""
+
+    exclusive = None  # type: ignore[assignment]
+
+
+class RefusesButReportsOnlyItsOwnTail(RefusesATakenPosition):
+    """Refuses a taken position, and then cannot say where the log ends for anyone else."""
+
+    def __init__(self, shared: Sink | None = None) -> None:
+        super().__init__(shared)
+        self.own = (GENESIS_HASH, -1)
+
+    def write(self, record: AuthzAuditRecord) -> None:
+        super().write(record)
+        self.own = (record.record_hash, record.sequence)
+
+    def tail_hash(self) -> str:
+        return self.own[0]
+
+    def tail_sequence(self) -> int:
+        return self.own[1]
+
+
 class SinkThatClosesOnce(Sink):
     closed = False
 
@@ -1187,6 +1229,20 @@ BROKEN_SINKS: dict[str, tuple[Factory, Peer | None, set[str]]] = {
         },
     ),
     "is-not-shared-with-its-peer": (Sink, apart(Sink), SINK_PEERS),
+    "neither-holds-the-log-nor-refuses-a-taken-position": (
+        CoordinatesNothing,
+        sharing(CoordinatesNothing),
+        {"peers-interleave-into-one-chain", "concurrent-peers-share-one-chain"},
+    ),
+    "refuses-a-taken-position-and-reports-only-its-own-tail": (
+        RefusesButReportsOnlyItsOwnTail,
+        sharing(RefusesButReportsOnlyItsOwnTail),
+        {
+            "peer-trail-continues-the-chain",
+            "peers-interleave-into-one-chain",
+            "concurrent-peers-share-one-chain",
+        },
+    ),
     "excludes-only-itself": (
         ExcludesOnlyItself,
         sharing(ExcludesOnlyItself),
@@ -1214,6 +1270,16 @@ def test_a_broken_sink_fails_the_obligations_it_breaks(fault: str) -> None:
     assert failing(audit_sink_checks(), make, peer) == expected
 
 
+def test_a_sink_that_refuses_a_taken_position_passes_every_check() -> None:
+    # The same obligations, met without a lock: two trails over two handles end up with one
+    # chain because the second record offered for a position is turned away and chained
+    # again, and the kit asks only what the log looks like afterwards.
+    report = check_audit_sink(RefusesATakenPosition, peer=sharing(RefusesATakenPosition))
+
+    assert set(report.passed) == ALL_SINK - {"close-is-idempotent"}
+    assert report.capabilities == ("tail",)
+
+
 def test_every_sink_obligation_is_caught_by_some_broken_sink() -> None:
     caught = set().union(*(expected for _, _, expected in BROKEN_SINKS.values()))
 
@@ -1239,8 +1305,14 @@ def test_a_sink_with_no_tail_and_no_exclusive_block_is_asked_only_what_every_sin
             "the backend does not offer a tail to report (tail_hash() with tail_sequence() "
             "or next_sequence)"
         ),
-        "peers-interleave-into-one-chain": "the backend does not offer exclusive()",
-        "concurrent-peers-share-one-chain": "the backend does not offer exclusive()",
+        "peers-interleave-into-one-chain": (
+            "the backend does not offer a tail to report (tail_hash() with tail_sequence() "
+            "or next_sequence)"
+        ),
+        "concurrent-peers-share-one-chain": (
+            "the backend does not offer a tail to report (tail_hash() with tail_sequence() "
+            "or next_sequence)"
+        ),
         "close-is-idempotent": "the backend does not offer close()",
     }
     assert report.capabilities == ()
@@ -1248,8 +1320,10 @@ def test_a_sink_with_no_tail_and_no_exclusive_block_is_asked_only_what_every_sin
 
 
 def test_a_sink_may_report_the_next_sequence_in_place_of_the_last() -> None:
-    class CountsForward(Sink):
-        tail_sequence = exclusive = None  # type: ignore[assignment]
+    # Shared with a peer, so it has to keep one chain; this one does it by refusing a taken
+    # position, which shows the trail follows that spelling of the tail after a conflict too.
+    class CountsForward(RefusesATakenPosition):
+        tail_sequence = None  # type: ignore[assignment]
 
         @property
         def next_sequence(self) -> int:
@@ -1262,6 +1336,8 @@ def test_a_sink_may_report_the_next_sequence_in_place_of_the_last() -> None:
         "tail-agrees-with-the-log",
         "new-trail-continues-the-chain",
         "peer-trail-continues-the-chain",
+        "peers-interleave-into-one-chain",
+        "concurrent-peers-share-one-chain",
     } <= set(report.passed)
 
 

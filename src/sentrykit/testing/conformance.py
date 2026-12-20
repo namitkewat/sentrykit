@@ -45,9 +45,14 @@ Three things a caller supplies or should know:
   :class:`NotApplicable`, and the run-everything functions list them in
   :attr:`Report.not_applicable`.
 * **An optional capability is checked only where the backend offers it.** A grant store that
-  can list every grant, a sink that reports its tail or can be held exclusively, a backend
-  with a ``close()``: each has checks of its own, which are not applicable to a backend
-  without the capability. :attr:`Report.capabilities` says which were found.
+  can list every grant, a sink that reports its tail, a backend with a ``close()``: each has
+  checks of its own, which are not applicable to a backend without the capability.
+  :attr:`Report.capabilities` says which were found.
+* **A sink that several writers share owes one chain, however it gets there.** Given a
+  ``peer``, a sink that reports its tail is written to by two trails over two handles, and
+  what they wrote must verify as one chain. A sink may keep that by being held, with
+  ``exclusive()``, or by refusing a position another writer took, with
+  :class:`~sentrykit.errors.AuditConflict`; the checks look at the log, not at which.
 
 Nothing here imports a test framework. A check that fails raises :class:`AssertionError`
 with the obligation and what was observed; pytest and unittest both report that as a failure.
@@ -281,7 +286,7 @@ class Check:
     @property
     def capability(self) -> str | None:
         """The optional capability the check is about, or ``None`` when every backend of
-        the kind owes it. One of ``close``, ``all_grants``, ``tail`` and ``exclusive``."""
+        the kind owes it. One of ``close``, ``all_grants`` and ``tail``."""
         return self._capability
 
     def run(self, make: Callable[[], T], *, peer: Callable[[T], T] | None = None) -> None:
@@ -353,7 +358,9 @@ class Report:
         not_applicable: The checks that did not apply, each with the reason: no ``peer``
             was supplied, or the backend does not offer the capability the check is about.
         capabilities: The optional capabilities the backend was found to offer, from
-            ``close``, ``all_grants``, ``tail`` and ``exclusive``.
+            ``close``, ``all_grants``, ``tail`` and ``exclusive``. No check is about
+            ``exclusive`` alone: it is one of the two ways a shared sink keeps one chain,
+            and it is reported so that a reader can see which way a sink took.
     """
 
     kind: str
@@ -2293,20 +2300,21 @@ _SINK_CHECKS: Final[tuple[Check, ...]] = (
     Check(
         _SINK,
         "peers-interleave-into-one-chain",
-        "Two trails over two handles on a sink that offers `exclusive()` interleave their "
-        "records into one chain that verifies.",
+        "Two trails over two handles, writing in turn, interleave their records into one "
+        "chain that verifies, whether the sink is held with `exclusive()` or refuses a taken "
+        "position with `AuditConflict`.",
         _sink_interleaves,
         needs_peer=True,
-        capability="exclusive",
+        capability="tail",
     ),
     Check(
         _SINK,
         "concurrent-peers-share-one-chain",
-        "Trails writing at once from several threads, through two handles on a sink that "
-        "offers `exclusive()`, produce one chain with every record in it.",
+        "Trails writing at once from several threads, through two handles, produce one chain "
+        "with every record in it, by either of those two means.",
         _sink_peer_threads,
         needs_peer=True,
-        capability="exclusive",
+        capability="tail",
     ),
     Check(_SINK, "close-is-idempotent", _CLOSE, _closes_twice, capability="close"),
 )
@@ -2335,8 +2343,10 @@ def check_audit_sink(
     what an :class:`~sentrykit.audit.AuditTrail` writes verifies as one chain. Where the sink
     reports its tail, that the tail agrees with the log and a new trail continues from it.
     With ``peer``, that a second handle reads the same log and continues the same chain, and
-    — where the sink offers ``exclusive()`` — that two trails over two handles interleave
-    into one chain, in turn and at once.
+    that two trails over two handles interleave into one chain, in turn and at once. A sink
+    meets that last by being held with ``exclusive()`` or by refusing a taken position with
+    :class:`~sentrykit.errors.AuditConflict`; one that does neither forks the chain, and
+    fails.
 
     One rule of the contract is not checked, because nothing backend-neutral provokes it: a
     write that could not be made durable raises

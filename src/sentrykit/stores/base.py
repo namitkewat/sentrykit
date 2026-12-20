@@ -821,6 +821,13 @@ class AuditSink(Protocol):
             AuditUnavailable: If the record could not be durably appended. The caller
                 decides what that means: under ``fail_mode="closed"`` the governed call is
                 refused, because an action that cannot be proven cannot be taken.
+            AuditConflict: If the log already holds a record at this record's sequence
+                number, written by another writer, and so nothing was written. Only a sink
+                several writers share without holding it raises this, in place of offering
+                ``exclusive()``, and such a sink must also report a tail that reflects the
+                other writers. :class:`~sentrykit.audit.AuditTrail` then chains the record
+                again on that tail and writes again; it is an ``AuditUnavailable``, so any
+                other caller reads a write that failed.
         """
         ...
 

@@ -29,6 +29,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import random
 import threading
 import time
 from collections import deque
@@ -51,7 +52,7 @@ from sentrykit.cedar import CedarDecision
 from sentrykit.config import AuditDetail, AuditScope, get_settings
 from sentrykit.constraints import RejectedArgument
 from sentrykit.context import Invocation, Principal
-from sentrykit.errors import AuditUnavailable
+from sentrykit.errors import AuditConflict, AuditUnavailable
 from sentrykit.masking import Masker, MaskStrategyName, withhold_pattern
 from sentrykit.stores.base import AuditSink, AuditWindow, PolicyBundle
 
@@ -129,6 +130,30 @@ or it raised. They are written only where ``audit_completion`` asks for them.
 
 _UNAUTHENTICATED_WINDOW: Final = 60.0
 """Seconds over which ``audit_unauthenticated_limit`` is counted."""
+
+_CONFLICT_RETRIES: Final = 16
+"""How many times one record is chained again after a sink refused its position as taken.
+
+Each refusal means another writer's record landed, so the log as a whole is moving; what
+this bounds is how long one record of this process can keep losing. Past it the write has
+failed, and is handled as any failed write is.
+"""
+
+_CONFLICT_PAUSE: Final = 0.005
+"""The longest pause, in seconds, before a record is chained again after a conflict."""
+
+
+def _pause_before_rechaining() -> None:
+    """Wait a short, random moment before chaining a record again.
+
+    Writers that lost the same position would otherwise read the same new tail and collide
+    again on the position after it. The pause differs for each of them, so one reads the
+    tail first and the others then see what it wrote. It is a few milliseconds at most: the
+    trail's lock is held throughout, so every other record of this process waits behind it.
+    """
+    # Jitter between writers, and nothing an attacker gains by predicting.
+    time.sleep(random.uniform(0.0, _CONFLICT_PAUSE))  # noqa: S311
+
 
 _MUTATION_ACTIONS: Final[dict[str, str]] = {
     "granted": 'Action::"grant"',
@@ -1425,6 +1450,15 @@ class AuditTrail:
         ``audit_unauthenticated_limit`` turned away ride out the same way, as
         :attr:`AuthzAuditRecord.limited_since_last_write`.
 
+        A sink shared by several writers keeps one chain in one of two ways, and both end
+        here. One that can be held offers ``exclusive()``: the tail is read, the record
+        chained and the write made with every other writer held out. One that cannot refuses
+        a position another writer took first, with
+        :class:`~sentrykit.errors.AuditConflict`: the tail is read again, the record chained
+        again on it with the same three counts, and the write made again, a bounded number
+        of times. A record that lands on a later attempt is a record that landed. One that
+        never does is a failed write like any other.
+
         Args:
             record: The record to write, already masked.
             strict: Whether a refused write raises. ``None`` means as the trail was built;
@@ -1459,33 +1493,53 @@ class AuditTrail:
                 skipped = self._skipped
             with self._limit_lock:
                 limited = self._limited
-            # Positioned twice on purpose. This first one is what a failure reports and
-            # returns if the sink cannot even be entered; the one inside is the record that
-            # is written, built on a tail no other writer can move.
-            chained = record.chained(
-                prev_hash=self._prev_hash,
-                sequence=self._sequence,
-                dropped_since_last_write=self._dropped,
-                skipped_since_last_write=skipped,
-                limited_since_last_write=limited,
-            )
+
+            def positioned() -> AuthzAuditRecord:
+                # Every positioning of this record carries the same three counts. They
+                # describe what happened before it, and that does not change because the
+                # place it is given in the log does.
+                return record.chained(
+                    prev_hash=self._prev_hash,
+                    sequence=self._sequence,
+                    dropped_since_last_write=self._dropped,
+                    skipped_since_last_write=skipped,
+                    limited_since_last_write=limited,
+                )
+
+            # Positioned more than once on purpose. This first one is what a failure reports
+            # and returns if the sink cannot even be entered; the ones inside are the record
+            # that is written, built on the tail the sink reports.
+            chained = positioned()
             try:
                 with _exclusively(sink) as shared:
                     if shared:
                         self._follow(sink)
-                        chained = record.chained(
-                            prev_hash=self._prev_hash,
-                            sequence=self._sequence,
-                            dropped_since_last_write=self._dropped,
-                            skipped_since_last_write=skipped,
-                            limited_since_last_write=limited,
-                        )
-                    sink.write(chained)
+                        chained = positioned()
+                    rechained = 0
+                    while True:
+                        try:
+                            sink.write(chained)
+                            break
+                        except AuditConflict:
+                            # Another writer's record is where this one was going. Nothing
+                            # was written, so nothing is lost yet: read where the log ends
+                            # now and chain this record there. A sink that cannot say, or
+                            # whose tail has not moved past this trail, leaves nothing to
+                            # chain on, and the refusal then stands as a failed write.
+                            if rechained >= _CONFLICT_RETRIES:
+                                raise
+                            _pause_before_rechaining()
+                            if not self._follow(sink):
+                                raise
+                            rechained += 1
+                            chained = positioned()
             except AuditUnavailable as exc:
                 # Counted under both fail modes. Strict refuses the governed call as well, but
                 # a strict failure on a decision that was *already* being refused is swallowed
                 # by the caller rather than surfaced — it must not replace the precise refusal
                 # the caller needs — and that is exactly the loss this count exists to carry.
+                # A conflict that a later attempt resolved never arrives here: that record
+                # landed, and is not a loss.
                 self._dropped += 1
                 self._report_failure(chained, exc)
                 if strict:
@@ -1516,23 +1570,29 @@ class AuditTrail:
                     self._limited -= limited
         return chained
 
-    def _follow(self, sink: AuditSink) -> None:
+    def _follow(self, sink: AuditSink) -> bool:
         """Move this trail's position up to the sink's tail, when another writer advanced it.
 
-        Called inside the sink's exclusive block, where its tail is current. A log shared by
-        several worker processes has one chain, so each writer chains on what the file ends
-        with rather than on the last record it wrote itself.
+        Called where the sink's tail is current: inside its exclusive block, or straight
+        after it refused a position as taken. A log shared by several writers has one chain,
+        so each writer chains on what the log ends with rather than on the last record it
+        wrote itself.
 
         Only ever forwards. A tail that is *behind* this trail, or level with it under a
         different hash, means records this process wrote are no longer where it left them —
         and the honest continuation is the one that shows it. The trail keeps its own
-        position, so the next record links to a predecessor the file no longer has and
+        position, so the next record links to a predecessor the log no longer has and
         :func:`verify_chain` breaks exactly there, instead of a fresh chain starting cleanly
         on top of the gap.
+
+        Returns:
+            Whether the position moved. After a conflict that is the only thing that makes
+            another attempt worth making: a sink that reports no tail, or one no further on
+            than this trail already is, would be handed the same record at the same place.
         """
         tail = _probe(sink, "tail_hash")
         if not (isinstance(tail, str) and tail):
-            return
+            return False
         # The same two spellings :meth:`_resume` accepts. A sink that reports the next
         # sequence in place of the last one resumes correctly, and if it were not followed
         # here as well, two writers on it would each keep their own count and fork the chain.
@@ -1542,16 +1602,18 @@ class AuditTrail:
         else:
             reported = _probe(sink, "next_sequence")
             if not _is_sequence_number(reported):
-                return
+                return False
             following = reported
         if following > self._sequence:
             self._prev_hash, self._sequence = tail, following
-        elif following < self._sequence or tail != self._prev_hash:
+            return True
+        if following < self._sequence or tail != self._prev_hash:
             _LOGGER.error(
                 "Audit log no longer ends where this writer left it; continuing its own chain "
                 "so the gap is visible to verification",
                 extra={"expected_sequence": self._sequence - 1, "found_sequence": following - 1},
             )
+        return False
 
     @staticmethod
     def _report_failure(record: AuthzAuditRecord, failure: AuditUnavailable) -> None:

@@ -317,6 +317,7 @@ the call may happen, and the argument layer decides what it may carry.
 | `ReservedKey` | Supplied data spelled one of Cedar's reserved `__` keys. Refused under either fail mode. |
 | `UnrepresentableValue` | Supplied data has no form Cedar can read: nested too deeply, containing itself, or not well-formed Unicode. Refused under either fail mode. |
 | `AuditUnavailable` | The audit sink refused a record for a call that was being allowed. Under `fail_mode="closed"` the call is refused. |
+| `AuditConflict` | A sink shared by several writers found another writer's record at the position this one was chained on. An `AuditUnavailable`; the audit trail chains the record again, so a caller sees it only when that did not succeed. |
 | `ConfigurationError` | Bad settings, an unparseable policy, no installed governor — or arguments that do not fit the callable's signature at all, such as an unexpected keyword. |
 
 `NoValidArguments` fires *even when defaults could complete the call*. That is deliberate:

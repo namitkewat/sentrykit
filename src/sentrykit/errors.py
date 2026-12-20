@@ -345,6 +345,35 @@ class AuditUnavailable(SentrykitError):
         super().__init__(f"audit sink {sink!r} could not accept the record: {reason}")
 
 
+class AuditConflict(AuditUnavailable):
+    """Raised by a sink whose log already holds a record at the position this one was given.
+
+    A record reaches a sink already chained: it names its sequence number and carries the
+    hash of the record before it. A sink shared by several writers that cannot hold its log
+    for one of them — an object store has no lock, only a write that can refuse — says with
+    this error that another writer got to that position first. Nothing was written. The
+    record cannot be placed anywhere else as it stands, because its own hash covers the
+    position, so :class:`~sentrykit.audit.AuditTrail` reads the sink's tail, chains the
+    record again on it and writes again, a bounded number of times.
+
+    It is an :class:`AuditUnavailable` on purpose. A caller that has never heard of it reads
+    a write that failed, which is true and is the safe reading; only a caller that can chain
+    the record again treats it as anything else.
+
+    A sink that raises it must also report its tail, with ``tail_hash()`` and
+    ``tail_sequence()`` or ``next_sequence``, and that report must reflect what other
+    writers have written. Without one there is nothing to chain again on, and the trail
+    treats the conflict as the failed write it also is.
+    """
+
+    def __init__(
+        self,
+        sink: str,
+        reason: str = "another writer has already taken the position this record was chained on",
+    ) -> None:
+        super().__init__(sink, reason)
+
+
 class CounterUnavailable(SentrykitError):
     """Raised by a counter store that could not read or apply a budget charge.
 

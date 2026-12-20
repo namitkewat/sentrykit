@@ -79,6 +79,7 @@ from sentrykit.engine import (
 from sentrykit.envelope import AuthzEnvelope, last_envelope
 from sentrykit.errors import (
     ArgumentRejected,
+    AuditConflict,
     AuditUnavailable,
     AuthzDenied,
     BudgetExceeded,
@@ -128,6 +129,7 @@ __all__ = [
     "ArgumentConstraint",
     "ArgumentRejected",
     "ArgumentSpec",
+    "AuditConflict",
     "AuditSink",
     "AuditTrail",
     "AuditUnavailable",
