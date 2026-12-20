@@ -499,7 +499,7 @@ audit sink that keep their state in an S3 bucket:
 A grant made through one instance is in force on the next request of every other, and all
 of them write one audit log with one hash chain, ordered by a write that succeeds only if
 the record's position is still free. Each request reads the bucket once and each recorded
-decision writes to it, so read
+decision writes to it, and one log admits one record at a time across all instances, so read
 [what it costs](https://namitkewat.github.io/sentrykit/deployment.html#what-it-costs) first.
 It is verified against an emulator and has not yet been run by the project against a real
 bucket. A counter store for the same shape is the host's to supply;

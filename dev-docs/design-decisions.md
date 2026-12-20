@@ -2845,6 +2845,32 @@ on a function runtime that is one request per instance and costs nothing extra, 
 event loop it holds the loop for the length of the round trip. Reading a log back is one
 request per record.
 
+**One chain is one serialization point, and that is a limit.** Measured on 2026-12-21 with
+the provider-neutral code over the in-memory store, a fixed delay on every operation and up
+to sixty-four trails in one process; the results were the same in round trips at delays of
+15 ms and 50 ms where both were run. The log as a whole lands about one record per three
+round trips however many instances write, because a writer that lost a position needs three
+requests to try the next. A record is refused once it has lost seventeen positions to other
+writers, which is the retry count showing through: a burst of sixteen at one moment all landed,
+of twenty-four about seventeen did, of sixty-four fewer than half. At a steady, jittered
+rate of one record per four round trips nothing was refused at any size tried; at one per
+two, about 2%; at one per round trip from sixty-four instances, about 26%. Sixteen instances
+offering three times what the log admits lost 1% with jittered arrivals and 5-6% when they
+all started at the same moment: fewer records wait at once, but a writer that landed comes
+back and lands ahead of one still waiting. A writer with no pause between records keeps winning, because it needs
+one request where a loser needs three: eight such writers lost 3%. In every run the log held
+exactly the records that were reported as landed and verified as one chain, so the failure
+is the admitted one. The documentation states these figures and says they measure the
+algorithm, not S3. This is accepted for the release: the target is production recording
+exceptions and named actions, which is far under the limit, and development recording
+everything from few instances. Three things would move the limit and none is done: after a
+conflict at N the sink has already read record N, so the next attempt could go to N+1
+without the listing, two requests a round in place of three; a pause that grows with the
+attempt in place of a flat five milliseconds; and the retry count as a setting, which is a
+public-surface question. A deployment that must record every decision above this rate needs
+a sink that is not one chain ordered by conditional writes — a queue in front of one writer,
+or a database — and that is a different backend.
+
 **A sink's delivery guarantee is not declared.** ADR-058 raised it for a sink that writes
 to standard output and "succeeds" whether or not the line arrives. No such sink is shipped,
 and an attribute nothing sets differently is not a contract. It waits for the first

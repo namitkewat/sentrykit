@@ -44,7 +44,8 @@ All notable changes to this project are documented here. Format follows
 - **`AuditConflict`**, an `AuditUnavailable`. A sink shared by several writers raises it
   when another writer already holds a record's position, and the audit trail chains the
   record again on the new tail, up to sixteen times. A fan-out passes its first sink's
-  conflict on before any other member is written.
+  conflict on before any other member is written. The deployment page says how many records
+  a shared log admits and when a record is refused.
 - **A worked example of a remote counter store, `examples/counter_store_dynamodb/`**: budget
   usage in a DynamoDB table, one `TransactWriteItems` per charge, held to all sixteen
   counter-store checks of the conformance kit. It is sample code in the source distribution

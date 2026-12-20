@@ -564,7 +564,9 @@ whose record is left out.
 
 Development wants every decision on the record. Production often wants the decisions somebody
 will come looking for, and that matters most where each record is a round trip to a remote
-sink. The arrangement for that is one process-wide setting and one line for each action that
+sink. A log shared by many instances also admits only
+[so many records a second](deployment.md#how-many-records-one-log-admits), whatever the number
+of instances. The arrangement for that is one process-wide setting and one line for each action that
 must always be recorded:
 
 ```python
