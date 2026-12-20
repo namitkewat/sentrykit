@@ -157,6 +157,7 @@ else's record is refused, and the record is chained again on the new end of the 
 how many writers keep one chain without a lock. It happens up to sixteen times for one
 record; a record that still has not landed is a failed write, and under the default
 [`fail_mode`](concepts.md#fail-modes) the call it describes is refused.
+[How many records one log admits](#how-many-records-one-log-admits) says when that happens.
 
 So the number of decisions you record decides what this backend costs you, and the default
 records every one. [Recording the exceptions](audit.md#recording-less-in-production) is the
@@ -167,6 +168,47 @@ Reading the log back, for a report or to verify the chain, is one request per re
 window narrows what a report shows and not what is read: every record is still fetched. A
 year of decisions is a long read, so plan for a copy of the log somewhere cheaper to scan if
 you report often.
+
+### How many records one log admits
+
+The audit log is one chain, so it admits one record at a time across every instance of the
+deployment, however many there are. What counts is how many decisions the whole deployment
+*records* in a second, not how many requests it serves, and the unit is a round trip to the
+bucket, so measure yours.
+
+- **The pace.** With several instances recording, a record lands in about three round trips,
+  and that is the pace of the whole log: about one record per three round trips, shared by
+  every instance. With a round trip of 50 ms that is six to eight records a second for the
+  deployment. More instances do not raise it. They wait: recording at one record per four
+  round trips, a write took five or six round trips as a rule and forty at worst.
+- **When a record is refused.** A record is chained again sixteen times, so it is refused
+  once it has lost its position seventeen times, each time to another writer's record.
+  Sixteen records made at the same moment all land, the last about fifty round trips
+  after the first. Of twenty-four made at the same moment, seventeen or eighteen landed; of
+  thirty-two, eighteen or nineteen; of sixty-four, fewer than half.
+- **At a steady rate.** Up to sixty-four instances recording at one record per four round
+  trips between them had none refused. At one per two round trips about two in a hundred
+  were, and at twice that about a quarter. Fewer instances do better at the same rate,
+  because fewer records wait at once: sixteen instances offering three times what the log
+  admits lost between one and six in a hundred.
+- **An instance that records without a pause** keeps the position. It knows where the log
+  ends and needs one request where the others need three, so it tends to win again. Eight
+  instances writing back to back had three records in a hundred refused.
+
+A refused record is not a silent one. The write fails the way any audit write fails, the
+call is refused under the default `fail_mode`, and the log that results verifies as one
+chain: that held in every run behind these figures.
+
+The figures are a measurement of this algorithm and not of S3. They come from the
+provider-neutral code over an in-memory store with a fixed delay on every operation, up to
+sixty-four instances in one process. A real bucket's round trips vary, and the slow ones
+count for more.
+
+So keep the deployment's recorded decisions under one per four round trips.
+[Recording the exceptions](audit.md#recording-less-in-production) is what does that for a
+large deployment: its clean allows then write nothing, and only refusals, narrowed calls and
+the actions you name reach the log. A deployment that has to record every decision at a
+higher rate than this needs a different sink.
 
 ### The calls block
 
