@@ -127,6 +127,11 @@ font-ttf-ubuntu = "*"
 # 1280x640, and writes the contact sheet. `--og <name>` also refreshes the site's
 # `docs/_static/og-image.png` from the named variant. Nothing here runs in CI.
 brand = "python scripts/render_brand.py"
+# Writes each figure the pages include to `docs/_static/figures/`, as an SVG for the HTML
+# build and a PNG for the PDF, which cannot read SVG. Both are committed. `--check` compares
+# them with what the script generates and needs neither cairo nor, for labels and geometry,
+# the typeface, so `python scripts/build_figures.py --check` also runs in `default`.
+figures = "python scripts/build_figures.py"
 
 # ---- Features: interpreter versions, for reproducing the CI matrix ----------
 # Narrowed to linux-64 deliberately. These sixteen environments exist so a contributor can
