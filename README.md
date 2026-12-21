@@ -7,70 +7,66 @@
 [![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://namitkewat.github.io/sentrykit/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/namitkewat/sentrykit/blob/main/LICENSE)
 
-Framework-agnostic **authorization** for Python, built on
-[AWS Cedar](https://www.cedarpolicy.com/). Clip a `@protect` decorator onto any callable — a
-web route, a plain function, an agent tool — and sentrykit decides, per call, whether the
-principal may invoke it, **which arguments they may pass**, and **which defaults to inject
-when they pass none**; then narrows an over-broad request rather than refusing it — the value
-the principal may not have is rejected and their own default fills the gap — and writes a
-masked, hash-chained record of what it decided.
+**sentrykit decides who may call a Python function, and with which arguments, before the
+function runs.**
+
+Put one `@protect` decorator on the function — a web route, a plain function, an agent tool.
+The rule is then not an `if user.role == ...` inside the handler. It is a **policy**: a text
+file written in [AWS Cedar](https://www.cedarpolicy.com/) and reviewed like code, with each
+user's roles and argument limits kept as data in a store.
 
 > The caller *proposes*; the **policy decides** — and what it decides includes the arguments,
 > not only the call.
 
-It targets two worlds with one decorator:
+**What that means in practice.** Alice works on a support desk. She may search orders, but
+only in region `eu` and at most 50 rows at a time; when no page size is given she gets 10. A
+call arrives — typed by her, or proposed by a language model acting for her — asking for
+`region="us"` and `limit=500`:
 
-- **Web frameworks** — FastAPI, Flask (more to come).
-- **Agent tooling** — MCP tool servers, Pydantic-AI (more to come).
+- **The call is allowed.** A policy permits the `support` role to search orders.
+- **`region="us"` is rejected**, and her own default, `eu`, fills the gap.
+- **`limit=500` is rejected**, and her own default, `10`, fills the gap. It does not become
+  her maximum of 50: a value she may not have is replaced by her default, never trimmed to
+  the bound.
+- **The function runs** on `region="eu", limit=10`, and the result carries a report naming the
+  two arguments that were adjusted. With an audit sink configured, the decision is also
+  written as one masked, hash-chained record.
 
-What that gives you, in the order it matters:
+An `if user.role == "support"` check covers the first of those four lines. The other three —
+an argument limit per user, a default filled in by policy, a record of what was decided —
+would be more `if` statements in every handler. Here they are part of the same decision.
 
-- **Per-(principal, action) argument constraints.** Allow-sets, deny-sets, patterns and numeric
-  bounds, resolved for the principal and the action, one argument at a time.
-- **Narrow-and-continue instead of refuse.** A value above what the principal may have is
-  rejected and their own default fills the gap, so the call proceeds instead of being turned
-  away.
-- **Policy-supplied default injection.** Arguments the caller omitted — and arguments that were
-  just dropped — are filled in from what policy says this principal may have.
-- **Grant-time constraint validation.** A constraint no value could satisfy, or whose own
-  default it would reject, is refused when it is written rather than found by whoever calls
-  next.
-- **A masked, hash-chained audit trail.** One record per decision and per admin mutation,
-  masked *before* the append-only write and pinned to a hash of the exact policy text.
+![A caller proposes a call. Inside @protect it passes six steps in order: the Cedar gate, which allows or denies; then filter, defaults and validate, which together are the argument layer; then invoke and envelope. A denial at the gate is refused before the side effect. When an audit sink is configured, the decision, allow or refusal, is written to the audit trail before the callable runs, masked and hash-chained. The result returns to the caller with its _authz envelope.](https://raw.githubusercontent.com/namitkewat/sentrykit/main/docs/_static/figures/where-it-sits.png)
 
-Across the first four sits one more: **argument ceilings declared in reviewed policy text**. A
-`.cedar` file says what *anybody* may pass for an action, the grant store says what *this*
-principal has, and the two intersect — so the reviewed file states the maximum and can only
-narrow.
+Every protected call takes the same path:
 
-sentrykit sits at the **action layer**: it refuses the side effect *before* it happens, rather
-than inspecting what a model has already produced. It is self-hosted, Cedar-based, and
-audit-first.
+1. **Who is acting.** A web dependency or an agent tool-runner establishes the principal at
+   the boundary. The decorator supplies *what* is being called and *with which arguments*.
+2. **Gate.** Cedar answers allow or deny: may this principal perform this action on this
+   resource?
+3. **Arguments.** sentrykit filters the proposed arguments against what this principal may
+   pass, and injects their per-principal defaults for the ones dropped or omitted.
+4. **Validate and invoke.** The final arguments are validated against the function's own
+   signature, and the function runs.
+5. **Envelope.** The result comes back with an `_authz` report of what was processed,
+   rejected, and defaulted.
 
-General-purpose policy engines — Cedar, including Amazon Verified Permissions, as well as OPA
-and Casbin — and relationship-based systems such as OpenFGA answer a boolean question at the
-gate: may this principal perform this action on this resource. sentrykit is built on one of
-them, and adds the layer above that decision: which arguments the call may carry, which
-defaults to supply when the caller omits them, and a record of both. If you already run a
-policy engine, that argument layer is the part you would otherwise assemble yourself.
+With an audit sink configured, each decision — allow *and* refusal — also becomes one masked,
+hash-chained record.
 
-> **Status: pre-1.0 — everything below works.** `@protect`, ambient context,
-> the Cedar gate, argument filtering, policy-declared **argument ceilings**, default
-> injection, **constraint validation at the write**, signature validation and the `_authz`
-> envelope; optional **budgets** that a permit declares; five kinds of plugin with
-> entry-point discovery — policy sources, grant stores, audit sinks, counter stores and
-> framework providers — and a **conformance kit** that holds a backend you wrote to the
-> checks the shipped ones pass; masking and the hash-chained audit log; grants and audit in
-> an **S3 bucket** for instances that share no disk; the
-> **FastAPI, Flask, MCP and Pydantic-AI** providers with one runnable example app each, plus
-> an attack/defence suite that runs nine named attacks twice — once past the policy and once
-> around it; the **shipped policy pack**; and the `sentrykit` command line, constraint grants
-> included. Not shipped: a sink that makes the audit log write-once by itself. The `s3://`
-> sink puts the log where the storage can do that — deletion denied on the audit prefix, S3
-> Object Lock beneath — and both are settings of your bucket, described under
-> [credentials and permissions](https://namitkewat.github.io/sentrykit/deployment.html#credentials-and-permissions).
-> A sink for an Iceberg table is not built. The S3 backend is verified against an emulator
-> and has not yet been run by the project against a real bucket.
+## Where to go next
+
+| If you are | Read |
+| --- | --- |
+| new to Cedar, or to policy engines altogether | [If you have never used a policy engine](#if-you-have-never-used-a-policy-engine) below, then the [Cedar primer](https://namitkewat.github.io/sentrykit/cedar-primer.html) and the [quickstart](https://namitkewat.github.io/sentrykit/quickstart.html) |
+| adding it to a FastAPI or Flask app | [Guard an HTTP route](#guard-an-http-route--same-decorator-one-extra-line), then [web frameworks](https://namitkewat.github.io/sentrykit/web-frameworks.html) |
+| building an agent or an MCP tool server | [Guard an agent's tools](#guard-an-agents-tools--same-decorator-and-the-model-is-told-what-it-may-attempt), then [agents](https://namitkewat.github.io/sentrykit/agents.html) |
+| operating it | [Every decision is auditable](#every-decision-is-auditable), then [audit](https://namitkewat.github.io/sentrykit/audit.html), [deployment](https://namitkewat.github.io/sentrykit/deployment.html) and [plugins](https://namitkewat.github.io/sentrykit/plugins.html) |
+| evaluating it | [Status](#status), [the attack/defence suite](#what-that-is-worth-measured-rather-than-asserted) with its [full write-up](https://namitkewat.github.io/sentrykit/scenarios.html), and [SECURITY.md](https://github.com/namitkewat/sentrykit/blob/main/SECURITY.md) |
+
+Everything down to [Status](#status) is the newcomer's path, in order. From
+[Constraints, ceilings and budgets](#constraints-ceilings-and-budgets) onward it is reference:
+read the part you need.
 
 ## Install
 
@@ -87,6 +83,29 @@ The only pinned core dependency worth knowing about is **`cedarpy >= 4.8, < 5`**
 parses a policy set, an entity graph and a schema once at wiring time and reuses the handles,
 and releases below 4.8 do not expose those. See
 [which cedarpy](https://namitkewat.github.io/sentrykit/quickstart.html#which-cedarpy).
+
+## If you have never used a policy engine
+
+A policy engine answers one question — *may this caller do this?* — from rules kept outside
+your functions. Cedar, the engine sentrykit is built on, asks it in four words:
+
+| Word | Means | In the example below |
+| --- | --- | --- |
+| **principal** | who is acting | `User::"alice"` |
+| **action** | what they propose to do | `Action::"tool.search_orders"` |
+| **resource** | what they propose to do it to | `Tool::"orders"` |
+| **context** | the rest of the request: the time, the channel, the proposed arguments | `channel="agent"`, `region="us"`, `limit=500` |
+
+- **A policy is a `permit` or a `forbid`.** Each names the principals, actions and resources
+  it applies to, and may add a `when { ... }` condition.
+- **Nothing matching means deny.** A call that no `permit` matches is refused.
+- **A `forbid` beats a `permit`.** If any `forbid` matches, the call is refused whatever
+  permits it — which is how an exception such as a suspended account is written.
+- **`in` follows memberships.** `principal in Role::"support"` matches a principal who holds
+  that role directly or through a chain of memberships.
+
+Cedar stops at that yes or no; what sentrykit adds comes after a yes. The five-minute version
+is the [Cedar primer](https://namitkewat.github.io/sentrykit/cedar-primer.html).
 
 ## The idea in 20 seconds
 
@@ -115,14 +134,10 @@ with establish(Principal(id="alice", roles=("support",)), channel="agent"):
     search_orders(customer_id="c-1", region="us", limit=500)
 ```
 
-A web dependency or an agent tool-runner establishes *who* is acting; the decorator supplies
-*what* and *with which arguments*; Cedar decides; sentrykit filters the arguments, injects
-per-principal defaults, validates, invokes, and returns the result with an `_authz` report of
-what was processed, rejected, and defaulted.
-
-If alice is only granted `region="eu"` and a page size up to 50, the call above still runs.
-That is **narrow-and-continue**: the parts of the proposal she is not entitled to are dropped
-and refilled from her own defaults, the call proceeds, and the envelope says so.
+`install` loads the policy, `@protect` names the action and the resource, and `establish` says
+who is acting. If alice is only granted `region="eu"` and a page size up to 50, the call above
+still runs. That is **narrow-and-continue**: the parts of the proposal she is not entitled to
+are dropped and refilled from her own defaults, the call proceeds, and the envelope says so.
 
 ```json
 {
@@ -141,6 +156,31 @@ and refilled from her own defaults, the call proceeds, and the envelope says so.
 }
 ```
 
+The envelope is abridged here: the full one also names the `action` and the `resource`.
+
+### One call, three outcomes
+
+![One call, search_orders(customer_id="c-1", region="us", limit=500), proposed by three principals. A support principal with no argument constraints passes the gate and the call runs as asked. A support principal granted only region "eu" and a limit of 1 to 50, with defaults "eu" and 10, passes the gate; both values are rejected, her own defaults fill the gaps, and the call runs with region "eu" and limit 10, not 50. A guest is denied at the gate and the function never runs.](https://raw.githubusercontent.com/namitkewat/sentrykit/main/docs/_static/figures/one-call-three-outcomes.png)
+
+- **It runs as asked.** The gate allows the call and every proposed value is one the principal
+  may pass.
+- **It is narrowed, and continues.** The gate allows the call, a proposed value the principal
+  may not have is rejected, their own default fills the gap, and the function runs. This is
+  the call above.
+- **It is refused**, and the function does not run: the gate denies the call, or nothing the
+  caller supplied survives. Every refusal is a named error,
+  [listed in the docs](https://namitkewat.github.io/sentrykit/concepts.html#errors).
+
+Narrowing *refines* a proposal; it does not invent one. If **every** argument the caller
+supplied is rejected, the call is refused with `NoValidArguments` rather than completed from
+defaults — completing it would answer a question nobody asked, handing back alice's own orders
+when she asked about a customer's.
+
+With no established principal, the call is refused rather than run unguarded. Forgetting to
+wire a provider fails closed.
+
+### Reading the envelope
+
 `rejected` says what the policy would not accept. `narrowed`, `narrowed_arguments` and
 `guidance` say what the *outcome* was — and that pairing is deliberate. A narrowed call
 **succeeded**: real data was returned on values the principal is entitled to. An envelope that
@@ -151,13 +191,102 @@ calls. The three outcome fields carry no argument values and no policy ids, so t
 at every verbosity above `off`: a caller who may not be told *what* was narrowed is still told
 *that* the result is good.
 
-Narrowing *refines* a proposal; it does not invent one. If **every** argument the caller
-supplied is rejected, the call is refused with `NoValidArguments` rather than completed from
-defaults — completing it would answer a question nobody asked, handing back alice's own orders
-when she asked about a customer's.
+## Checks in every handler, or one decorator and a policy
 
-With no established principal, the call is refused rather than run unguarded. Forgetting to
-wire a provider fails closed.
+The same rule can be written by hand, inside the function:
+
+```python
+def search_orders(user, customer_id, region="eu", limit=100):
+    if user.role != "support":
+        raise PermissionError("not allowed")
+    if region not in user.allowed_regions:
+        region = user.default_region
+    if limit > user.max_limit:
+        limit = user.default_limit
+    log.info("search_orders by %s: region=%s limit=%s", user.id, region, limit)
+    ...
+```
+
+That works for one function. The two approaches differ in where everything ends up:
+
+| | Checks written by hand in each handler | `@protect` and a reviewed policy file |
+| --- | --- | --- |
+| **Where the rule lives** | In the body of each function that needs it | Policy logic in `.cedar` files; who holds which role and which argument limits in a grant store |
+| **Who can read it** | Whoever reads every handler | Whoever reads the policy files: the logic sits apart from the application code |
+| **How it changes** | Edit each handler that carries the rule | Policy logic changes through version-control review; a grant is a data change, and the `sentrykit grant` command that makes one is itself governed by policy |
+| **What happens to the arguments** | Whatever each handler checks for itself | Each one is checked against what this principal may pass for this action; a value they may not have is rejected and their own default fills the gap |
+| **What proves it was applied** | Whatever each handler logs | With an audit sink configured, one masked, hash-chained record per decision, carrying a hash of the policy text that decided it |
+
+![Two columns. Policies are code: policy logic, permit and forbid rules and argument ceilings, kept in .cedar files under version control, changed by their authors through review, and never changed at runtime because a change needs a deploy. Grants are data: roles, memberships, expiries and per-principal argument constraints, kept in a grant store, changed by an operator with sentrykit grant and sentrykit revoke, each change decided by policy and audited. Policy decides who may grant and which grants; the admin surface changes data only and never rewrites policy text.](https://raw.githubusercontent.com/namitkewat/sentrykit/main/docs/_static/figures/code-and-data.png)
+
+The right-hand column keeps two things apart. **Policy logic is code**: `.cedar` files, changed
+through version-control review. **Grants are data**: roles, memberships, per-principal argument
+constraints and expiries are rows in a store, changed at runtime. The admin surface only ever
+changes the data; it never rewrites reviewed policy logic.
+
+## What you get
+
+In the order it matters:
+
+- **Per-(principal, action) argument constraints.** Allow-sets, deny-sets, patterns and numeric
+  bounds, resolved for the principal and the action, one argument at a time.
+- **Narrow-and-continue instead of refuse.** A value above what the principal may have is
+  rejected and their own default fills the gap, so the call proceeds instead of being turned
+  away.
+- **Policy-supplied default injection.** Arguments the caller omitted — and arguments that were
+  just dropped — are filled in from what policy says this principal may have.
+- **Grant-time constraint validation.** A constraint no value could satisfy, or whose own
+  default it would reject, is refused when it is written rather than found by whoever calls
+  next.
+- **A masked, hash-chained audit trail.** One record per decision and per admin mutation,
+  masked *before* the append-only write and pinned to a hash of the exact policy text.
+
+Across the first four sits one more: **argument ceilings declared in reviewed policy text**. A
+`.cedar` file says what *anybody* may pass for an action, the grant store says what *this*
+principal has, and the two intersect — so the reviewed file states the maximum and can only
+narrow.
+
+**Budgets are an optional layer.** A reviewed permit can state how much of an action may be
+spent in a window, and sentrykit keeps the count in a counter store. Nothing is counted unless
+a policy declares a budget. See [A permit can state a budget](#a-permit-can-state-a-budget).
+
+It targets two worlds with one decorator:
+
+- **Web frameworks** — FastAPI, Flask (more to come).
+- **Agent tooling** — MCP tool servers, Pydantic-AI (more to come).
+
+sentrykit sits at the **action layer**: it refuses the side effect *before* it happens, rather
+than inspecting what a model has already produced. It is self-hosted, framework-agnostic,
+Cedar-based, and audit-first.
+
+General-purpose policy engines — Cedar, including Amazon Verified Permissions, as well as OPA
+and Casbin — and relationship-based systems such as OpenFGA answer a boolean question at the
+gate: may this principal perform this action on this resource. sentrykit is built on one of
+them, and adds the layer above that decision: which arguments the call may carry, which
+defaults to supply when the caller omits them, and a record of both. If you already run a
+policy engine, that argument layer is the part you would otherwise assemble yourself.
+
+## Status
+
+> **Status: pre-1.0 — everything below works.** `@protect`, ambient context,
+> the Cedar gate, argument filtering, policy-declared **argument ceilings**, default
+> injection, **constraint validation at the write**, signature validation and the `_authz`
+> envelope; optional **budgets** that a permit declares; five kinds of plugin with
+> entry-point discovery — policy sources, grant stores, audit sinks, counter stores and
+> framework providers — and a **conformance kit** that holds a backend you wrote to the
+> checks the shipped ones pass; masking and the hash-chained audit log; grants and audit in
+> an **S3 bucket** for instances that share no disk; the
+> **FastAPI, Flask, MCP and Pydantic-AI** providers with one runnable example app each, plus
+> an attack/defence suite that runs nine named attacks twice — once past the policy and once
+> around it; the **shipped policy pack**; and the `sentrykit` command line, constraint grants
+> included. Not shipped: a sink that makes the audit log write-once by itself. The `s3://`
+> sink puts the log where the storage can do that — deletion denied on the audit prefix, S3
+> Object Lock beneath — and both are settings of your bucket, described under
+> [credentials and permissions](https://namitkewat.github.io/sentrykit/deployment.html#credentials-and-permissions).
+> A sink for an Iceberg table is not built. The S3 backend is verified against an emulator
+> and has not yet been run by the project against a real bucket.
+
+## Constraints, ceilings and budgets
 
 ### The reviewed file states the ceiling; the store states the grant
 
@@ -176,6 +305,8 @@ permit (
 );
 ```
 
+![Values of the argument limit on one axis. A ceiling in a reviewed .cedar file says nobody may pass more than 100. A grant in the grant store capped at 10 stays capped at 10, because the grant is the tighter of the two. A grant with no maximum of its own is bounded at 100 by the ceiling, and a value above it is rejected. The two intersect, so the reviewed file states the maximum and a grant can only tighten it.](https://raw.githubusercontent.com/namitkewat/sentrykit/main/docs/_static/figures/ceiling-and-grant.png)
+
 Intersection can only narrow — allow-sets intersect, deny-sets union, bounds move inward — so a
 grant capped at 10 stays capped at 10 under a ceiling of 100. The file under review states the
 maximum anyone may have; the store stays the one place a per-principal value lives.
@@ -184,14 +315,18 @@ A ceiling is also the only declaration a policy can make that reaches narrow-and
 rather than the gate. Cedar answers allow or deny, so "you asked for 500, you may not have
 that — here is what you may have" has nowhere else to live: the value above the bound is
 rejected, the principal's own default fills the hole, and the call is served rather than
-refused. Every part of a declaration is checked at load — the JSON, the rule names, the value
-types, the pattern, and that the annotation sits on a `permit` — because Cedar does not
-type-check annotation values, and a bound nobody enforces is worse than no bound. What load
-cannot check is a misspelled argument name: nothing here imports your application, so read a
-ceiling against the callable's signature. A ceiling binds through the permit that declares it,
-so a policy set that declares any ceiling refuses an engine failure under `fail_mode="open"`
-too, rather than proceeding without the bound. See
-[docs/policies.md](https://namitkewat.github.io/sentrykit/policies.html).
+refused.
+
+- **Checked at load.** Every part of a declaration is checked — the JSON, the rule names, the
+  value types, the pattern, and that the annotation sits on a `permit` — because Cedar does not
+  type-check annotation values, and a bound nobody enforces is worse than no bound.
+- **Not checked at load.** A misspelled argument name: nothing here imports your application,
+  so read a ceiling against the callable's signature.
+- **Held under either fail mode.** A ceiling binds through the permit that declares it, so a
+  policy set that declares any ceiling refuses an engine failure under `fail_mode="open"` too,
+  rather than proceeding without the bound.
+
+See [docs/policies.md](https://namitkewat.github.io/sentrykit/policies.html).
 
 ### A constraint nothing can satisfy is refused when it is written
 
@@ -238,6 +373,8 @@ process, `sqlite://` for the worker processes of one host. A policy set that dec
 does not load without one, because a counter kept in each worker would allow the budget once
 per worker. See
 [docs/policies.md](https://namitkewat.github.io/sentrykit/policies.html#budgets).
+
+## One decorator, two kinds of boundary
 
 ### Guard an HTTP route — same decorator, one extra line
 
@@ -336,7 +473,7 @@ them.
 Setting `SENTRYKIT_OLLAMA_URL` to an empty value turns the search off without opening a socket.
 See [docs/agents.md](https://namitkewat.github.io/sentrykit/agents.html).
 
-### Relationships are Cedar's job, and this composes with them
+## Relationships are Cedar's job, and this composes with them
 
 Underneath the argument layer, nested relationships — user → team → project → resource,
 delegation, on-behalf-of, expiry, break-the-glass — are resolved deterministically by Cedar's
@@ -358,7 +495,7 @@ one edge and the access is gone, because the relationship *is* the authorization
 Cedar's strength and sentrykit inherits it — it is the foundation the argument layer stands on,
 and a ceiling can be declared on exactly that permit.
 
-### What that is worth, measured rather than asserted
+## What that is worth, measured rather than asserted
 
 Nine named attacks, each run **twice** against the same seeded database and the same function
 body — once past the policy, once around it:
@@ -515,7 +652,8 @@ bucket. A counter store for the same shape is the host's to supply;
 A Protocol gives a backend its shape and not what it has to get right, so the obligations
 ship as tests: `sentrykit.testing.conformance` holds a counter store, a grant store or an
 audit sink you wrote to the named checks the shipped ones pass — one all-or-nothing charge,
-a revocation every handle sees, one chain from two writers.
+a revocation every handle sees, one chain from two writers. See
+[the conformance kit](https://namitkewat.github.io/sentrykit/plugins.html#the-conformance-kit).
 
 ```toml
 # pyproject.toml of sentrykit-splunk
@@ -553,7 +691,8 @@ tracks `main`; the artifacts attached to a release are the documentation for tha
 
 [SECURITY.md](https://github.com/namitkewat/sentrykit/blob/main/SECURITY.md) has the disclosure contact and, more usefully, an explicit account
 of **what sentrykit defends and what it does not**. The short version: it authorizes the
-action before the side effect and records a hash-chained trail of every decision. It does
+action before the side effect and, once an audit sink is configured, records a hash-chained
+trail of every decision. It does
 not sandbox a tool body — once a call is authorized, the function runs with your process's
 privileges — and without a durable write-once sink behind the `AuditSink` protocol it
 *detects* tampering rather than preventing it. It also does not authenticate: `Principal` is
