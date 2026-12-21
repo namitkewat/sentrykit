@@ -243,6 +243,35 @@ ran for ninety minutes before anybody stopped it. Three things now stand in the 
 When the limit is reached, the last page number the builder printed is where the block is. The
 other shapes that can do this are a table row or a code block longer than a page; split them.
 
+### Figures are generated, committed twice, and never the only place a fact lives
+
+A figure is a claim, and it fails the way a number does: it is the first thing a reader looks
+at and the last thing anybody re-checks. Four rules, each pinned by
+`tests/unit/test_docs_figures.py`:
+
+- **Figures are built by `scripts/build_figures.py`, not drawn by hand.** Each one is data in
+  that script, so a wording fix is a one-line change and a diff. `pixi run -e art figures`
+  regenerates them; `--check` says whether the committed files are what the script produces
+  (labels and geometry in any environment, byte for byte in `art`, which has the typeface).
+- **Both formats are committed, and a page names neither.** `docs/_static/figures/<stem>.svg`
+  and `<stem>.png` sit side by side and a page writes `_static/figures/<stem>.*`. The HTML
+  build takes the SVG. The PDF build takes the PNG, because rinohtype accepts only PDF, PNG
+  and JPEG: a figure that points at an `.svg` makes `sphinx-build -b rinoh` exit 2. Text is
+  baked to outlines from the lock-pinned typeface, so neither format depends on the fonts of
+  the machine that renders it.
+- **The alt text is a full description, and the prose beside the figure states the same
+  facts.** The Markdown builder, which `llms-full.txt` is made from, keeps a figure's alt text
+  and drops its caption. A fact that lives only in a picture or a caption is a fact the
+  single-file corpus does not have.
+- **Every label is traceable.** The test file holds a table from each label on each figure to
+  the sentence on a docs page that backs it, and runs the behaviour the figure draws. A label
+  with no entry fails; so does an entry whose sentence is no longer on the page. Rewording a
+  backing sentence therefore means updating the table in the same change, which is the point.
+
+`README.md` is also the PyPI project page, and PyPI does not resolve relative image paths, so
+the README embeds the PNGs by absolute URL on `main`. No Mermaid anywhere: it renders on
+GitHub and nowhere else we publish.
+
 ---
 
 ## 4. `llms-full.txt` must be sufficient on its own
