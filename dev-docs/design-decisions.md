@@ -2846,8 +2846,8 @@ event loop it holds the loop for the length of the round trip. Reading a log bac
 request per record.
 
 **One chain is one serialization point, and that is a limit.** Measured on 2026-12-21 with
-the provider-neutral code over the in-memory store, a fixed delay on every operation and up
-to sixty-four trails in one process; the results were the same in round trips at delays of
+`scripts/measure_audit_contention.py`: the provider-neutral code over the in-memory store, a
+fixed delay on every operation and up to sixty-four trails in one process; the results were the same in round trips at delays of
 15 ms and 50 ms where both were run. The log as a whole lands about one record per three
 round trips however many instances write, because a writer that lost a position needs three
 requests to try the next. A record is refused once it has lost seventeen positions to other
@@ -2860,8 +2860,10 @@ all started at the same moment: fewer records wait at once, but a writer that la
 back and lands ahead of one still waiting. A writer with no pause between records keeps winning, because it needs
 one request where a loser needs three: eight such writers lost 3%. In every run the log held
 exactly the records that were reported as landed and verified as one chain, so the failure
-is the admitted one. The documentation states these figures and says they measure the
-algorithm, not S3. This is accepted for the release: the target is production recording
+is the admitted one. The documentation states the magnitudes in words, names the script and
+says it measures the algorithm, not S3; the figures stay here. (0.4.0 shipped the figures
+themselves on the deployment page, against the rule on measured figures in shipped text;
+corrected in the release after.) This is accepted for the release: the target is production recording
 exceptions and named actions, which is far under the limit, and development recording
 everything from few instances. Three things would move the limit and none is done: after a
 conflict at N the sink has already read record N, so the next attempt could go to N+1
