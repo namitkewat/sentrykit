@@ -7,6 +7,15 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+## [0.4.1] - 2026-12-21
+
+A release for the documentation. The library decides, records and hashes exactly as 0.4.0
+does: one docstring is corrected under `src/` and nothing else changes there, so there is
+nothing to upgrade for. What changes is what you read. The guide now starts from someone
+who has never used a policy engine, with figures, a Cedar primer and a glossary, and it
+corrects several statements that were wrong in the pages 0.4.0 shipped, a Cedar example
+that did not parse among them.
+
 ### Added
 
 - **Six figures, in the docs and the README**: one call's path through `@protect`; one call
