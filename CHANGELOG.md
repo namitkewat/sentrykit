@@ -7,6 +7,18 @@ All notable changes to this project are documented here. Format follows
 
 <!-- Add an entry in the *fix & document* step of each loop iteration. -->
 
+## [0.4.0] - 2026-12-21
+
+sentrykit for instances that share no disk, and a way to prove a backend you wrote. Grants
+and the audit log can be kept in an S3 bucket behind the new `s3` extra, the checks the
+shipped backends pass are importable as a conformance kit, and `sentrykit grant` writes
+constraint grants. Code written against 0.3 needs no change; `sentrykit[all]` now installs
+`boto3`. The one fix is to the audit trail, and no shipped sink was affected by it. Two
+things to read before relying on the bucket: the
+S3 backend is verified against an emulator and has not been run by the project against a
+real bucket, and one shared audit log admits a limited number of records a second, which
+the deployment page states.
+
 ### Added
 
 - **`sentrykit grant --constraint ARGUMENT=JSON` writes a per-argument constraint grant from
