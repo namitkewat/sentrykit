@@ -1,10 +1,29 @@
 # Audit & compliance
 
-By default sentrykit emits one hash-chained record per authorization decision — allow *and*
-refusal — and per admin grant mutation. The yearly audit report is meant to be a query over
-that stream, not an afternoon of reading logs.
+**In one minute.**
 
-"By default" is doing work in that sentence. A host can say, per action, that less is
+- By default sentrykit emits one hash-chained record per authorization decision — allow *and*
+  refusal — and per admin grant mutation, which is a grant made or revoked. Nothing is
+  written until an audit sink is configured.
+- Sensitive values are masked before a decision record is written, never when it is read. A
+  mutation record is the exception: it is not masked.
+- *Hash-chained* means each record's hash covers the hash of the record before it. Verifying
+  the chain detects a record that was edited or deleted from the middle. It cannot detect
+  records removed from the end, or a whole log rewritten by someone who can write the file.
+  The chain detects tampering and does not prevent it.
+- A host can choose, per action, to record less or more, and the log says so itself when
+  decisions were left out.
+- `sentrykit audit-report` turns a window of the log into a report.
+
+**Read this when** you are turning the audit trail on, choosing what it records, or working
+out what a verified log does and does not prove. **Before it:** [Concepts](concepts.md), and
+[Policies & patterns](policies.md) for obligations and grants. **After it:**
+[Plugins & extensions](plugins.md) for the sinks themselves, and [Deployment](deployment.md).
+
+The yearly audit report is meant to be a query over that stream of records, not an afternoon
+of reading logs.
+
+"By default" is doing work in the first line above. A host can say, per action, that less is
 written — and when it does, the log says so itself. It can also ask for more: a second record
 saying whether a call that was allowed then [ran to the end](#whether-the-call-ran-to-the-end).
 See [Choosing what is recorded](#choosing-what-is-recorded).
@@ -13,15 +32,17 @@ The audit log is **not** the operational log. `logging` output is ephemeral, may
 and never contains sensitive values. The audit stream is a data product: masked before it is
 written, hash-chained, and pinned to the exact policy logic that produced it.
 
-It is also a consequence of there having been a gate rather than a property of the database
-underneath: an application without one leaves no trail at all, which is not an empty log.
+It is also a consequence of there having been a gate, the point where each call is allowed or
+refused, rather than a property of the database underneath. An application without one leaves
+no trail at all, which is not an empty log.
 [Attack scenarios](scenarios.md) runs both arms and prints the difference, including a
 two-call sequence whose evidence is only legible in the trail.
 
 ## Turning it on
 
-Nothing is written unless a sink is configured — a library must not start writing files
-merely because it was imported.
+An [audit sink](glossary.md#audit-sink) is the backend that stores the records: a JSONL file,
+a SQLite database, a bucket. Nothing is written unless a sink is configured — a library must
+not start writing files merely because it was imported.
 
 ```python
 from sentrykit import install
@@ -75,9 +96,11 @@ record.provenance             # ({'cedar_id': 'policy0', 'policy_id': 'support-m
 
 The callable received `ACCT-4417-9930`. The sink never did.
 
-Masking reaches the principal's own constraints too, and this is easy to miss: an allow-set
-*enumerates* values, so a record that named one in the clear would be publishing every
-identifier that principal may reach — including peers they never asked for — on every decision.
+Masking reaches the [principal](glossary.md#principal)'s own constraints too, and this is
+easy to miss. An allow-set, the list of values an argument may take, *enumerates* values. A
+record that named one in the clear would be publishing every identifier that principal may
+reach — including peers they never asked for — on every decision.
+
 So for each argument the plan covers, the `allow` members, the `deny` members and the `pattern`
 inside `record.principal.constraints` are masked with the same strategy and the same key as the
 argument itself:
@@ -120,16 +143,17 @@ A sensitive argument's `pattern` is masked where the record describes the constr
 is also withheld from the sentence that explains a rejection, which would otherwise quote it.
 
 One gap worth knowing about: a **mutation** record is not masked. A grant write has no
-determining policies and no protected callable, so nothing declares which of its fields are
-sensitive, and an `attribute` grant's value and the constraint it carries reach the sink as
-written. Keep that in mind when choosing who can read the audit store, and do not carry a
-secret in a principal's attributes.
+determining policies (the policies that decided a request) and no protected callable, so
+nothing declares which of its fields are sensitive. An `attribute` grant's value and the
+constraint it carries reach the sink as written. Keep that in mind when choosing who can read
+the audit store, and do not carry a secret in a principal's attributes.
 
 ### Budgets
 
-A call that a [budget](policies.md#budgets) applies to carries a `budgets` field: one small
-mapping per budget, every value text. For three refunds against a limit of 500 a day — 300,
-200, and a third that does not fit:
+A [budget](policies.md#budgets) is a policy's limit on how much of an action may be spent in
+a window, and a counter store keeps its count. A call that a budget applies to carries a
+`budgets` field: one small mapping per budget, every value text. For three refunds against a
+limit of 500 a day — 300, 200, and a third that does not fit:
 
 ```python
 record.outcome, record.budgets
@@ -159,12 +183,12 @@ never re-rounded by a JSON reader.
 The only argument value in the field is the amount charged. Where the argument a budget sums
 is [sensitive](#masking-runs-before-the-write) — marked `Sensitive`, or named by a masking
 obligation — `charged` is masked exactly as the argument is, so the two digests are the same
-digest, and `used` is masked with it: a usage is a running sum of amounts, and the difference
+digest. `used` is masked with it: a usage is a running sum of amounts, and the difference
 between two records is one of them. The limit, the window and the policy id stay readable.
 
 The field follows the rule the other optional fields follow. A record whose call met no
 budget has no `budgets` key at all, in the line the sink writes and in what `record_hash`
-covers, so a log written by a deployment with no budget is the log it always was and one
+covers. So a log written by a deployment with no budget is the log it always was, and one
 written before the field existed still verifies. Where the field is present it is inside the
 hash: changing a charge, stripping the field, or adding one to a record that had none breaks
 verification.
@@ -191,14 +215,19 @@ disagree with each other — and none of them can fail on what the caller passed
 | an iterator or a generator | its type's name; it is not read, so your function still receives all of it |
 | anything nested more than 32 containers deep | `<nested too deeply>` from that point down |
 
-`rejected` is where a narrowed call becomes reconstructable. It carries one entry per argument
-that did not survive, whatever refused it: a value the caller proposed that violated a rule, a
-value bounded by an [argument ceiling](policies.md#argument-ceilings) declared in reviewed
-policy text, and a default that was *withheld* because it did not satisfy the constraint it
-belongs to. Each entry names the rule it broke and, where the constraint records one, the id
-of the policy or grant that carried it — a ceiling always records one — so "why did this call
-run with `limit=100` when the caller asked for 500" is answered out of the record rather than
-by reconstructing the policy set as it stood that day.
+`rejected` is where a narrowed call becomes reconstructable. A narrowed call is one in which
+a proposed value was rejected and the call went on without it. `rejected` carries one entry
+per argument that did not survive, whatever refused it:
+
+- a value the caller proposed that violated a rule;
+- a value bounded by an [argument ceiling](policies.md#argument-ceilings), the bound on what
+  anybody may pass that is declared in reviewed policy text;
+- a default that was *withheld* because it did not satisfy the constraint it belongs to.
+
+Each entry names the rule it broke and, where the constraint records one, the id of the policy
+or grant that carried it; a ceiling always records one. So "why did this call run with
+`limit=25` when the caller asked for 500" is answered out of the record rather than by
+reconstructing the policy set as it stood that day.
 
 A withheld default reads differently from the other two. The value policy would have supplied
 was itself refused by its own constraint, so the argument was left with no value at all: the
@@ -228,13 +257,16 @@ place masking must not be configurable away.
 | `tokenize` | `token:...` | Reversible, via a vault that is *not* the audit store — so a subject-erasure request can drop the mapping and leave the chain intact but no longer resolvable. |
 
 Plain hashing is not offered. A customer id has too little entropy to survive an unkeyed
-digest, so `hmac` refuses to run without `SENTRYKIT_HMAC_KEY` rather than degrade quietly.
+digest, so `hmac`, a digest keyed with a secret, refuses to run without `SENTRYKIT_HMAC_KEY`
+rather than degrade quietly.
 
 ### Choosing a strategy per field
 
 Three ways, most specific first.
 
-**A policy obligation** — reviewed logic, so it wins:
+**A policy obligation** — reviewed logic, so it wins. An
+[obligation](policies.md#obligations) is an instruction a policy attaches, with
+`@obligations`, to the calls it permits:
 
 ```
 @id("support-may-look-up")
@@ -283,6 +315,23 @@ verify_chain(sink.records)      # ChainVerdict(ok=True, broken_at=None, reason=N
 - **link and sequence checking** catches one that was *deleted*, which would otherwise leave
   every surviving record individually valid.
 
+In the record itself the chain is three fields. `record_hash` is the hash of the whole
+record. `prev_hash` is the `record_hash` of the record before it. `sequence` counts up from
+zero, and the record at sequence zero links to the genesis hash, a fixed value that stands
+in for "no record before this one". An edit is caught at the record that was edited, and a
+deletion from the middle is caught because the link and the sequence no longer line up.
+Records deleted from the end are not caught, because nothing left behind says they were
+there. [The next section](#what-the-chain-detects-and-the-one-thing-it-cannot) says what
+closes that: a copy of the last record's hash kept outside the log, or storage that cannot
+be truncated.
+
+```{figure} _static/figures/hash-chain.*
+:alt: Four audit records in a row, sequences 0 to 3. Each holds a masked decision, a prev_hash and a record_hash; each record's prev_hash is the record_hash of the one before it, and the first is linked to the genesis hash. Below, three cases: a record edited is detected, at that record; a record deleted from the middle is detected, because the link and the sequence no longer line up; records deleted from the end are not detected, because nothing left behind says they were there, and that takes a hash kept outside the log.
+:width: 100%
+
+Each audit record carries the hash of the one before it; verification detects an edit or a gap, and cannot detect records removed from the end.
+```
+
 A `JsonlAuditSink` can verify its own file:
 
 ```python
@@ -328,8 +377,8 @@ has — and verification breaks there rather than a clean chain starting on top 
 ### An intact chain is not a complete log
 
 These are different claims, and the chain can only make the first one. The chain advances only
-on a write that *landed*, so if the sink refuses a record — a full disk, a network partition —
-the records written either side of that gap link to each other perfectly and `verify_chain`
+on a write that *landed*. So if the sink refuses a record — a full disk, a network partition —
+the records written either side of that gap link to each other perfectly, and `verify_chain`
 returns `ok=True` across it.
 
 So a refused record is admitted by the next one that lands:
@@ -360,10 +409,13 @@ count, a `detail` of `compact`, and a completion record with its `error_type` an
 `duration_ms` — which appear only in a log whose host chose the setting that writes them.
 
 A record the sink *refused*, a decision the host chose to *leave out*, and a record a limit
-*turned away* are different facts with different counts. `dropped_since_last_write` is the
-first: something went wrong. `skipped_since_last_write` is the second: something was
-configured. `limited_since_last_write` is the third: somebody without credentials called
-faster than the host said it would record.
+*turned away* are different facts with different counts:
+
+| Count | What it counts | What it tells you |
+| --- | --- | --- |
+| `dropped_since_last_write` | records the sink refused | Something went wrong. |
+| `skipped_since_last_write` | decisions the host chose to leave out | Something was configured. |
+| `limited_since_last_write` | records a limit turned away | Somebody without credentials called faster than the host said it would record. |
 
 One limit worth knowing: the count lives in memory until a record lands, so a process that dies
 while its sink is down takes its unreported count with it. This narrows the window in which a
@@ -380,10 +432,12 @@ except AuthzDenied as denied:
 
 That reaches the error under `fail_mode="closed"`. Under `fail_mode="open"` the trail absorbs
 the failure and the call proceeds, which is what the count on the next record is for.
+[`fail_mode`](concepts.md#fail-modes) is the setting that says which of the two happens, and
+`closed` is its default; [When the sink is down](#when-the-sink-is-down) has the detail.
 
 This is **detection, not prevention**. Preventing a rewrite is the storage layer's job — S3
-Object Lock, WORM media — and no sink that ships does it by itself. The `s3://` sink puts
-the log in a bucket where you can set it:
+Object Lock, write-once (WORM) media — and no sink that ships does it by itself. The `s3://`
+sink puts the log in a bucket where you can set it:
 [deletion denied on the audit prefix, and Object Lock beneath](deployment.md#credentials-and-permissions).
 For other storage, write a sink against the `AuditSink` Protocol and the core will not be
 able to tell it from the built-ins; see [plugins](plugins.md). The chain is what tells you
@@ -401,8 +455,9 @@ since it last looked, and holds the lock until the record is written. Point ever
 the same `jsonl://` path and they produce one chain, with sequence numbers that neither repeat
 nor skip.
 
-The lock coordinates sentrykit writers on one machine. It is advisory, and it is not a
-substitute for a database-backed sink on a network filesystem.
+The lock coordinates sentrykit writers on one machine. It is advisory, which means it holds
+back only programs that take the same lock, and it is not a substitute for a database-backed
+sink on a network filesystem.
 
 **Threads inside one process** are covered by the same critical section: a decision links its
 record, writes it, and advances the chain before the next begins.
@@ -418,13 +473,17 @@ record that landed. Opening a sink only to read or verify a log changes nothing 
 *complete* final line that will not parse is a different thing — nothing sentrykit writes
 looks like that — and the sink still refuses to open over it.
 
-The sink holds one handle open — unless it [rotates](plugins.md#rotating-the-log), when it
-opens the file under the lock for each write so that a segment can be renamed — serializes
-writes behind a lock, and opens with
-`newline="\n"`. All three are forced by measurement rather than taste — on Windows,
-`open(path, "a")` per write is not atomic (8 threads × 200 records produced 1346 of 1600
-lines, three of them malformed), and default text mode writes CRLF, which would make the same
-record hash differently per platform.
+The sink does three things:
+
+- it holds one handle open — unless it [rotates](plugins.md#rotating-the-log), when it opens
+  the file under the lock for each write so that a segment can be renamed;
+- it serializes writes behind a lock;
+- it opens with `newline="\n"`.
+
+All three are forced by measurement rather than taste. On Windows, `open(path, "a")` per
+write is not atomic (8 threads × 200 records produced 1346 of 1600 lines, three of them
+malformed), and default text mode writes CRLF, which would make the same record hash
+differently per platform.
 
 `fsync` costs about 3.7 ms per record against 0.007 ms for a flush, so it is opt-in
 (`jsonl://path?fsync=true`). A flush already survives process death; only a machine crash
@@ -528,8 +587,8 @@ record.skipped_since_last_write   # 1284
 One thousand two hundred and eighty-four decisions were made since the previous record and
 not written, because the scope of their action said so. Like `dropped_since_last_write`, the
 count is inside `record_hash` whenever it is not zero, so it cannot be edited or removed
-without breaking the record it sits on, and a record with nothing to admit omits the field,
-so a log written before the setting existed verifies unchanged. Summing it over a window says
+without breaking the record it sits on. A record with nothing to admit omits the field, so a
+log written before the setting existed verifies unchanged. Summing it over a window says
 how much of that window is not in the log:
 
 ```python
@@ -538,11 +597,14 @@ sum(record.skipped_since_last_write for record in sink.query(window))
 
 The count says how many, not which. It does not name the actions or the principals.
 
-Two limits, stated plainly. The count lives in memory until a record carries it, so a count
-not yet carried when the process exits is lost — and under `none` for every action, no record
-is ever written to carry one. And each process counts its own: with several workers on one
-log, each record carries what *its* writer skipped since that writer last wrote, so the
-figures are meaningful summed over a window and not record by record.
+Two limits, stated plainly:
+
+- **The count lives in memory until a record carries it.** A count not yet carried when the
+  process exits is lost — and under `none` for every action, no record is ever written to
+  carry one.
+- **Each process counts its own.** With several workers on one log, each record carries what
+  *its* writer skipped since that writer last wrote, so the figures are meaningful summed
+  over a window and not record by record.
 
 A decision is only counted if it was about a call somebody made. `Governor.explain` and a
 `plan(record=False)` probe — filtering a tool manifest, a test asking what would happen — are
@@ -789,10 +851,13 @@ Where it is written is the `@protect` wrapper, because that is the first point a
 action is known. A boundary that finds no credentials refuses nothing itself — it establishes
 no principal and lets the request through to fail closed at the protected call — so a
 request that never reaches a protected callable is not a refused call and leaves no record.
-Three things that look similar are not recorded either: `require_principal()` called by your
-own code, which is your check and not a protected call; a tool manifest that shows an
-anonymous caller nothing, which is a listing and not a call; and asking
-`sentrykit.testing.explain` why a call would be refused.
+
+Three things that look similar are not recorded either:
+
+- `require_principal()` called by your own code, which is your check and not a protected
+  call;
+- a tool manifest that shows an anonymous caller nothing, which is a listing and not a call;
+- asking `sentrykit.testing.explain` why a call would be refused.
 
 ### Limiting records of calls with no principal
 

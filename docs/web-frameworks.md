@@ -1,18 +1,42 @@
 # Web frameworks
 
-sentrykit guards HTTP handlers with the same `@protect` decorator it guards everything else
-with. The framework contributes one small object — a **context provider** — and nothing else
-changes.
+**In one minute.**
 
-A provider does exactly two things:
+- `@protect` guards an HTTP handler with the same decorator that guards every other function.
+  The framework contributes one small object, a **context provider**.
+- The provider establishes who is calling when a request starts, releases that when it ends,
+  and renders a refusal as an HTTP response.
+- Your application says *who* the caller is. The grant store says *what they may do*.
+- By default a value the caller may not pass is rejected and their own default fills the gap,
+  so the route still returns its ordinary response.
+- A call that cannot proceed at all maps to one HTTP status per error, identically on FastAPI
+  and Flask.
 
-1. **Establishes** ambient context at the request boundary: it turns the framework's request
-   into a principal (via your auth) and an environment (`channel`, `request_id`), and releases
-   both when the request ends.
-2. **Renders** a refusal as an HTTP response carrying the `_authz` envelope.
+**Read this when** you are putting sentrykit in front of FastAPI or Flask routes.
+**Before it:** [Cedar in five minutes](cedar-primer.md), [Quickstart](quickstart.md) and
+[Concepts](concepts.md). **After it:** [Agent tooling](agents.md) and
+[Policies & patterns](policies.md).
+
+A context provider does exactly two things:
+
+1. **Establishes** [ambient context](glossary.md#ambient-context) at the request boundary. It
+   turns the framework's request into a [principal](glossary.md#principal) (via your auth)
+   and an environment (`channel`, `request_id`), and releases both when the request ends.
+   *Ambient* means the two are held for the length of the request, so no function has to
+   pass them along.
+2. **Renders** a refusal as an HTTP response carrying the `_authz`
+   [envelope](glossary.md#envelope), the report of what was decided.
 
 Everything between those two points — the gate, argument filtering, default injection,
 validation, the audit record — is the framework-agnostic core, unchanged.
+
+That core is one path, and every call takes it. The caller proposes a call. `@protect` puts
+it to the gate, where Cedar allows or denies it. The argument layer then filters the proposed
+arguments, fills in defaults and validates the result. The function runs, and its result goes
+back to the caller with the `_authz` envelope. Where an audit sink is configured, a record of
+the decision is written before the function runs.
+
+[Concepts](concepts.md#the-pipeline) draws this path, step by step.
 
 ```bash
 pip install "sentrykit[fastapi]"
@@ -52,11 +76,14 @@ def list_orders(region: str | None = None) -> dict[str, object]:
 ```
 
 The route declares `region: str | None = None` and forwards only what the caller actually sent.
-That is deliberate: an argument the caller omitted is the one policy fills in from their
-defaults, so a route that substituted its own value first would leave nothing to inject — an
-absent argument has to stay expressible at the boundary. The bounds those defaults sit inside
-come from the principal's grants, and a reviewed policy may declare an
-[argument ceiling](policies.md#argument-ceilings) that intersects with them.
+That is deliberate. An argument the caller omitted is the one policy fills in from their
+defaults, so a route that substituted its own value first would leave nothing to inject. An
+absent argument has to stay expressible at the boundary.
+
+The bounds those defaults sit inside come from the principal's
+[grants](glossary.md#grant), the per-principal data the grant store holds. A reviewed policy
+may also declare an [argument ceiling](policies.md#argument-ceilings), the widest value
+anybody may pass for an action, and the ceiling intersects with the grants.
 
 `protect_app` does two things, and each is available on its own:
 
@@ -69,7 +96,7 @@ come from the principal's grants, and a reviewed policy may declare an
 ### Establish in middleware, or in an `async` dependency — never in a sync one
 
 `SentrykitMiddleware` is pure ASGI. It establishes before calling the rest of the stack and
-releases in a `finally`, so the principal reaches **both** `async def` and `def` routes: a
+releases in a `finally`, so the principal reaches **both** `async def` and `def` routes. A
 sync route runs in an AnyIO worker thread, and `anyio.to_thread.run_sync` copies the context
 into it.
 
@@ -84,20 +111,20 @@ from sentrykit.integrations.fastapi import context_dependency
 def list_orders() -> dict[str, object]: ...
 ```
 
-!!! warning "A synchronous dependency cannot establish context"
-    A `def` dependency runs in its own AnyIO worker thread with a *copy* of the context. Its
-    `establish()` is discarded the moment it returns, and every protected call downstream then
-    fails closed. sentrykit ships no sync-dependency form, so there is nothing to reach for by
-    mistake — but if you write your own establishment hook, it must be `async`.
+> **Warning: a synchronous dependency cannot establish context.** A `def` dependency runs in
+> its own AnyIO worker thread with a *copy* of the context. Its `establish()` is discarded the
+> moment it returns, and every protected call downstream then fails closed: with no principal,
+> the call is denied. sentrykit ships no sync-dependency form, so there is nothing to reach
+> for by mistake — but if you write your own establishment hook, it must be `async`.
 
 One further difference: the dependency's teardown unwinds *below* Starlette's
 `ExceptionMiddleware`, so ambient context is already released by the time a refusal is
 rendered. That costs nothing, because refusals are rendered from the exception rather than from
 ambient state.
 
-!!! note "Do not declare a `response_model` on a governed route"
-    The engine attaches the `_authz` envelope to the returned mapping. A `response_model`
-    validates the return value against a schema that does not mention `_authz` and strips it.
+> **Note: do not declare a `response_model` on a governed route.** The engine attaches the
+> `_authz` envelope to the returned mapping. A `response_model` validates the return value
+> against a schema that does not mention `_authz` and strips it.
 
 ## Flask
 
@@ -126,15 +153,20 @@ def list_orders() -> dict[str, object]:
     return search_orders(**proposed)
 ```
 
-`protect_app` registers four things: a `before_request` hook that establishes, an
-`after_request` hook that adds the narrowing headers, a `teardown_request` hook that releases,
-and the error handlers. Flask runs them in the order
-`before_request → view → errorhandler → teardown_request`, so a refusal is rendered while the
-principal is still ambient and released immediately afterwards.
+`protect_app` registers four things:
+
+- a `before_request` hook that establishes;
+- an `after_request` hook that adds the narrowing headers, `x-sentrykit-narrowed` and
+  `x-sentrykit-narrowed-arguments`, when a call in the request was narrowed;
+- a `teardown_request` hook that releases;
+- the error handlers.
+
+Flask runs them in the order `before_request → view → errorhandler → teardown_request`, so a
+refusal is rendered while the principal is still ambient and released immediately afterwards.
 
 ### Governing one blueprint
 
-`protect_blueprint` scopes all three to a single blueprint, so an ungoverned surface can live
+`protect_blueprint` scopes all four to a single blueprint, so an ungoverned surface can live
 beside a governed one under the same app:
 
 ```python
@@ -162,23 +194,23 @@ That split is the point. Your web layer answers *who is this*; the grant store a
 may they do* — roles, group edges, per-argument constraints and expiries, all resolved before
 the principal reaches the decision path. Neither half needs to know about the other.
 
-An id the store has never heard of behaves exactly like no id at all: the request proceeds
+An id the store has never heard of behaves exactly like no id at all. The request proceeds
 unauthenticated and is refused at the first protected call, which is a refusal the caller can
 be shown rather than a stack trace at the boundary.
 
-A provider built from a DSN (`fastapi://`, `flask://`) has no application auth to call into, so
-it reads a header instead — `x-sentrykit-principal` by default, or `?header=x-user`. That suits
-an example app or a service behind a gateway that has already authenticated the caller, and
-nothing else.
+A provider built from a [DSN](glossary.md#dsn) — a `scheme://` string that names a plugin,
+here `fastapi://` or `flask://` — has no application auth to call into, so it reads a header
+instead: `x-sentrykit-principal` by default, or `?header=x-user`. That suits an example app or a
+service behind a gateway that has already authenticated the caller, and nothing else.
 
 That header-reading provider is something you choose, never something you arrive at. Wiring
-an application with no provider passed and none installed is a `ConfigurationError`: the
+an application with no provider passed and none installed is a `ConfigurationError`. The
 alternative would be to fall back to trusting a header, and an application that wired its
 real `identify` one line too late would be served by that instead.
 
 `identify` is an ordinary function, not a coroutine — the principal is established before the
-request is handled — and it may refuse the request itself: on FastAPI, an `HTTPException`
-raised from it is answered with that status rather than a 500.
+request is handled. It may refuse the request itself: on FastAPI, an `HTTPException` raised
+from it is answered with that status rather than a 500.
 
 A provider built with no `identify` says so, once, when it is constructed:
 
@@ -222,7 +254,7 @@ tracing, and a policy must never decide anything on it.
 
 Most rejected arguments never reach a status code. Under the default `arg_handling="lenient"`
 an over-broad value is rejected, the principal's own default fills the gap, and the route
-returns its ordinary response with the rejections named in the `_authz` envelope; the statuses
+returns its ordinary response with the rejections named in the `_authz` envelope. The statuses
 below are for a call that cannot proceed at all.
 
 Every sentrykit error maps to one status, identically on both frameworks:
@@ -239,10 +271,11 @@ A missing principal is a 403 rather than a 401 on purpose: sentrykit is not the 
 and has no `WWW-Authenticate` challenge to offer, so claiming otherwise would send callers to a
 scheme it knows nothing about.
 
-A call over a [declared budget](policies.md#budgets) is the one refusal that waiting fixes,
-so it is the one that says how long. The response is a 429 whose `Retry-After` header is the
-number of whole seconds until the budget's window resets, and the same number is in the body
-as `retry_after_seconds`:
+A [declared budget](policies.md#budgets) is a policy's limit on how much of an action may be
+spent in a window. A call over one is the one refusal that waiting fixes, so it is the one
+that says how long. The response is a 429 whose `Retry-After` header is the number of whole
+seconds until the budget's window resets, and the same number is in the body as
+`retry_after_seconds`:
 
 ```json
 {
@@ -289,9 +322,10 @@ both reach the refusal body:
 | `verbose` | Adds the `allowed` set a caller needs in order to retry, and the input pydantic rejected. |
 | `debug` | Adds `determining_policies` and the Cedar engine errors behind a refusal. |
 
-`redaction` applies here too. For an argument marked `Sensitive`, the rejected input and the
-values of its allow-set, deny-set and pattern are shown as `[redacted]`, and the pattern is
-left out of the reason; bounds are still shown.
+`redaction` applies here too. An argument's constraint may carry an allow-set (the values it
+may take), a deny-set (the values it may not), a pattern and numeric bounds. For an argument
+marked `Sensitive`, the rejected input and the values of its allow-set, deny-set and pattern
+are shown as `[redacted]`, and the pattern is left out of the reason; bounds are still shown.
 
 Refusal bodies are built **from the exception**, never from ambient state. A sync route runs in
 a worker thread whose context copy is discarded on return, so `last_envelope()` is simply empty
@@ -319,8 +353,8 @@ Three things about that example:
 - **The resource is the one the call names.** `resource=` takes a function of the arguments.
   A fixed resource on a route that takes an id authorizes the fixed one and then serves
   whichever id the caller sent. The function returns an `EntityRef`, where the type is written
-  by you and the id comes from the call; text is refused, because a uid assembled from what
-  the caller sent would let the caller pick the type.
+  by you and the id comes from the call. Text is refused, because a uid (Cedar's `Type::"id"`
+  name for an entity) assembled from what the caller sent would let the caller pick the type.
 - **What the framework injects is not an argument.** `request` and `db` are passed through to
   your function and appear nowhere else — not in `context.args`, not in the audit record, not
   in the envelope. That is recognised for any parameter annotated with a Starlette, FastAPI,
@@ -358,10 +392,10 @@ envelope. It knows nothing about sentrykit, and sentrykit knows nothing about it
 callable is an ordinary function that happens to be governed, and the body below the decorator
 is yours.
 
-!!! warning "Thread-pool offload needs `bind_context`"
-    Ambient context follows `await` and `asyncio.to_thread`, and the frameworks' own sync-route
-    offload. It does **not** follow a bare `ThreadPoolExecutor.submit`. Wrap those calls with
-    `sentrykit.bind_context(fn, *args)`, or the principal is lost and the call fails closed.
+> **Warning: thread-pool offload needs `bind_context`.** Ambient context follows `await` and
+> `asyncio.to_thread`, and the frameworks' own sync-route offload. It does **not** follow a
+> bare `ThreadPoolExecutor.submit`. Wrap those calls with `sentrykit.bind_context(fn, *args)`,
+> or the principal is lost and the call fails closed.
 
 ## The lifecycle rule: establish at the boundary, release at teardown
 
@@ -387,8 +421,9 @@ finally:
 
 ## Wiring by DSN
 
-Both providers are registered under the `sentrykit.context_providers` entry-point group, so a
-process can be configured entirely from strings:
+Both providers are registered under the `sentrykit.context_providers` entry-point group, the
+standard way an installed Python package advertises a plugin. So a process can be configured
+entirely from strings:
 
 ```python
 install(policy_source="file://./policies", grant_store="memory://", context_provider="fastapi://")
@@ -399,12 +434,12 @@ install(policy_source="file://./policies", grant_store="memory://", context_prov
 A third-party framework adapter publishes into the same group and is reachable the same way —
 see [Plugins & extensions](plugins.md).
 
-!!! note "`protect_app` resolves its provider when you call it"
-    On both frameworks `protect_app` (and Flask's `protect_blueprint`) settle which provider
-    they wire at the moment they are called, so `install(context_provider=...)` must come
-    first — or pass `provider=` yourself. Calling it with neither is an error rather than a
-    silent default. Only FastAPI's `SentrykitMiddleware` and `context_dependency()`, added by
-    hand with no provider, look the installed one up on each request.
+> **Note: `protect_app` resolves its provider when you call it.** On both frameworks
+> `protect_app` (and Flask's `protect_blueprint`) settle which provider they wire at the
+> moment they are called, so `install(context_provider=...)` must come first — or pass
+> `provider=` yourself. Calling it with neither is an error rather than a silent default. Only
+> FastAPI's `SentrykitMiddleware` and `context_dependency()`, added by hand with no provider,
+> look the installed one up on each request.
 
 ## Runnable examples
 
@@ -477,8 +512,9 @@ app replaces with its session, its bearer token or its gateway's assertion. Noth
 
 ### Who the three principals are
 
-No policy file names a person. Roles, entity edges and per-argument constraints are all grant
-data:
+No policy file names a person. Roles, entity edges (the
+[parent links](cedar-primer.md#entities-and-in) that Cedar's `in` follows) and per-argument
+constraints are all grant data:
 
 | Principal | Role | Place in the graph | Argument constraints |
 | --- | --- | --- | --- |
@@ -490,8 +526,8 @@ Between them the grant data uses the whole constraint vocabulary — allow-set, 
 pattern, minimum, maximum, default — at least once each.
 
 The orders are in the graph as well. Every order on the desk is an entity under the project
-that holds its region — `eu` and `uk` orders in `Project::"orders-eu"`, `us` orders in
-`Project::"orders-us"` — so alice and dana may read the EU and UK orders, bob may read the US
+that holds its region: `eu` and `uk` orders in `Project::"orders-eu"`, `us` orders in
+`Project::"orders-us"`. So alice and dana may read the EU and UK orders, bob may read the US
 ones, and each is refused the other project's. A read is
 [decided per order](#one-route-decided-against-the-order-each-request-names), against the one
 the request names.
@@ -595,7 +631,9 @@ the ceiling says 100, her value is thrown away — and a signature default of 10
 ### Two rules that read more than the principal
 
 `policies/20-refunds.cedar` permits support to issue refunds unconditionally and then puts two
-narrow `forbid` rules over it. Each decides on something no per-argument rule could express.
+narrow `forbid` rules over it. A `forbid` that matches denies the call
+[whatever any `permit` says](cedar-primer.md#three-rules-of-the-engine). Each of the two
+decides on something no per-argument rule could express.
 
 **One argument together with the principal.** `refunds-above-the-desk-limit-need-an-admin`
 refuses anything over 1000 from a caller who is not an admin. Flows 18 and 19 are the same
@@ -639,8 +677,9 @@ Flow 17 separates the two layers, which is easy to conflate: at `amount=900` the
 because 900 is under the desk limit of 1000 — and alice's own grant then rejects the value and
 refills it with 50.
 
-Both refusals are **named** denies. A `forbid` that fires is determining, so at
-`verbosity="debug"` alice's envelope carries
+Both refusals are **named** denies. A `forbid` that fires is
+[*determining*](glossary.md#determining-policy): it is the policy that decided the request.
+So at `verbosity="debug"` alice's envelope carries
 `"determining_policies":["refunds-above-the-desk-limit-need-an-admin"]`. The refusals in flows
 8 and 14 read the other way. No permit matched either request — none lets an auditor search,
 and the one that lets bob read covers the orders in his own project, not the one flow 8 asks
@@ -727,9 +766,10 @@ a background job does.
 
 ### One route, decided against the order each request names
 
-Flows 7 and 8 are the same read from two people, and what decides them is Cedar's entity
-hierarchy, not a role. `read_order` declares what it is authorized against as a function of the
-call, so each request is decided against the order its URL names:
+Flows 7 and 8 are the same read from two people, and what decides them is Cedar's
+[entity hierarchy](cedar-primer.md#entities-and-in), not a role. `read_order` declares what
+it is authorized against as a function of the call, so each request is decided against the
+order its URL names:
 
 ```python
 def _the_order_named(arguments: Mapping[str, object]) -> EntityRef:

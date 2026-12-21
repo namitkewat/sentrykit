@@ -9,9 +9,21 @@ audit sink is configured, what was decided is written to a masked, hash-chained 
 One `@protect` decorator does all of it, on a web route, a plain function or an agent tool
 alike.
 
-Start with the [quickstart](quickstart.md) for a working example in six steps, then
-[concepts](concepts.md) for the pipeline, the constraint model, the two kinds of failure, and
-how nested relationships — team, project, delegation — are resolved underneath by Cedar's
+The same call can therefore end three ways: it runs as asked, it is narrowed and continues,
+or it is refused before the function runs.
+
+```{figure} _static/figures/one-call-three-outcomes.*
+:alt: One call, search_orders(customer_id="c-1", region="us", limit=500), proposed by three principals. A support principal with no argument constraints passes the gate and the call runs as asked. A support principal granted only region "eu" and a limit of 1 to 50, with defaults "eu" and 10, passes the gate; both values are rejected, her own defaults fill the gaps, and the call runs with region "eu" and limit 10, not 50. A guest is denied at the gate and the function never runs.
+:width: 100%
+
+The same call ends three ways: it runs as asked, it is narrowed and continues, or it is refused.
+```
+
+If you have never used a policy engine, start with [Cedar in five minutes](cedar-primer.md):
+what a policy is, how a request is decided, and where sentrykit takes over from Cedar. Then
+the [quickstart](quickstart.md) is a working example in six steps, and
+[concepts](concepts.md) covers the pipeline, the constraint model, the two kinds of failure,
+and how nested relationships — team, project, delegation — are resolved underneath by Cedar's
 entity hierarchy.
 
 ## What is here
@@ -42,6 +54,7 @@ chain, and [Plugins & extensions](plugins.md) covers writing a sink.
 :maxdepth: 2
 :caption: Guide
 
+cedar-primer
 quickstart
 concepts
 web-frameworks
@@ -52,6 +65,7 @@ testing
 audit
 plugins
 deployment
+glossary
 ```
 
 ```{toctree}

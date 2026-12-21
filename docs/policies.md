@@ -1,12 +1,32 @@
 # Policies & patterns
 
+**In one minute.**
+
+- Policy logic is Cedar text in `.cedar` files, loaded from a directory. Several sources
+  combine by union.
+- sentrykit reads three annotations on a policy: `@obligations` says what must also happen,
+  `@constraints` declares an argument ceiling that holds for everybody, and `@budget` says how
+  much may be spent in a window.
+- A ceiling and a principal's grant intersect, so the tighter of the two applies. A value
+  above the ceiling is rejected and, by default, the principal's own default fills the gap.
+- Thirteen ready-made patterns ship as a policy pack. Adopting one means putting an attribute
+  on an entity.
+- Grants — roles, parent edges, attributes and per-argument constraints — are data in a grant
+  store. `sentrykit grant` and `sentrykit revoke` change them, and both commands are governed
+  by policy and audited.
+
+**Read this when** you are about to write your own policies, adopt a shipped pattern, or hand
+out grants. **Before it:** [Cedar in five minutes](cedar-primer.md) and
+[Concepts](concepts.md). **After it:** [Testing your policies](testing.md) and
+[Audit & compliance](audit.md).
+
 Cedar separates *policy logic* from *entity data*, and sentrykit leans on that split hard:
 
 - **Policy logic lives in files** under version control. It changes by review, and git
   history is the change-control evidence an auditor asks for.
-- **Grants are data** in a mutable store. A role is a parent edge, a per-argument limit is an
-  attribute, a time-boxed grant is a timestamp. "Add role" is CRUD — reviewed policy logic
-  never changes at runtime.
+- **Grants are data** in a mutable store. A role is a parent edge (the link Cedar's `in`
+  follows from a principal up to the role), a per-argument limit is an attribute, a time-boxed
+  grant is a timestamp. "Add role" is CRUD — reviewed policy logic never changes at runtime.
 
 A [policy pack](#the-shipped-policy-pack) ships with the library — RBAC, groups,
 ownership, delegation, expiry, break-the-glass, separation-of-duties, JIT elevation, tenant
@@ -36,17 +56,22 @@ carries obligations and provenance is keyed by those numbers. Prefixing filename
 text, the same on every operating system, so a directory hashes identically on a Windows
 laptop and a Linux server.
 
+An *annotation* is a label on a policy, written `@name("value")`. Cedar stores it and never
+acts on it.
+
 An `@id` is for people. A decision is joined to its policies by Cedar's own positional id, so
 two policies that declare the same `@id` are each still enforced exactly as written — a
 ceiling on one is not lost to the other. What a shared id costs is clarity: a refusal that
 names `orders` cannot say which one. `sentrykit policy validate` warns about it, and it is
 usually a stale copy of a file left in the directory.
 
-sentrykit reads two annotations, `@constraints` and `@obligations`. Cedar accepts any
-annotation name and gives none a meaning, so `@constraint` or `@Obligations` would parse,
-validate and enforce nothing; a name one slip from either is refused at load.
+sentrykit reads three annotations: `@constraints`, `@obligations` and `@budget`. Cedar accepts
+any annotation name and gives none a meaning, so `@constraint`, `@Obligations` or `@budgets`
+would parse, validate and enforce nothing; a name one slip from any of the three is refused
+at load.
 
-`entities.json` holds the **stable** graph — roles, teams, tools — in Cedar entity JSON:
+`entities.json` holds the **stable** graph — roles, teams, tools — in Cedar entity JSON. An
+[entity](cedar-primer.md#entities-and-in) is anything Cedar knows by name:
 
 ```json
 [
@@ -59,19 +84,26 @@ validate and enforce nothing; a name one slip from either is refused at load.
 
 An attribute that refers to another entity is written with Cedar's `__entity` form, as
 `required_role` is above — that is what lets a policy test `principal in
-resource.required_role`. An entity object may carry `uid`, `attrs` (or its long spelling `attributes`) and `parents`,
-and nothing else: a misspelled key is refused at load rather than read as an entity with no parents.
+resource.required_role`.
 
-Principals never belong here. They arrive per request, materialized from a grant store, so
-one principal's snapshot can never leak into another's decision.
+An entity object may carry `uid`, `attrs` (or its long spelling `attributes`) and `parents`,
+and nothing else. A misspelled key is refused at load rather than read as an entity with no
+parents.
+
+Principals never belong here. They arrive per request, materialized from a *grant store* —
+the mutable store that holds grants — so one principal's snapshot can never leak into
+another's decision.
 
 ### Validation at load, not at runtime
 
-When a `*.cedarschema` is present, the source type-checks the policies against it and raises
-`ConfigurationError` naming the offending policy. Cedar's validator never raises on its own —
-a policy parse error, a schema parse error and a genuine type error all come back as data —
-so a source that did not branch on the result would wire up a policy set that cannot possibly
-permit anything and deny every request for the life of the process.
+A `*.cedarschema` file is a Cedar schema: it declares the entity types, the actions, and
+what the context of each action holds. When one is present, the source type-checks the
+policies against it and raises `ConfigurationError` naming the offending policy.
+
+Cedar's validator never raises on its own: a policy parse error, a schema parse error and a
+genuine type error all come back as data. A source that did not branch on the result would
+wire up a policy set that cannot possibly permit anything, and deny every request for the
+life of the process.
 
 Turn it off per source with `file://./policies?validate=false`.
 
@@ -99,9 +131,11 @@ distinguishable.
 
 ## Obligations
 
-An obligation says what must *also* happen when a call is permitted. It is declared on the
-policy, because "you may do this, provided X" is reviewed logic rather than mutable grant
-data.
+An obligation says what must *also* happen when a call is permitted. The policy below lets
+support look up accounts and attaches two: `hmac:account` has the `account` argument masked
+before the audit write, and `notify:secops` is handed to your application to carry out. An
+obligation is declared on the policy, because "you may do this, provided X" is reviewed logic
+rather than mutable grant data.
 
 ```
 @id("support-may-look-up-accounts")
@@ -118,12 +152,13 @@ annotation key outright. Each entry is `verb:target`:
 
 - **Masking verbs** — `mask`, `redact`, `partial`, `hmac`, `tokenize` — are consumed by
   sentrykit before the audit write. See [Audit & compliance](audit.md).
-- **Everything else** — `notify:secops`, `justify` — is carried on the `_authz` envelope and
-  the audit record for your application to discharge.
+- **Everything else** — `notify:secops`, `justify` — is carried on the `_authz`
+  [envelope](glossary.md#envelope), the report the caller receives, and on the audit record,
+  for your application to discharge.
 
-Obligations come from the determining **permit** policies of a call that proceeds. A
-determining `forbid`'s obligations belong to the denial record instead: they describe what
-must happen about a refusal, not about a call.
+Obligations come from the determining **permit** policies of a call that proceeds — the
+permits that decided it. A determining `forbid`'s obligations belong to the denial record
+instead: they describe what must happen about a refusal, not about a call.
 
 ```python
 result["_authz"]["obligations"]   # ['hmac:account', 'notify:secops']
@@ -131,10 +166,13 @@ result["_authz"]["obligations"]   # ['hmac:account', 'notify:secops']
 
 ## Argument ceilings
 
+An argument ceiling is a bound on an argument that holds for everybody, written in the
+reviewed policy file: "nobody's `limit` exceeds 100 for this action".
+
 Cedar's gate can only **deny**. An argument ceiling is the one thing a policy can declare that
-reaches sentrykit's narrow-and-continue path instead: "you asked for 500, you may not have
-that — here is the call at what you may have" is not expressible as a `forbid`, because a
-`forbid` refuses the call.
+reaches sentrykit's [narrow-and-continue](glossary.md#narrowing) path instead. "You asked for
+500, you may not have that — here is the call at what you may have" is not expressible as a
+`forbid`, because a `forbid` refuses the call.
 
 A ceiling is declared in a `@constraints` annotation whose value is a compact JSON object
 mapping an argument name to the rules that bound it:
@@ -152,14 +190,18 @@ permit (
 The JSON is a Cedar string literal, so its quotes are escaped — that is Cedar's annotation
 grammar, not a sentrykit convention.
 
+This one says that a search this permit allows never runs with a `limit` above 100, or with a
+`region` other than `eu` or `us`.
+
 A ceiling may set `allow`, `deny`, `pattern`, `minimum`, `maximum`, `max_length`, `min_items`,
 `max_items`, `each` and `required`. The value of `each` is another object of rules, for the
 elements of a list argument — `{"regions": {"max_items": 5, "each": {"allow": ["eu", "us"]}}}`
 — and it may set any of those but `required`; see
-[Rules for a list](concepts.md#rules-for-a-list). A ceiling may
-**not** set a `default`: a default is a value, often a per-principal one — someone's tenant id
-— and values belong in grant data, which is why the caller-facing error tells you a default
-exists without telling you what it is.
+[Rules for a list](concepts.md#rules-for-a-list).
+
+A ceiling may **not** set a `default`. A default is a value, often a per-principal one —
+someone's tenant id — and values belong in grant data. That is why the caller-facing error
+tells you a default exists without telling you what it is.
 
 Narrowing is what happens next, and it is reject-and-refill rather than a clamp. A proposal
 above the ceiling is rejected like any other constraint violation, and under the default
@@ -197,8 +239,8 @@ because in both cases the only value available for a bounded parameter is one th
 refuses.
 
 That is what makes a ceiling the maximum it claims to be. Without the check the first case
-would have run at **1000** — more than the 500 the caller was refused — and the second would
-have reported a clean allow, with nothing in the envelope or the record to say a declared bound
+would have run at **1000** — more than the 500 the caller was refused. The second would have
+reported a clean allow, with nothing in the envelope or the record to say a declared bound
 had been passed over. A reviewed file is the artifact a change-control process signs off on,
 and it has to mean what it says against the code it governs.
 
@@ -218,11 +260,19 @@ policy-supplied value from an application-supplied one.
 Policy-declared ceilings and grant-held constraints **intersect**. Allow-sets intersect,
 deny-sets union, bounds move inward, `required` is sticky, and two patterns must both match in
 full. A grant that permits `limit` up to 10 stays capped at 10 under a ceiling of 100 — the
-tighter of the two always applies, in either direction.
+tighter of the two always applies, in either direction. A grant that sets no maximum of its
+own is bounded by the ceiling alone: up to 100, and a value above that is rejected.
+
+```{figure} _static/figures/ceiling-and-grant.*
+:alt: Values of the argument limit on one axis. A ceiling in a reviewed .cedar file says nobody may pass more than 100. A grant in the grant store capped at 10 stays capped at 10, because the grant is the tighter of the two. A grant with no maximum of its own is bounded at 100 by the ceiling, and a value above it is rejected. The two intersect, so the reviewed file states the maximum and a grant can only tighten it.
+:width: 100%
+
+A ceiling in reviewed policy text and a grant in the store intersect: the tighter bound applies.
+```
 
 That is deliberately inverted relative to Cedar's own semantics, where two permits *widen*
 what is allowed. If you want one policy's bound to override another's, the answer is to write
-the grant row rather than to mark a precedence inside the annotation: a combination order
+the grant row rather than to mark a precedence inside the annotation. A combination order
 expressed in data is the first step toward a combination language, and the reviewed file
 should state the maximum anyone may have.
 
@@ -272,9 +322,13 @@ policy validate: policies
 directory. Importing is what protects a callable, so nothing here depends on the framework
 the application is written for. Repeat the option for an application spread over several
 modules. Write `module:factory` when routes are only registered once the application is
-built: a factory that is a plain function is called with no arguments. The command exits
-non-zero when a ceiling names an argument nothing accepts, when the module does not import,
-and when what was imported protects no callable at all — a check against nothing would pass.
+built: a factory that is a plain function is called with no arguments.
+
+The command exits non-zero in three cases:
+
+- a ceiling names an argument nothing accepts;
+- the module does not import;
+- what was imported protects no callable at all — a check against nothing would pass.
 
 Which callables a ceiling is compared with follows the head of the policy that declares it:
 
@@ -287,9 +341,11 @@ Which callables a ceiling is compared with follows the head of the policy that d
 `in` reaches whatever the entity graph makes a member of a named action, and no policy file
 says what that is. So an `in` head is given the benefit of the doubt wherever an action group
 could explain what the command sees, and an error is kept for what is certain. Two cases are a
-warning rather than a failure for the same reason: a ceiling for an action the application
-does not protect, since one policy directory can serve two applications, and a name nobody
-has under an action nothing is protected as.
+warning rather than a failure for the same reason:
+
+- a ceiling for an action the application does not protect, since one policy directory can
+  serve two applications;
+- a name nobody has under an action nothing is protected as.
 
 A callable that takes `**kwargs` accepts any name. A parameter the framework supplies — one
 marked `Injected` — is reported as an error of its own kind: the parameter exists, no caller
@@ -299,10 +355,10 @@ proposes it, and a rule never sees it.
 [Starters](#starters).
 
 The same mistake can be made in the other place a constraint lives. A principal's own
-constraints are [grant data](#per-argument-grants) in a store, and a `constraint` grant on
-`limt` is stored, passes the check the store runs at the write — which asks whether any value
-could satisfy the constraint, not whether the name is real — and bounds nothing. With the
-ceiling above corrected, name the store as well and the command reads it:
+constraints are [grant data](#per-argument-grants) in a store. A `constraint` grant on `limt`
+is stored and bounds nothing. It passes the check the store runs at the write, because that
+check asks whether any value could satisfy the constraint, not whether the name is real. With
+the ceiling above corrected, name the store as well and the command reads it:
 
 ```bash
 sentrykit policy validate ./policies --app myservice.api --grants jsonfile://./var/grants.json
@@ -320,11 +376,14 @@ policy validate: policies
   grants:     failed - 1 constraint grant argument(s) no protected callable accepts
 ```
 
-`--grants` takes a grant store DSN, the same one `sentrykit grants` takes as `--store`, and it
-needs `--app`: a grant names an argument, and only an application says which arguments exist,
-so `--grants` alone is a usage error. The command reads every `constraint` grant in the store,
-for every principal, that is neither revoked nor expired at that moment, and compares the
-argument each one names with the callables a governed call would apply that grant to:
+`--grants` takes a grant store DSN — the `scheme://target` string that names a backend — and
+it is the same one `sentrykit grants` takes as `--store`. It needs `--app`: a grant names an
+argument, and only an application says which arguments exist, so `--grants` alone is a usage
+error.
+
+The command reads every `constraint` grant in the store, for every principal, that is neither
+revoked nor expired at that moment. It compares the argument each one names with the callables
+a governed call would apply that grant to:
 
 | The grant's action | Compared with | A name nothing there accepts |
 | --- | --- | --- |
@@ -355,6 +414,10 @@ What the check does not do:
   store's check, at the write.
 
 ### Ceilings and the fail-open path
+
+The *fail mode* is the setting that says what happens when a policy cannot be evaluated:
+`closed`, the default, refuses the call, and `open` lets it proceed where another permit
+matched cleanly.
 
 A ceiling binds through the permit that declares it, so a ceiling whose permit failed to
 evaluate does not apply. A governor whose bundle declares any ceiling therefore refuses an
@@ -389,10 +452,12 @@ JSON object:
 | `of` | an argument name | The budget is the sum of that argument. Left out, it counts calls. |
 | `scope` | `"principal"` or `"everyone"` | `principal`, the default, gives each principal a budget of their own. `everyone` is one budget shared by every caller the permit matches. |
 
-A budget needs two things beside it. The policy must declare an `@id`, because the count is
-kept under it: editing the file, or adding a policy above this one, then leaves the count where
-it is, and renaming the policy starts it again. And the deployment must name a **counter
-store**, which is where the count lives:
+A budget needs two things beside it:
+
+- **The policy must declare an `@id`**, because the count is kept under it. Editing the file,
+  or adding a policy above this one, then leaves the count where it is, and renaming the
+  policy starts it again.
+- **The deployment must name a counter store**, which is where the count lives:
 
 ```python
 install(policy_source="file://./policies", counters="sqlite://./var/sentrykit.db")
@@ -425,12 +490,16 @@ value, after any narrowing, or the callable's own signature default where sentry
 nothing for that parameter. A proposal of 400 that is rejected and refilled with the
 principal's default of 25 spends 25.
 
-A budget that sums an argument needs a number to sum. If the value is not a number, is a
-`bool`, is NaN or infinite, or is negative, or if the call has no value for that argument at
-all, the call is refused with `ArgumentRejected`: a call that cannot be counted is not let
-through uncounted, and a negative amount must never add room. So is a number too fine or too
-large to be summed exactly — one with more than eighteen decimal places, or with more than
-thirty-one digits before them.
+A budget that sums an argument needs a number to sum. The call is refused with
+`ArgumentRejected` when:
+
+- the value is not a number, is a `bool`, is NaN or infinite, or is negative;
+- the call has no value for that argument at all;
+- the number is too fine or too large to be summed exactly — one with more than eighteen
+  decimal places, or with more than thirty-one digits before them.
+
+A call that cannot be counted is not let through uncounted, and a negative amount must never
+add room.
 
 When several permits decide a call, **each one's budget is charged, and all of them must have
 room**. The charge is all-or-nothing: if any budget has no room, none is spent. A second
@@ -495,15 +564,17 @@ the same one, and `retry_after_seconds` is still when the current window ends.
 ### When the counter store fails
 
 A counter store that cannot be reached is an engine failure, and
-[`fail_mode`](concepts.md#fail-modes) arbitrates it. Under `closed`, the default, the call is
-refused, with an `engine-error` outcome. Under `open` the call goes ahead, the failure is
-logged, and the record of the call says so: its `engine_errors` names the store and each
-budget is listed with a `status` of `not-charged`.
+[`fail_mode`](concepts.md#fail-modes) arbitrates it:
+
+- Under `closed`, the default, the call is refused, with an `engine-error` outcome.
+- Under `open` the call goes ahead, the failure is logged, and the record of the call says
+  so: its `engine_errors` names the store and each budget is listed with a `status` of
+  `not-charged`.
 
 One case is refused under either mode, as it is for ceilings. A budget binds through the
 permit that declares it, so where a policy fails to *evaluate* the engine cannot say which
-budgets apply — and a governor whose policies declare any budget refuses that engine failure
-rather than let the call through on another permit with nothing counted.
+budgets apply. A governor whose policies declare any budget therefore refuses that engine
+failure rather than let the call through on another permit with nothing counted.
 
 ### What is checked at load
 
@@ -565,12 +636,15 @@ would be a mistake: Cedar's `forbid` always beats any `permit`, so an override i
 as a `forbid` and the result is the same whichever order the sources are read in. That
 order-independence is what makes merging policy from several places safe at all.
 
-```
-# policies/tenant-a/20-restrictions.cedar
+```cedar
+// policies/tenant-a/20-restrictions.cedar
 @id("no-lookups-outside-business-hours")
 forbid (principal, action == Action::"tool.lookup", resource)
 unless { context.now_hour >= 9 && context.now_hour < 18 };
 ```
+
+`now_hour` is a context key the host establishes for this example, as in
+`establish(principal, now_hour=11)`. The engine itself supplies `now`, `channel` and `args`.
 
 Two sources declaring the *same* entity identically is fine — several policy directories may
 each need `Role::"admin"` to exist. Declaring it **differently** is a `ConfigurationError`: an
@@ -611,8 +685,9 @@ declares what it requires, the *grant store* supplies the principal's edges and 
 and the *context* supplies `now`, `channel`, `break_glass`, `on_behalf_of`, `justification`,
 `auth_time`, `acr` and `approved_by`.
 
-Adopting a pattern is therefore a matter of putting an attribute on an entity — which is
-data. The pack's own logic stays reviewed in version control, exactly like your own.
+Adopting a pattern is therefore a matter of putting an attribute — a named value — on an
+entity, which is data. To adopt `rbac`, for example, give a resource a `required_role`. The
+pack's own logic stays reviewed in version control, exactly like your own.
 
 | Pattern | What it decides | Data it reads |
 | --- | --- | --- |
@@ -637,8 +712,8 @@ compared at all.
 
 Every expiry in the pack is written as "refused unless the clock shows the window is open".
 The engine always supplies `now`, so in practice that reads the same as "refused once the
-window has closed" — but a request that somehow carries no clock cannot show a window is
-open, and a principal with an expiry is then refused rather than waved through.
+window has closed". The difference is a request that somehow carries no clock: it cannot show
+a window is open, and a principal with an expiry is then refused rather than waved through.
 
 ```python
 from sentrykit.policy import PATTERNS
@@ -767,10 +842,12 @@ install(
 A delegator the graph does not hold is **not** refused by this policy, and the decision does
 not fail either. Cedar cannot tell an entity it was never given from one that has no
 `suspended` attribute, and refusing both would refuse every delegated call in a deployment
-that never adopted the pattern. One constraint follows from putting an account in the graph:
-if that account also arrives as the acting principal, what the grant store materializes for it
-has to match the graph's entry exactly, or the call is refused with a `ConfigurationError`
-rather than decided on one of two descriptions of the same entity.
+that never adopted the pattern.
+
+One constraint follows from putting an account in the graph. If that account also arrives as
+the acting principal, what the grant store materializes for it has to match the graph's entry
+exactly. Otherwise the call is refused with a `ConfigurationError` rather than decided on one
+of two descriptions of the same entity.
 
 Both policies are forbids and out-vote every permit, the break-the-glass permit included.
 
@@ -798,18 +875,19 @@ with establish(principal, channel="http", auth_time=claims["auth_time"], acr=cla
 
 With a shipped provider, return them from its `environment=` callback. Either way they have to
 come from a token the host has **verified** — the `auth_time` and `acr` claims of an ID token,
-or a session record the host wrote itself — and never from a header or a body the caller
-controls: a caller who can write `auth_time` can write "just now". `auth_time` is epoch
+or a session record the host wrote itself. They must never come from a header or a body the
+caller controls: a caller who can write `auth_time` can write "just now". `auth_time` is epoch
 seconds, or a `datetime`, which is rendered as epoch seconds like every other time.
 
 A request with no `auth_time` or no `acr` is refused, and so is an `auth_time` later than
 `now`. The age is subtracted only after both timestamps are known to lie in range, so no value
-of `auth_time` can make the policy fail to evaluate. A value of the wrong *type* can — Cedar
-has no test for "is a number" — and a policy that fails to evaluate is an engine failure,
-which refuses under the default [fail mode](concepts.md#fail-modes). Under `fail_mode="open"` a
-forbid that fails to evaluate beside a permit that matched cleanly does not forbid, which
-holds for every forbid in the pack: with that mode, a wrongly typed attribute switches the
-pattern off instead of refusing.
+of `auth_time` can make the policy fail to evaluate.
+
+A value of the wrong *type* can — Cedar has no test for "is a number". A policy that fails to
+evaluate is an engine failure, which refuses under the default
+[fail mode](concepts.md#fail-modes). Under `fail_mode="open"` a forbid that fails to evaluate
+beside a permit that matched cleanly does not forbid. That holds for every forbid in the pack:
+with that mode, a wrongly typed attribute switches the pattern off instead of refusing.
 
 `acr` is compared for equality, because which class is stronger than which is the identity
 provider's vocabulary; map several acceptable classes onto the one name before establishing
@@ -891,9 +969,9 @@ install(policy_source=["pack://?schema=true", "file://./policies"])
 ```
 
 A composite concatenates its members' schemas, and an engine built *with* a schema validates
-every request against it — so a pack that contributed one by default would make every request
-naming an action it had never heard of fail to parse, in an application that was working a
-moment earlier. The pack's decisions are identical either way.
+every request against it. A pack that contributed one by default would therefore make every
+request naming an action it had never heard of fail to parse, in an application that was
+working a moment earlier. The pack's decisions are identical either way.
 
 When you do opt in, your schema must declare only what the pack does not. Redeclaring `User`,
 `Role`, `Group`, `Tenant` or `Resource` is a Cedar schema parse error
@@ -958,11 +1036,14 @@ audited and revoked like any other.
 
 ### Starters
 
-Three things do not ship as policy, because each has to name something only you know: a permit
-for the admin actions names your admin role, an [argument ceiling](#argument-ceilings) names
-the arguments of your callables, and a [budget](#budgets) names your own actions and the
-argument it sums. They ship as **starters** instead — complete, valid, commented Cedar files
-to copy into your own reviewed policy directory and edit.
+Three things do not ship as policy, because each has to name something only you know:
+
+- a permit for the admin actions names your admin role;
+- an [argument ceiling](#argument-ceilings) names the arguments of your callables;
+- a [budget](#budgets) names your own actions and the argument it sums.
+
+They ship as **starters** instead — complete, valid, commented Cedar files to copy into your
+own reviewed policy directory and edit.
 
 ```bash
 sentrykit policy starter                       # list them
@@ -995,6 +1076,9 @@ the value that fills the gap when a proposal is rejected is the principal's own,
 `constraint` grant — and the call continues on that default, never on the ceiling's bound.
 
 ## Grants are data
+
+A grant is one piece of data that confers something on a principal. This one puts `bob` in
+the role `support` for two hours, and records who granted it and why:
 
 ```python
 from datetime import UTC, datetime, timedelta
@@ -1029,9 +1113,10 @@ Four kinds of grant:
 | `attribute` | attribute name | A Cedar attribute (`value`) on the principal |
 | `constraint` | argument name | An `ArgumentConstraint` for one argument of one action |
 
-`role` and `parent` are the interesting ones: Cedar computes the transitive closure, so
-*user → team → project → resource* is resolved by policy rather than by a chain of `if`
-statements. That is the offload this library exists for.
+`role` and `parent` are the interesting ones. Cedar computes the transitive closure —
+everything reachable by following parent edges upward — so *user → team → project → resource*
+is resolved by policy rather than by a chain of `if` statements. That is the offload this
+library exists for.
 
 ### Expiry and revocation
 
@@ -1042,7 +1127,7 @@ store.get_principal("bob").roles      # ()
 
 `get_principal` returns a principal with expired and revoked grants already excluded, so the
 decision path never reasons about grant lifecycles. Revocation *marks* the record rather than
-deleting it — "who had what, when" has to survive the withdrawal or the audit trail has a
+deleting it: "who had what, when" has to survive the withdrawal, or the audit trail has a
 hole in it. Pass `include_inactive=True` to `grants_for` to see the history.
 
 Pass an explicit `now=` to make a test deterministic:
@@ -1071,14 +1156,24 @@ store.grant(
 )
 ```
 
-Use `action="*"` for a constraint that applies to every action; an action-specific entry
-refines it. See [Concepts](concepts.md) for how the filter and default injection behave.
+For the action `tool.lookup`, this grant lets bob pass only `eu-west` as `region`, and fills
+in `eu-west` when he passes none.
 
-The store checks the constraint before it stores it. Inverted bounds, an uncompilable pattern,
-a `pattern` or a `max_length` beside a numeric bound — the first two govern a string and a
-bound a number, so nothing satisfies both — a permitted value the constraint's own other rules
-reject, and a default the constraint would refuse are all `ConfigurationError` at the
-`grant()` call rather than a refusal of every call later:
+Use `action="*"` for a constraint that applies to every action; an action-specific entry
+refines it. See [Concepts](concepts.md#argument-constraints) for how the filter and default
+injection behave.
+
+The store checks the constraint before it stores it. Each of these is a `ConfigurationError`
+at the `grant()` call rather than a refusal of every call later:
+
+- inverted bounds;
+- an uncompilable pattern;
+- a `pattern` or a `max_length` beside a numeric bound — the first two govern a string and a
+  bound a number, so nothing satisfies both;
+- a permitted value the constraint's own other rules reject;
+- a default the constraint would refuse.
+
+The last of those looks like this:
 
 ```python
 store.grant(
@@ -1105,7 +1200,9 @@ however they were written; see [What is checked, and when](#what-is-checked-and-
 
 The admin surface is governed CRUD over the grant store — and because `Action::"admin.grant"`
 is an ordinary Cedar action, it is **governed by the same engine it administers** and logged
-into the same sink.
+into the same sink. The *sink* is the audit sink: where audit records are written.
+
+The three commands below grant a role, list a principal's grants, and revoke a grant by id:
 
 ```bash
 sentrykit grant 'User::"ana"' --role oncall --expires 2099-01-01 \
@@ -1133,9 +1230,10 @@ Be clear about what that does and does not establish. `--as`, `--policy`, `--sto
 typing is the operator they name. The CLI makes an administrative change *governed and
 recorded*; what stops someone making one is **write access to the grant store** — file
 permissions, or the credentials of whatever backend holds it. Treat the store as the
-boundary. The one fact not typed in is the operating-system account that ran the command,
-so it is put in the request context as `os_user`: a policy can require it, and the audit
-record keeps it.
+boundary.
+
+The one fact not typed in is the operating-system account that ran the command. It is put in
+the request context as `os_user`: a policy can require it, and the audit record keeps it.
 
 Everything is put in one spelling before policy is asked, so a rule cannot be passed by
 spelling its subject differently: `root` and `User::"root"` are the same principal, and
@@ -1148,7 +1246,7 @@ fails.
 
 `--policy` is **required** on `grant` and `revoke`, and deliberately has no default. The
 obvious default would be the shipped `pack://`, which contains no permit for the admin
-actions — so every mutation would be refused, and you would read a message about your own
+actions. Every mutation would then be refused, and you would read a message about your own
 entitlement when the truth is that no policy source was ever named. A missing `--policy` is a
 usage error instead, before a store or a sink is opened. `sentrykit grants` is read-only and
 ungoverned, so it takes no `--policy`.
@@ -1327,13 +1425,15 @@ redacted and `constraint.default` listed under `masked`.
 
 ### Two records, or one
 
-An allowed mutation writes **two** audit records — the decision that permitted it, then the
-mutation itself — and one that policy refuses writes **one**, the refusal, leaving the store
-untouched. A command run with no operator, or as one the grant store has never heard of, is
-stopped before policy is asked and writes none: there is no principal to make a decision
-about. A constraint grant refused for its spelling, for being unsatisfiable or for the name
-the operator gave it under `--app` is stopped at the same point and writes none either.
-`sentrykit grants` mutates nothing, is ungoverned, and writes none.
+How many audit records a command writes depends on how far it got:
+
+| What happened | Audit records written |
+| --- | --- |
+| Policy allowed the mutation | **Two**: the decision that permitted it, then the mutation itself. |
+| Policy refused the mutation | **One**: the refusal. The store is left untouched. |
+| The command ran with no operator, or as one the grant store has never heard of | None. It is stopped before policy is asked: there is no principal to make a decision about. |
+| A constraint grant was refused for its spelling, for being unsatisfiable, or for the name the operator gave it under `--app` | None. It is stopped at the same point. |
+| `sentrykit grants` | None. It mutates nothing and is ungoverned. |
 
 ### Bootstrapping the first operator
 

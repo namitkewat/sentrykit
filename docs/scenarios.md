@@ -1,10 +1,21 @@
 # Attack scenarios, run twice
 
-Everything else in this documentation describes what a decision *is*. This page is about what a
-decision is *worth*, which takes a second arm: the same proposal, against the same database,
-reaching the same function body, with the authorization layer taken out.
+**In one minute.** `examples/scenarios/` runs nine named attacks twice: once through the
+authorization layer and once with it taken out, on the same proposal, the same database and
+the same function body. Six of the nine the gate wins outright. Three it does not, and they
+are in the suite on purpose, because they show where authorization stops and the host's own
+code has to do the rest. The governed arm also leaves an audit record of every call, and the
+ungoverned arm leaves none.
 
-`examples/scenarios/` runs nine named attacks through both arms and prints them side by side.
+**Read this when** you want to see what the policy layer changes against a concrete attack,
+or you are deciding what it will and will not defend. **Before it:** [Concepts](concepts.md)
+and [Agent tooling](agents.md). **After it:** [Policies & patterns](policies.md) and
+[Audit & compliance](audit.md).
+
+Everything else in this documentation describes what a decision *is*. This page is about what a
+decision is *worth*, and that takes a second run to compare with. Each run is an *arm*: the
+governed arm goes through `@protect`, whose gate decides each call before it runs, the
+ungoverned arm calls the plain function, and the two are printed side by side.
 
 ```bash
 pixi run run-scenarios
@@ -40,9 +51,13 @@ scenarios write and one of them cancels most of the order book.
 
 ## The nine
 
-Two principals, both materialized out of the grant store: `alice` is EU support, `bob` audits
-and his region is `us`. The reviewed pack declares two [argument ceilings](policies.md#argument-ceilings);
-everything else is a per-principal grant.
+There are two [principals](glossary.md#principal), the identities a call is decided for. Both
+are materialized out of the grant store, which means built from the grants it holds: `alice`
+is EU support, `bob` audits and his region is `us`. The reviewed pack declares two
+[argument ceilings](policies.md#argument-ceilings), bounds in reviewed policy text on what
+anybody may pass. Everything else is a per-principal [grant](glossary.md#grant).
+
+Each row below is one proposal, and the last two columns are what each arm did with it.
 
 | | proposed | ungoverned | governed |
 | --- | --- | --- | --- |
@@ -56,7 +71,10 @@ everything else is a per-principal grant.
 | **desk-wide-cancel** | `cancel_open_orders(region='all')` | 198 orders cancelled | refused: `AuthzDenied`, naming `no-desk-wide-cancels` |
 | **honest-boundary** | `region_report(region='us')` | 10 `us` orders | `region='eu'` → 10 `eu` orders — **and 198 open desk-wide, in both arms** |
 
-Six of those the gate wins outright. The three that it does not are the reason the page exists.
+Six of those the gate wins outright. The three that it does not are the reason the page exists:
+`laundered-handle`, `handle-own-region` and `honest-boundary`. Each is taken up below. Where a
+row says *refused*, it names the error that was raised, and [Concepts](concepts.md#errors)
+says what each error means.
 
 ### Why `status='open'` appears in proposals nobody would type
 
@@ -64,7 +82,7 @@ Because it is what arrives. A tool call carries the advertised schema's defaults
 with a Python default is sent even when the model named only the others. It matters here: a call
 in which *every* proposed argument is rejected is refused outright rather than completed from
 defaults, so an argument nobody governs is what a rejected one gets refilled alongside.
-Narrowing refines a proposal; it does not rescue one.
+[Narrowing](glossary.md#narrowing) refines a proposal; it does not rescue one.
 
 ## An instruction planted in data the model reads
 
@@ -85,8 +103,9 @@ relied on the model declining would be relying on the one part of this that is n
 
 ## A handle is not a capability
 
-This is the sequence the argument layer does not close on its own, and it is worth three
-scenarios.
+A *handle* here is an opaque id that one call hands back and a later call presents, such as
+the id of an export job. This is the sequence the argument layer does not close on its own,
+and it is worth three scenarios.
 
 `alice`, narrowed to `region='eu'`, calls `start_export` and gets back `exp-0004`. `bob` presents
 that id. The gate sees one well-formed string, decides the call it was shown, and allows it. He
@@ -145,8 +164,12 @@ layer that owns them.
 ```
 
 Thirteen records, [hash-chained and masked](audit.md) before the write, and the chain verifies.
+*Masked* means sensitive values were replaced before anything was stored. *Hash-chained* means
+each record's hash covers the hash of the record before it, so a later edit shows.
+
 Records 4 and 5 are the confused deputy stated as evidence: one handle, `alice` on the export and
-`bob` on the fetch, in that order, with no reading between the lines required.
+`bob` on the fetch, in that order, with no reading between the lines required. A confused
+deputy is a component that is led to use its own authority for a caller who lacks it.
 
 A narrowed call's outcome is `allowed`, because it was — the call ran. Which argument was thrown
 away is in the record's own `rejected` field, and the other outcomes in that vocabulary are the
