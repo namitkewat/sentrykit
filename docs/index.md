@@ -27,14 +27,16 @@ entity hierarchy.
 | **A command line** | `sentrykit policy validate`, `grant` / `revoke`, and `audit-report` — with the admin surface governed by the very policy it administers. |
 | **Plugins everywhere** | Policy sources, grant stores, audit sinks, counter stores and framework providers are all [Protocol + DSN + entry point](plugins.md), so a third-party backend is indistinguishable from a built-in. |
 
-**Status.** Version 0.1.0, the first release. Everything above is implemented and tested, and
-this is a pre-1.0 library: the public API is typed, documented and covered, and it has not yet
-had to survive anybody else's upgrade. The audit sinks that ship write to memory and to an
-append-only JSONL file; a
-durable write-once backend (S3 Object Lock, an Iceberg table) is a `Protocol` away rather
-than shipped, which matters because until you wire one up the hash chain *detects* tampering
-rather than preventing it. [Audit & compliance](audit.md) covers the chain, and
-[Plugins & extensions](plugins.md) covers writing the sink.
+**Status.** Everything above is implemented and tested, and this is a pre-1.0 library: the
+public API is typed, documented and covered, and it has not yet had to survive anybody else's
+upgrade. The audit sinks that ship write to memory, to an append-only JSONL file, to SQLite
+and, with the `s3` extra, to an S3 bucket. None of them makes the log write-once by itself,
+which matters because the hash chain *detects* tampering rather than preventing it.
+Prevention is the storage's: for the bucket that is deletion denied on the audit prefix and
+S3 Object Lock beneath, both settings of the bucket that
+[Deployment](deployment.md#credentials-and-permissions) describes. A sink for an Iceberg
+table is a `Protocol` away rather than shipped. [Audit & compliance](audit.md) covers the
+chain, and [Plugins & extensions](plugins.md) covers writing a sink.
 
 ```{toctree}
 :maxdepth: 2

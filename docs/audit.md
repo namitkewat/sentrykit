@@ -382,9 +382,12 @@ That reaches the error under `fail_mode="closed"`. Under `fail_mode="open"` the 
 the failure and the call proceeds, which is what the count on the next record is for.
 
 This is **detection, not prevention**. Preventing a rewrite is the storage layer's job — S3
-Object Lock, WORM media — and no such backend ships today. Write one against the `AuditSink`
-Protocol and the core will not be able to tell it from the built-ins; see
-[plugins](plugins.md). The chain is what tells you the prevention failed.
+Object Lock, WORM media — and no sink that ships does it by itself. The `s3://` sink puts
+the log in a bucket where you can set it:
+[deletion denied on the audit prefix, and Object Lock beneath](deployment.md#credentials-and-permissions).
+For other storage, write a sink against the `AuditSink` Protocol and the core will not be
+able to tell it from the built-ins; see [plugins](plugins.md). The chain is what tells you
+the prevention failed.
 
 ### The JSONL sink: several writers, one chain
 
