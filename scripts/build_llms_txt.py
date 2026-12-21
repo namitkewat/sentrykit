@@ -89,6 +89,7 @@ class Page(NamedTuple):
 
 PAGES: Final[tuple[Page, ...]] = (
     Page("index.md", "Guide"),
+    Page("cedar-primer.md", "Guide"),
     Page("quickstart.md", "Guide"),
     Page("concepts.md", "Guide"),
     Page("web-frameworks.md", "Guide"),
@@ -99,6 +100,7 @@ PAGES: Final[tuple[Page, ...]] = (
     Page("audit.md", "Guide"),
     Page("plugins.md", "Guide"),
     Page("deployment.md", "Guide"),
+    Page("glossary.md", "Guide"),
     Page("api/index.md", "API reference"),
     Page("api/sentrykit.md", "API reference", "sentrykit.__all__"),
     Page("api/core.md", "API reference", "sentrykit.decorator.protect"),
@@ -251,21 +253,80 @@ def title_of(text: str) -> str:
     return ""
 
 
+FIGURE: Final = re.compile(r"^!\[(?P<alt>.+)\]\((?P<target>[^()]*)\)$")
+"""A figure, as the Markdown builder writes one: its alt text and a path to an image.
+
+The alt text may itself hold parentheses, so the path is matched as the last pair on the
+line."""
+
+
+OPENER: Final = "**In one minute.**"
+"""The label a Guide page's summary opens with, directly under its title."""
+
+EMPHASIS: Final = re.compile(r"\*+([^*]+)\*+")
+
+
+def _opening_summary(lines: list[str]) -> list[str]:
+    """The first statement of a page's ``In one minute`` opener, as lines of prose.
+
+    The opener comes in two shapes: the label followed by a paragraph on the same line, or the
+    label alone followed by a list. The first is the paragraph; the second is the list's first
+    item with its continuation lines. A page with no opener yields nothing.
+
+    Args:
+        lines: The page's lines after its title.
+
+    Returns:
+        The lines of the summary's first statement, stripped, or an empty list.
+    """
+    body = [line.rstrip() for line in lines]
+    start = next((n for n, line in enumerate(body) if line.strip()), None)
+    if start is None or not body[start].strip().startswith(OPENER):
+        return []
+    rest = body[start].strip()[len(OPENER) :].strip()
+    if rest:
+        found = [rest]
+        for line in body[start + 1 :]:
+            if not line.strip():
+                break
+            found.append(line.strip())
+        return found
+    found = []
+    for line in body[start + 1 :]:
+        stripped = line.strip()
+        if not stripped:
+            if found:
+                break
+            continue
+        if stripped.startswith(("- ", "* ")):
+            if found:
+                break
+            found.append(stripped[2:].strip())
+        elif found:
+            found.append(stripped)
+        else:
+            return []
+    return found
+
+
 def description_of(text: str) -> str:
-    """Lift a one-sentence description from a page's opening paragraph.
+    """Lift a one-sentence description from the top of a page.
 
     Taken from the page rather than written here so that a rewritten page describes itself,
-    instead of drifting away from a summary nobody remembers to update.
+    instead of drifting away from a summary nobody remembers to update. A page that opens with
+    an ``In one minute`` summary is described by that summary's first statement; any other
+    page by its opening paragraph.
 
     Args:
         text: The page's full Markdown.
 
     Returns:
         A single plain sentence, or the empty string when the page opens with something other
-        than a paragraph.
+        than a summary or a paragraph.
     """
-    paragraph: list[str] = []
-    for line in text.splitlines()[1:]:
+    lines = text.splitlines()[1:]
+    paragraph = _opening_summary(lines)
+    for line in [] if paragraph else lines:
         stripped = line.strip()
         if not stripped:
             if paragraph:
@@ -281,6 +342,7 @@ def description_of(text: str) -> str:
         return ""
 
     prose = LINK_TEXT.sub(r"\1", " ".join(paragraph)).replace("`", "")
+    prose = EMPHASIS.sub(r"\1", prose)
     prose = re.sub(r"\s+", " ", prose).strip()
     sentence = re.split(r"(?<=[.?!])\s", prose, maxsplit=1)[0]
     if len(sentence) > SUMMARY_LIMIT:
@@ -294,8 +356,9 @@ def clean(text: str, *, demote: int, anchors: dict[str, str]) -> str:
     """Normalise one rendered page for concatenation.
 
     Demotes every heading so the page sits under the corpus title, rewrites links to sibling
-    pages into fragments of the flattened file, drops the writer's invisible anchors and
-    collapses the blank lines it leaves behind. Fenced code is copied through untouched.
+    pages into fragments of the flattened file, replaces each figure by its description,
+    drops the writer's invisible anchors and collapses the blank lines it leaves behind.
+    Fenced code is copied through untouched.
 
     Args:
         text: The page's Markdown, as the builder wrote it.
@@ -328,6 +391,11 @@ def clean(text: str, *, demote: int, anchors: dict[str, str]) -> str:
         if heading:
             level = min(len(heading.group(1)) + demote, MAX_HEADING_LEVEL)
             line = "#" * level + heading.group(2)
+        figure = FIGURE.match(line)
+        if figure:
+            # The corpus is one text file with no images beside it. A path to one is a link
+            # to nowhere; the description is the figure, as far as this file is concerned.
+            line = f"Figure: {figure.group('alt')}"
         line = DOC_LINK.sub(relink, line)
 
         if not line and out and not out[-1]:
