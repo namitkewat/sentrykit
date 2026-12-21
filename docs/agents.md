@@ -1,57 +1,89 @@
 # Agent tooling
 
-sentrykit governs an agent's tool calls with the same decorator that governs a Flask view. The
-model *proposes* a call; the policy *decides* it — not only whether it may run, but which of the
-proposed arguments survive and what to fill in for the rest. Nothing about a protected
-function's body knows it is being invoked by a language model.
+**In one minute.**
 
-Two integrations ship, behind two extras:
+- The decorator that governs a web route also governs an agent's tool calls. The model
+  *proposes* a call, and the policy *decides* whether it runs and with which arguments.
+- A value above what the principal may have is narrowed rather than refused. It is dropped,
+  the principal's own default takes its place where their grant holds one, and the `_authz`
+  envelope on the result names what was narrowed and why.
+- Each integration also filters the list of tools per caller. A tool is hidden from a
+  principal if and only if the gate would refuse it. Hiding is never the enforcement: every
+  dispatch runs the decision again.
+- Register every protected tool through `governed_tool`. It keeps the `_authz` envelope on a
+  refusal, and it lets the model omit an argument that policy can fill in.
+
+**Read this when** you are exposing protected functions as tools on an MCP server or to a
+Pydantic-AI agent. **Before it:** [Cedar in five minutes](cedar-primer.md),
+[Quickstart](quickstart.md) and [Concepts](concepts.md). **After it:**
+[Attack scenarios](scenarios.md) and [Policies & patterns](policies.md).
+
+Nothing about a protected function's body knows it is being invoked by a language model. Two
+integrations ship, behind two extras: one for MCP (Model Context Protocol) tool servers and
+one for Pydantic-AI agents.
 
 ```bash
 pip install "sentrykit[mcp]"            # MCP tool servers
 pip install "sentrykit[pydantic-ai]"    # Pydantic-AI agents
 ```
 
-!!! note "`sentrykit[mcp]` installs `mcp>=2.2,<3`, and nothing else"
-    The extra, the `sentrykit.integrations.mcp` module and the `mcp://` DSN all name that one
-    distribution. Two names you may meet elsewhere are not it: mcp 2.0 renamed its own
-    ergonomic server class `mcp.server.fastmcp.FastMCP` → `mcp.server.mcpserver.MCPServer`, so
-    a 1.x snippet imports a class that is gone; and the separately published `fastmcp` project
-    is a different library, which dropped `mcp` as a dependency and carries its own
-    tool-authorization parameter. You need neither to use this page.
+> **Note: `sentrykit[mcp]` installs `mcp>=2.2,<3`, and nothing else.** The extra, the
+> `sentrykit.integrations.mcp` module and the `mcp://` DSN all name that one distribution. Two
+> names you may meet elsewhere are not it: mcp 2.0 renamed its own ergonomic server class
+> `mcp.server.fastmcp.FastMCP` → `mcp.server.mcpserver.MCPServer`, so a 1.x snippet imports a
+> class that is gone; and the separately published `fastmcp` project is a different library,
+> which dropped `mcp` as a dependency and carries its own tool-authorization parameter. You
+> need neither to use this page.
 
 ## The model proposes; the policy narrows
 
-A gate that answers only yes or no leaves an agent one move: attempt the call and find out. The
-decision sentrykit reaches is per argument as well as per call, so a value above what the
-principal may have is *narrowed* rather than refused — the offending value is dropped and,
-where the principal's grant holds a default, that default takes its place — and the call
-proceeds. Where it holds none, the argument simply has no proposed value: the tool's own
-default applies, or a required argument with nothing to fill it raises `DefaultUnavailable`.
-The `_authz` envelope on the result names which arguments were narrowed and why.
+A [gate](cedar-primer.md#three-rules-of-the-engine) that answers only yes or no leaves an agent
+one move: attempt the call and find out. The decision sentrykit reaches is per argument as well
+as per call, so a value above what the [principal](glossary.md#principal) may have is
+[*narrowed*](glossary.md#narrowing) rather than refused. The offending value is dropped and,
+where the principal's [grant](glossary.md#grant) holds a default, that default takes its place,
+and the call proceeds. Where it holds none, the argument simply has no proposed value: the
+tool's own default applies, or a required argument with nothing to fill it raises
+`DefaultUnavailable`. The `_authz` [envelope](glossary.md#envelope) on the result names which
+arguments were narrowed and why.
 
-That is what a model can act on. A refusal ends the attempt
-and leaves the model guessing which part of its proposal was the problem; a narrowed result
-carrying the reasons lets it continue, and tells it what it may ask for instead.
+That is what a model can act on. A refusal ends the attempt and leaves the model guessing
+which part of its proposal was the problem. A narrowed result carrying the reasons lets it
+continue, and tells it what it may ask for instead.
 
 Narrowing *refines* a proposal rather than rescuing one. If every argument the model supplied is
 rejected, the call is refused with `NoValidArguments` instead of being completed from defaults,
 because completing it would answer a question nobody asked — see [errors](concepts.md#errors).
-The bounds themselves come from two places that intersect: a grant says what *this* principal
-may pass, and a `@constraints` annotation on a reviewed `permit` says what *anybody* may pass
-for that action. See [argument ceilings](policies.md#argument-ceilings).
+
+The bounds themselves come from two places that intersect:
+
+- a grant says what *this* principal may pass;
+- a `@constraints` annotation on a reviewed [`permit`](cedar-primer.md#a-policy-is-a-sentence)
+  says what *anybody* may pass for that action. That is an
+  [argument ceiling](policies.md#argument-ceilings).
 
 What that is worth against a model reading hostile text is measured rather than asserted:
 [attack scenarios](scenarios.md) plants an instruction in a ticket thread, lets a model propose
 what it likes, and runs the proposal both with the policy and without it.
 
+A tool call takes the path every protected call takes. The model's proposal reaches
+`@protect`, and the gate allows or denies it. The argument layer then filters the proposed
+arguments, fills in defaults and validates the result. The tool body runs, and its result
+goes back with the `_authz` envelope. Where an audit sink is configured, a record of the
+decision is written before the body runs.
+
+[Concepts](concepts.md#the-pipeline) draws this path, step by step.
+
 ## What an agent boundary needs that a web boundary does not
 
-A web provider has one job: establish the ambient principal at the boundary. An HTTP client
-already knows which URLs exist, so there is nothing to decide about *visibility*.
+A web provider, the object that connects a framework to sentrykit, has one job: establish the
+ambient principal at the boundary. *Ambient* means the principal is held for the length of
+the request, so no function has to pass it along. An HTTP client already knows which URLs
+exist, so there is nothing to decide about *visibility*.
 
-An agent boundary has a second job. It tells the model what it may attempt, and that manifest
-is per-caller. So each agent integration does two things:
+An agent boundary has a second job. It tells the model which tools it may attempt. That list
+is the *manifest*, and it is per-caller. So each agent integration does two things: one
+around each tool call it runs, which this page calls a *dispatch*, and one to the manifest.
 
 | | MCP | Pydantic-AI |
 | --- | --- | --- |
@@ -77,11 +109,13 @@ The guarantee is about the *gate*, asked before any argument exists, and that se
   sentrykit's to hide or to refuse, on either path.
 
 The first of those is the one to understand before writing a tool that takes an id. A manifest
-probe asks the gate about a call that proposes nothing, and for a tool declared with
-`resource=lambda arguments: EntityRef("Order", arguments["order_id"])` a call that proposes
+probe asks the gate about a call that proposes nothing. For a tool declared with
+`resource=lambda arguments: EntityRef("Order", arguments["order_id"])`, a call that proposes
 nothing names no order — so there is no request to put to Cedar, and nothing the answer could
-be about. Neither answer would be right in advance, either: in both agent examples bob may read
-`ord-0001` and may not read `ord-0003`, so hiding `read_order` from him would take away the
+be about.
+
+Neither answer would be right in advance, either. In both agent examples bob may read
+`ord-0001` and may not read `ord-0003`. Hiding `read_order` from him would take away the
 orders he may read, and showing it promises nothing about the ones he may not. The tool is
 listed for every signed-in principal, and each dispatch is authorized against the resource it
 names. A refusal there is an ordinary `AuthzDenied`, whose envelope carries the action and the
@@ -107,15 +141,19 @@ A filter that hid more than it had to would silently narrow what the agent can d
 and nothing would report it.
 
 What the manifest decides is *entitlement*, because that is the only question answerable before
-the model has proposed anything. `AuthzDenied` and `NoContext` hide a tool. Argument-level
-refusals — `DefaultUnavailable`, `NoValidArguments`, `ArgumentRejected`, `ValidationFailed` —
-do not, and are enforced on dispatch instead. Neither does `BudgetExceeded`: a tool whose
-[budget](policies.md#budgets) is spent for now is one the principal is entitled to, so it
-stays listed, and listing it spends nothing. That split matters: a tool with a required
-parameter and no policy default raises `DefaultUnavailable` for *everybody*, so treating it as
-a denial would hide every such tool from every principal. Hiding is a usability affordance,
-never a control: the dispatch path re-runs the identical decision, so a client that skips the
-manifest is refused just the same.
+the model has proposed anything:
+
+- `AuthzDenied` and `NoContext` hide a tool.
+- Argument-level refusals — `DefaultUnavailable`, `NoValidArguments`, `ArgumentRejected`,
+  `ValidationFailed` — do not, and are enforced on dispatch instead.
+- Neither does `BudgetExceeded`. A [budget](policies.md#budgets) is a policy's limit on how
+  much of an action may be spent in a window, and a tool whose budget is spent for now is one
+  the principal is entitled to. So it stays listed, and listing it spends nothing.
+
+That split matters: a tool with a required parameter and no policy default raises
+`DefaultUnavailable` for *everybody*, so treating it as a denial would hide every such tool
+from every principal. Hiding is a usability affordance, never a control: the dispatch path
+re-runs the identical decision, so a client that skips the manifest is refused just the same.
 
 A callable with no `@protect` wrapper carries no action and no argument spec, so there is
 nothing to decide about it. It is left **visible**: sentrykit does not silently hide a tool its
@@ -249,7 +287,7 @@ result = await agent.run("what is on order ord-0003?", deps=Caller(principal="al
 
 An agent acting for a human **is** that human, as far as the policy is concerned. The
 principal established for each dispatch is the one named in `deps` — never a service identity
-for the agent process — so a delegation chain, a team edge or an expiry granted to *alice* is
+for the agent process. So a delegation chain, a team edge or an expiry granted to *alice* is
 what governs the call the model proposed on alice's behalf.
 
 The model cannot influence it. `deps` is supplied by the application at `run()` time and never
@@ -278,12 +316,12 @@ which is the one fact a model needs in order to stop retrying a call that cannot
 
 ## Omitted arguments, and why the tool signature changes
 
-Per-principal **default injection** is the other half of the narrowing above: an argument the
-model omitted — and one that was just dropped — is filled in from what policy says this
-principal may have. A default is itself checked against the constraint it belongs to and
-withheld if it fails, so omitting an argument is not a way around the rule that governs it.
-Reaching any of this from an agent takes one extra step, for a reason that is worth
-understanding.
+Per-principal **[default injection](glossary.md#default-injection)** is the other half of the
+narrowing above: an argument the model omitted — and one that was just dropped — is filled in
+from what policy says this principal may have. A default is itself checked against the
+constraint it belongs to and withheld if it fails, so omitting an argument is not a way around
+the rule that governs it. Reaching any of this from an agent takes one extra step, for a reason
+that is worth understanding.
 
 Both frameworks validate the caller's proposal against the tool's advertised JSON schema
 *before* dispatch. A parameter the schema marks `required` therefore cannot be omitted, and an
@@ -300,9 +338,8 @@ agent boundary the tool signature **is** the boundary.
 By default every parameter with no Python-level default becomes omittable — precisely the set
 whose value could only have come from policy. Name them explicitly with `optional=`.
 
-!!! warning
-    A parameter made omittable cannot carry a meaningful `None`: the shim reads `None` as *not
-    proposed* and drops it. Do not list a genuinely nullable parameter.
+> **Warning.** A parameter made omittable cannot carry a meaningful `None`: the shim reads
+> `None` as *not proposed* and drops it. Do not list a genuinely nullable parameter.
 
 The shim keeps both introspections working — the framework sees the optional schema through
 `__signature__`, and the manifest filter reaches the `@protect` metadata through `__wrapped__`.
@@ -324,8 +361,9 @@ argument the caller proposed was rejected, so at a web boundary — where a rout
 what the caller actually sent — proposing one argument that is then rejected is enough to reach
 it. At an agent boundary that same call is not refused, because a parameter with a Python
 default arrived alongside and survived filtering. Given
-`export_orders(fmt: str, scope: str = "open")` and a principal whose `fmt` deny-set rejects
-`xml`, an MCP or Pydantic-AI dispatch of `export_orders(fmt="xml")` runs:
+`export_orders(fmt: str, scope: str = "open")` and a principal whose `fmt` deny-set, the list
+of values `fmt` may not take, rejects `xml`, an MCP or Pydantic-AI dispatch of
+`export_orders(fmt="xml")` runs:
 
 ```python
 result = await client.call_tool("export_orders", {"fmt": "xml"}, meta=BOB)
@@ -342,15 +380,16 @@ three parameters are all omittable, by proposing two arguments that are both rej
 
 The same property makes `SignatureDefaultRejected` rare here and common at a web boundary. That
 refusal fires when a governed parameter ends up with *no* value and the callable's own default
-is one the constraint refuses — but at an agent boundary a Python default has already arrived
-as a proposed argument, so it is filtered on the way in and reported as an ordinary rejection
-rather than discovered in the gap afterwards. A tool whose governed parameters are all
+is one the constraint refuses. At an agent boundary, though, a Python default has already
+arrived as a proposed argument, so it is filtered on the way in and reported as an ordinary
+rejection rather than discovered in the gap afterwards. A tool whose governed parameters are all
 omittable never meets it. One that mixes the two can: give a parameter both a constraint and a
 Python default the constraint refuses, and the refusal is the same one a route would get.
 
 ## Relationships are resolved by the policy, not by the model
 
-Underneath the argument layer is Cedar's entity hierarchy, and the two compose. Nested
+Underneath the argument layer is Cedar's
+[entity hierarchy](cedar-primer.md#entities-and-in), and the two compose. Nested
 relationships — user → team → project → resource, delegation, on-behalf-of — are resolved
 deterministically by that hierarchy rather than by application `if` statements, and never by the
 model. Both agent examples show it, and the two
@@ -378,8 +417,8 @@ Alice reaches the first through `User → Team → Division → Project`, and bo
 through a chain of the same length. Every order on the desk hangs off the project that holds
 its region — one parent edge per order, seeded as data beside the grants by `order_entities()`
 in each example's `policy.py`. Neither policy mentions a team, a division, a person or an
-order. Cedar computes the transitive closure; nothing in sentrykit walks the chain, and nothing
-in the model is asked to.
+order. Cedar computes the transitive closure, which is every ancestor reachable by following
+parent edges. Nothing in sentrykit walks the chain, and nothing in the model is asked to.
 
 The tool declares what it is decided against as a function of the call:
 
@@ -491,7 +530,7 @@ at dispatch. Everything else on those lines is the filter at work: `search_order
 list, and `approve_refund` is in dana's alone.
 
 `issue_refund` is the entry to read twice. It is in alice's manifest and absent from bob's, and
-the shape of the refunds policy is why: the permit authorizing it is unconditional, so a probe
+the shape of the refunds policy is why. The permit authorizing it is unconditional, so a probe
 that proposes nothing still reaches it, and neither `forbid` over it fires on a proposal with
 no `amount` in it. Bob has no permit for the action at all. Fold the desk limit into a `when`
 on that permit and it would depend on `context.args has amount` — false for a probe that
@@ -607,11 +646,13 @@ outcome fields** (exact two-sided sign test, p = 0.0078). Twenty contrasts were 
 that one corpus, and against a Holm family-wise correction across them this does not clear:
 adjusted, it is 0.117. Quote both numbers wherever you quote either. The fields are worth
 keeping on what the comparison *is* — the same narrowing reported two ways, so the reporting is
-the only variable — rather than on the margin. Where the return type leaves no room for them the
-adapters carry them out of band instead, and the two channels measured the same. That covers a
-list or a string, a tool whose declared return type spells out its keys — a `TypedDict`, a
-`dict[str, int]` — and a tool that calls another protected callable, whose own envelope does
-not mention what the inner call narrowed.
+the only variable — rather than on the margin.
+
+Where the return type leaves no room for the fields, the adapters carry them out of band
+instead, and the two channels measured the same. That covers a list or a string, a tool whose
+declared return type spells out its keys — a `TypedDict`, a `dict[str, int]` — and a tool that
+calls another protected callable, whose own envelope does not mention what the inner call
+narrowed.
 
 The result that needs no such caveat is the one about refusing: a tool that refuses an
 out-of-range argument and hands back the permitted range served the user real data in **0 of
@@ -785,8 +826,8 @@ model's — it picks the tool and drafts the arguments itself.
 
 Setting either URL to an **empty** value turns that tier off outright: no socket is opened and
 no model is found, so the deterministic path is taken. That is how the test suite stays
-hermetic — an example's behaviour must not depend on what happens to be listening on the
-machine running it, still less on whether whoever ran it keeps a key in `.env` — and it is also
+hermetic: an example's behaviour must not depend on what happens to be listening on the
+machine running it, still less on whether whoever ran it keeps a key in `.env`. It is also
 the switch to reach for when you have a daemon and want the reproducible run anyway. The key
 is emptied there too, because an absent `OPENROUTER_API_KEY` sends the examples to `.env`,
 where a developer's real one lives.

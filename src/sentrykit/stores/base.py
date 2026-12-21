@@ -592,7 +592,7 @@ class GrantStore(Protocol):
     """Where principals, their edges, and their argument constraints live.
 
     The mutable store, and the admin surface's only write target. Because
-    ``Action::"grant_role"`` is an ordinary Cedar action, an admin surface built on this is
+    ``Action::"admin.grant"`` is an ordinary Cedar action, an admin surface built on this is
     governed by the same engine it administers and logged into the same sink.
 
     Implementations are addressed by DSN and registered under the

@@ -1,9 +1,24 @@
 # Testing your policies
 
-A policy set is code, and it changes: a ceiling is tightened, a grant gains a default, a
-`forbid` lands above a permit. `sentrykit.testing` lets your own test suite say what each of
-those is supposed to mean — who may make a call, and what becomes of the arguments they pass —
-in a line per claim.
+**In one minute.**
+
+- `sentrykit.testing` lets your own test suite say what a policy set is supposed to mean, in
+  a line per claim: who may make a call, and what becomes of the arguments they pass.
+- The assertion helpers decide a call exactly as `@protect` would and stop there. The callable
+  is not invoked, and no audit record is written.
+- A failed assertion prints the whole explanation: which policy decided, which rule rejected
+  what, and what the principal may pass.
+- `recorded()` collects the audit records a real call writes, and `charge` spends a budget
+  without making the call.
+
+**Read this when** you have a policy set and want your own test suite to pin what it means.
+**Before it:** the [Quickstart](quickstart.md) and [Policies & patterns](policies.md).
+**After it:** [Audit & compliance](audit.md), or
+[the conformance kit](plugins.md#the-conformance-kit) to test a backend of your own.
+
+A policy set is code, and it changes: a [ceiling](glossary.md#argument-ceiling) is tightened,
+a [grant](glossary.md#grant) gains a default, a `forbid` lands above a permit. The helpers
+here let a test say what each of those is supposed to mean.
 
 Nothing on this page runs a protected callable or writes an audit record unless it says so.
 A test about a refund policy must not issue a refund to find out.
@@ -72,13 +87,22 @@ with as_principal(alice):
 assert_refused(search_orders, customer_id="c-1", _as=mallory)
 ```
 
-Each helper is written the way the call is written: the callable, then the arguments it would
-be passed. It decides the call exactly as `@protect` would — same governor, same principal,
-same binding of arguments to parameters — and stops there. `search_orders` is never invoked.
+The first assertion says that alice's `limit=500` is *narrowed*: the value is rejected and
+her own default, 10, takes its place. The second says that mallory is refused.
 
-`as_principal` establishes the ambient principal for a block, as a framework boundary would;
-`_as=` names one for a single question. Either takes a `Principal` or a bare id, which is a
-principal with that id and nothing granted.
+Each helper is written the way the call is written: the callable, then the arguments it would
+be passed. It decides the call exactly as `@protect` would — same
+[governor](glossary.md#governor), same principal, same binding of arguments to parameters —
+and stops there. `search_orders` is never invoked.
+
+There are two ways to say who is asking:
+
+- `as_principal` establishes the ambient principal for a block, as a framework boundary would.
+  The *ambient* principal is the one in effect for every call inside the block.
+- `_as=` names one for a single question.
+
+Either takes a `Principal` or a bare id, which is a principal with that id and nothing
+granted.
 
 | Helper | Passes when |
 | --- | --- |
@@ -103,9 +127,13 @@ assert_refused(search_orders, region="us", _as=alice, error="no-valid-arguments"
 assert_refused(search_orders, customer_id="c-1", error=NoContext)
 ```
 
+The first is refused at the [gate](glossary.md#gate): no policy permits mallory.
+
 The second is refused *after* the gate let it through: the one argument alice proposed was
 rejected, and sentrykit does not complete a call from defaults when nothing of the caller's is
-left. The third has no principal at all. Forgetting to establish context fails closed, and that
+left.
+
+The third has no principal at all. Forgetting to establish context fails closed, and that
 is worth a test of its own.
 
 ### Narrowed, and to what
@@ -125,9 +153,11 @@ assert_narrowed(
 assert_not_narrowed(search_orders, customer_id="c-1", limit=25, _as=alice)
 ```
 
-`to=` checks the values the callable would receive, for the names given. `rejected=` is exact:
-those arguments and no others. Narrowing is defined against the proposal, so the last line
-passes even though `region` is filled in from alice's grant — she left it out, and nothing was
+- `to=` checks the values the callable would receive, for the names given.
+- `rejected=` is exact: those arguments and no others.
+
+Narrowing is defined against the proposal — the arguments the caller passed. So the last line
+passes even though `region` is filled in from alice's grant: she left it out, and nothing was
 taken away.
 
 ## When an assertion fails
@@ -227,23 +257,29 @@ refused: Action::"tool.search_orders" on Tool::"orders"
 
 ### An explanation is for you, not for the caller
 
-It names the determining policies, the rule behind each rejection and the whole constraint set
-whatever [`verbosity`](concepts.md#verbosity) is configured. That is what makes it useful in a
-terminal and in a failing test, and it is exactly what `verbosity` exists to keep from the other
-side of the boundary — so do not return one from a route or a tool. What a caller is told is the
-envelope.
+It names the determining policies (the ones that decided the call), the rule behind each
+rejection and the whole constraint set, whatever [`verbosity`](concepts.md#verbosity) is
+configured. That is what makes it useful in a terminal and in a failing test. It is also
+exactly what `verbosity` exists to keep from the other side of the boundary, so do not return
+one from a route or a tool. What a caller is told is the
+[envelope](glossary.md#envelope).
 
 Because it ends up in terminals and CI logs, the value of a sensitive argument is never in it.
-An argument marked `Sensitive`, a marked field inside a structured argument, and an argument
-named by a masking obligation are replaced with `[redacted]` wherever a value would have been
-shown, and `redacted` lists what was hidden — whatever the `redaction` setting says. The
-narrowing of such an argument is still reported and still assertable; its value is not, so
-`to=` refuses to compare one.
+Three kinds of value are replaced with `[redacted]` wherever one would have been shown,
+whatever the `redaction` setting says:
+
+- an argument marked `Sensitive`;
+- a marked field inside a structured argument;
+- an argument named by a masking [obligation](policies.md#obligations).
+
+`redacted` lists what was hidden. The narrowing of such an argument is still reported and
+still assertable; its value is not, so `to=` refuses to compare one.
 
 ## Asserting on the audit trail
 
-`recorded()` collects the records written while a block runs, read back from the sink the
-governor already writes to — masked and chained exactly as they were written:
+`recorded()` collects the records written while a block runs. They are read back from the
+audit sink the governor already writes to — here the `memory://` one the wiring above
+configured — masked and chained exactly as they were written:
 
 ```python
 from sentrykit.testing import recorded
@@ -261,9 +297,11 @@ full of them leaves the trail empty.
 
 ## Budgets
 
-A [budget](policies.md#budgets) is tested with the same helpers and an in-memory counter
-store, wired for the test the way the sink above is. This example installs a policy of its
-own, with one budget on it:
+A [budget](policies.md#budgets) — a limit on how much of an action may be spent in a window —
+is tested with the same helpers and an in-memory counter store, which is where the spending
+is counted. It is wired for the test the way the sink above is. This example installs a
+policy of its own, with one budget on it: up to 500 of `amount` a day for each principal in
+`support`.
 
 ```python
 from datetime import UTC, datetime, timedelta
@@ -334,7 +372,7 @@ so one test's spending is not another's starting point.
 ## Testing a backend of your own
 
 Everything above tests a policy. A grant store, an audit sink or a counter store you wrote
-yourself is tested against the contract of its kind instead: `sentrykit.testing.conformance`
+yourself is tested against the contract of its kind instead. `sentrykit.testing.conformance`
 holds each obligation as a named check, the same checks the shipped backends are held to.
 [The conformance kit](plugins.md#the-conformance-kit) shows how to run them and lists what
 each kind owes.

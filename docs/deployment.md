@@ -1,17 +1,37 @@
 # Deployment
 
-sentrykit runs inside your process. There is no service to stand up: a decision is evaluated
-in the process that asked for it, against policies it parsed at startup. So *where does it
-run* comes down to three questions — where the policy text comes from, where grants live, and
-where audit records go — and each is a [backend you name by DSN](plugins.md). A deployment
-whose policies declare a [budget](policies.md#budgets) has a fourth: where the budget is
-counted.
+**In one minute.**
 
-This page says which shipped backend fits which shape of deployment, and what changes when
-the shape is many instances that share no disk: containers behind a load balancer, or a
-function runtime.
+- sentrykit runs inside your process, and there is no service to stand up. Deploying it
+  means deciding where the policy text comes from, where grants live and where audit records
+  go, and where a budget is counted if a policy declares one.
+- The page names the shipped backends that fit each shape: one process, several worker
+  processes on one host, and many instances that share no disk.
+- For instances that share no disk, `s3://` keeps grants and audit records in one bucket.
+  The project has not run it against a real bucket, it makes network requests on the request
+  path, and the bucket has to deny deletion under the audit prefix.
+- A budget on that shape needs a counter store you supply.
+
+**Read this when** you are deciding which backends a deployment needs, above all for
+containers or functions that share no disk. **Before it:** [Plugins & extensions](plugins.md)
+and [Audit & compliance](audit.md). **After it:** the [API reference](api/index.md).
+
+A decision is evaluated in the process that asked for it, against policies it parsed at
+startup. So *where does it run* comes down to three questions — where the policy text comes
+from, where grants live, and where audit records go — and each is a
+[backend you name by DSN](plugins.md), a `scheme://target` string such as
+`sqlite://./var/sentrykit.db`. A deployment whose policies declare a
+[budget](policies.md#budgets), a limit on how much of an action may be spent in a window, has
+a fourth: where the budget is counted.
+
+Most of this page is about one shape: many instances that share no disk, such as containers
+behind a load balancer or a function runtime.
 
 ## Which backend fits which shape
+
+A *shape* is how many processes serve your application and whether they share a disk. The
+columns are the four things to place: the policy text, the [grants](glossary.md#grant) that
+say what each caller may do, the audit records, and the counters behind any budget.
 
 | Shape | Policies | Grants | Audit | Budget counters |
 | --- | --- | --- | --- | --- |
@@ -33,12 +53,13 @@ starts every window again; `sqlite://` keeps the count across one.
 
 **Several worker processes on one host.** `sqlite://` is built for this, as a grant store and
 as an audit sink: every grant mutation is one transaction, and the database orders the audit
-chain. `jsonl://` also serves several workers, because its writers take a lock beside the log
-and share one chain. Both coordinate through the local operating system, so neither is for a
-network filesystem. Build them in each worker rather than before the server forks: a SQLite
-connection cannot follow a fork, and a JSONL sink takes its lock through a file handle that a
-forked child would share with its parent. See
-[the SQLite backends](plugins.md#the-sqlite-backends) and
+chain, the [hash chain](audit.md#the-hash-chain) that links each record to the one before.
+`jsonl://` also serves several workers, because its writers take a lock beside the log and
+share one chain. Both coordinate through the local operating system, so neither is for a
+network filesystem. Build them in each worker rather than before the server forks, which is
+when it copies itself into worker processes. A SQLite connection cannot follow a fork, and a
+JSONL sink takes its lock through a file handle that a forked child would share with its
+parent. See [the SQLite backends](plugins.md#the-sqlite-backends) and
 [the JSONL sink](audit.md#the-jsonl-sink-several-writers-one-chain).
 
 Budget counters have to be `sqlite://` here, and this is the row where the wrong choice is
@@ -75,7 +96,7 @@ zero. Four things are true here:
 
 A host that would rather keep grants in the database the service already uses, or send audit
 records to a log it already runs, supplies its own backend through the `GrantStore` and
-`AuditSink` Protocols and their entry points; the core cannot tell it from a shipped one. See
+`AuditSink` Protocols and their entry points. The core cannot tell it from a shipped one. See
 [writing a third-party backend](plugins.md#writing-a-third-party-backend). The two sections
 near the end of this page say what each has to get right.
 
@@ -176,33 +197,34 @@ deployment, however many there are. What counts is how many decisions the whole 
 *records* in a second, not how many requests it serves, and the unit is a round trip to the
 bucket, so measure yours.
 
-- **The pace.** With several instances recording, a record lands in about three round trips,
-  and that is the pace of the whole log: about one record per three round trips, shared by
-  every instance. With a round trip of 50 ms that is six to eight records a second for the
-  deployment. More instances do not raise it. They wait: recording at one record per four
-  round trips, a write took five or six round trips as a rule and forty at worst.
+- **The pace.** A writer that lost a position needs three requests to try the next one: a
+  read of what is there, a listing past it, and the write. So with several instances
+  recording, the log as a whole lands about one record per three round trips, shared by
+  every instance. With a round trip of 50 ms that is a handful of records a second for the
+  whole deployment. More instances do not raise it. They wait, and a write that is one round
+  trip on a quiet log is several on a busy one and tens at worst.
 - **When a record is refused.** A record is chained again sixteen times, so it is refused
-  once it has lost its position seventeen times, each time to another writer's record.
-  Sixteen records made at the same moment all land, the last about fifty round trips
-  after the first. Of twenty-four made at the same moment, seventeen or eighteen landed; of
-  thirty-two, eighteen or nineteen; of sixty-four, fewer than half.
-- **At a steady rate.** Up to sixty-four instances recording at one record per four round
-  trips between them had none refused. At one per two round trips about two in a hundred
-  were, and at twice that about a quarter. Fewer instances do better at the same rate,
-  because fewer records wait at once: sixteen instances offering three times what the log
-  admits lost between one and six in a hundred.
+  once it has lost its position seventeen times, each time to another writer's record. A
+  burst shows it most plainly: sixteen records made at the same moment all land, one after
+  another, and of a larger burst about the first seventeen land and most of the rest are
+  refused.
+- **At a steady rate.** Refusals begin as the deployment's rate nears that pace. Well under
+  it, at one record per four round trips, none was refused at any number of instances
+  tried. Near it a small share of records was refused, and well past it roughly a quarter.
 - **An instance that records without a pause** keeps the position. It knows where the log
-  ends and needs one request where the others need three, so it tends to win again. Eight
-  instances writing back to back had three records in a hundred refused.
+  ends and needs one request where the others need three, so it tends to win again, and a
+  few instances writing back to back are enough for the others to lose a record now and
+  then.
 
 A refused record is not a silent one. The write fails the way any audit write fails, the
 call is refused under the default `fail_mode`, and the log that results verifies as one
-chain: that held in every run behind these figures.
+chain, which held in every run of the measurement.
 
-The figures are a measurement of this algorithm and not of S3. They come from the
-provider-neutral code over an in-memory store with a fixed delay on every operation, up to
-sixty-four instances in one process. A real bucket's round trips vary, and the slow ones
-count for more.
+This describes the algorithm and not S3. The source repository carries the script behind
+it, `scripts/measure_audit_contention.py`: it runs the provider-neutral code over an
+in-memory store with a fixed delay on every operation, many instances in one process, and
+prints its results in round trips. A real bucket's round trips vary, and the slow ones count
+for more.
 
 So keep the deployment's recorded decisions under one per four round trips.
 [Recording the exceptions](audit.md#recording-less-in-production) is what does that for a
@@ -238,7 +260,8 @@ sentrykit/audit/000000000001/000000001523.json  one object per audit record
 ```
 
 An audit record's name is its sequence number, and a thousand records share a prefix, so the
-names list in the order the records were written. A principal's document is named by an
+names list in the order the records were written. A [principal](glossary.md#principal)'s
+document is named by an
 encoding of the principal's type and id, and a grant's id ends with the same encoding: that
 is how `sentrykit revoke <id>` finds the document with one read. It also means a grant id
 tells anyone who decodes it whose grant it is.
@@ -318,8 +341,9 @@ sink's refusal is read that way.
 ## Wire it at module level
 
 `install()` reads and parses the policies, builds the entity graph and opens the backends.
-Call it where the module is imported, so it runs once per cold start and every invocation
-the instance serves afterwards reuses the result:
+Call it where the module is imported, so it runs once per cold start — the moment a new
+instance loads your code — and every invocation the instance serves afterwards reuses the
+result:
 
 ```python
 # handler.py
@@ -408,16 +432,16 @@ store is yours to write, and this is what it has to get right.
 
 `get_principal` runs on every request. A framework provider calls it at the boundary to turn
 an identity into a principal — roles, parents, attributes and argument constraints, with
-expired and revoked grants already left out — so its latency is part of every request, and
+expired and revoked grants already left out. So its latency is part of every request, and
 it should be one read by key.
 
 **Default to no cache.** A cache in front of that read delays a revocation by the cache's
-lifetime, separately on every warm instance, and nothing reaches into a warm instance to
-clear it. If the read is too slow to do every time, prefer checking a cheap version marker
-over trusting a timer: the `sqlite://` store holds its grants in memory and re-reads them
-when a change counter in the database moves, which costs a decision one single-row read when
-nothing has changed. If you do use a timer, its length is your revocation delay; write that
-number down where the people who revoke access will see it.
+lifetime, separately on every warm instance, and nothing reaches into a warm instance to clear
+it. If the read is too slow to do every time, prefer checking a cheap version marker over
+trusting a timer. The `sqlite://` store does that: it holds its grants in memory and re-reads
+them when a change counter in the database moves, which costs a decision one single-row read
+when nothing has changed. If you do use a timer, its length is your revocation delay; write
+that number down where the people who revoke access will see it.
 
 The store's `entities()` are read once, by `install()`, so they are a cold-start cost and not
 a per-request one. And a store should refuse an unsatisfiable argument constraint when the

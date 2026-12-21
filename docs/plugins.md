@@ -1,12 +1,28 @@
 # Plugins & extensions
 
-Everything sentrykit talks to on the outside is a plugin: where policies come from, where
-grants live, where audit records go, where budgets are counted, and how a framework
-establishes context. All five use the same four pieces, so *add a sink* and *add a framework*
-are the same shape of task.
+**In one minute.**
 
-1. A `Protocol` contract in `sentrykit.stores.base`.
-2. A name, which doubles as a DSN scheme.
+- Everything sentrykit talks to on the outside is a plugin: where policies come from, where
+  grants live, where audit records go, where budgets are counted, and how a framework
+  establishes context.
+- A backend is addressed by a DSN, a `scheme://target` string, and the built-in backends are
+  registered by exactly the path a third-party one uses.
+- This page describes the backends that ship: the JSONL audit sink, the SQLite backends, the
+  counter stores and object storage. It also shows how to write and register your own.
+- A conformance kit holds a backend to what it owes beyond its method signatures, and the
+  page says what the kit does not check.
+
+**Read this when** you are choosing a backend, or writing one for storage sentrykit does not
+ship. **Before it:** [Concepts](concepts.md) and [Audit & compliance](audit.md). **After it:**
+[Deployment](deployment.md).
+
+All five kinds of plugin use the same four pieces, so *add a sink* and *add a framework* are
+the same shape of task.
+
+1. A `Protocol` contract in `sentrykit.stores.base`: a class that lists the methods a backend
+   must have. A backend satisfies it by having those methods, with no base class to inherit.
+2. A name, which doubles as a DSN scheme: the part before `://` in an address such as
+   `jsonl://./var/audit.jsonl`.
 3. An in-process `register_*` decorator.
 4. An `importlib.metadata` entry point, so an installed package self-registers.
 
@@ -16,6 +32,16 @@ rather than a property.
 
 ## The five extension points
 
+What each kind is for:
+
+- A [policy source](glossary.md#policy-source) supplies the Cedar policy text.
+- A [grant store](glossary.md#grant-store) holds the grants: roles, memberships and
+  per-principal argument constraints.
+- An [audit sink](glossary.md#audit-sink) stores the audit records.
+- A [counter store](glossary.md#counter-store) keeps the count for each budget.
+- A [context provider](glossary.md#provider) connects a framework to sentrykit, and
+  establishes who is calling.
+
 | Kind | Protocol | Entry-point group | Ships with |
 | --- | --- | --- | --- |
 | Policy source | `PolicySource` | `sentrykit.policy_sources` | `file`, `pack` |
@@ -24,8 +50,9 @@ rather than a property.
 | Counter store | `CounterStore` | `sentrykit.counter_stores` | `memory`, `sqlite` |
 | Context provider | `ContextProvider` | `sentrykit.context_providers` | `fastapi`, `flask`, `mcp`, `pydantic-ai` |
 
-A counter store is needed only where a policy declares a [budget](policies.md#budgets), and
-it is required there. See [The counter store](#the-counter-store).
+A counter store is needed only where a policy declares a [budget](policies.md#budgets), a
+limit on how much of an action may be spent in a window, and it is required there. See
+[The counter store](#the-counter-store).
 
 `s3` keeps grants and audit records in a bucket, for instances that share no disk. It is
 registered whether or not its SDK is installed, and building one without it raises a
@@ -74,8 +101,8 @@ install(
 )
 ```
 
-Pass a list and you get a composite — which satisfies the same `Protocol`, so the decision
-path never learns how many were configured:
+Pass a list and you get a composite, one object that stands for all of them. It satisfies the
+same `Protocol`, so the decision path never learns how many were configured:
 
 ```python
 install(
@@ -108,8 +135,9 @@ assert sink.records          # the test still holds the reference
 
 `jsonl://` appends one JSON object per line to a file it never rewrites.
 [Audit & compliance](audit.md#the-jsonl-sink-several-writers-one-chain) covers how several
-writers share one chain and what a crash mid-write leaves behind; this section is the address
-and the files on disk.
+writers share one chain — the [hash chain](audit.md#the-hash-chain) that links each record to
+the one before — and what a crash mid-write leaves behind. This section is the address and
+the files on disk.
 
 | Option | Meaning |
 | --- | --- |
@@ -145,9 +173,9 @@ nothing is rewritten.
 
 **The chain does not notice.** The first record of the new file carries the next sequence
 number and links to the last record of the segment, exactly as it would have in one file. A
-sink that starts and finds the active file empty or missing takes the chain's tail from the
-newest segment, so a process that stops between the rename and the next write leaves a log
-the next start resumes rather than a second chain beginning at zero.
+sink that starts and finds the active file empty or missing takes the chain's tail, its last
+record, from the newest segment. So a process that stops between the rename and the next write
+leaves a log the next start resumes, rather than a second chain beginning at zero.
 
 **What goes in a segment.** By size, as many whole records as fit: a record larger than the
 threshold gets a file to itself, and a file is never cut inside a record. By day, the day is
@@ -239,9 +267,9 @@ install(policy_source="file://./policies", counters="sqlite://./var/sentrykit.db
 
 `counters=` takes a DSN or a built instance, and defaults to the `counter_store` setting,
 `SENTRYKIT_COUNTER_STORE`. Nothing else is assumed. A policy set that declares a budget with
-no counter store wired is a `ConfigurationError` when the governor is built, because the only
-store that could be made from nothing lives in one process, and a deployment with four
-workers would then allow every budget four times.
+no counter store wired is a `ConfigurationError` when the governor is built. The only store
+that could be made from nothing lives in one process, and a deployment with four workers
+would then allow every budget four times.
 
 | DSN | Counts | For |
 | --- | --- | --- |
@@ -256,8 +284,9 @@ for each budget the call is counted against. It is sample code and not a shipped
 it is not in the installed package, nothing registers it, and it is verified against an
 emulator and not against a real account. Copy it into a package of your own, register it
 as below, and run the conformance kit over it against your own table; its README lists
-what to check first. The contract is two
-methods:
+what to check first.
+
+The contract is two methods:
 
 ```python
 from collections.abc import Sequence
@@ -281,18 +310,23 @@ class OurCounterStore:
 ```
 
 A `BudgetCharge` is everything a store needs and nothing it has to work out: `key` (the id of
-the declaring policy), `subject` (a principal's uid, or `*` for a shared budget),
+the declaring policy), `subject` (a [principal](glossary.md#principal)'s uid, or `*` for a
+shared budget),
 `window_start` and `window_seconds`, `limit` and `amount`. A store keeps one number for each
 `(key, subject, window_start)`. The engine has already decided which budgets apply, which
 window the call falls in and how much it spends.
 
-What a store owes is **atomicity**. `charge` applies a line only if that window's usage plus
-the amount does not exceed the limit, applies all the lines only if every one can be applied,
-and does the reading, the comparing and the writing as one step no other charge can
-interleave with — across every process sharing the store. Two calls racing for the last unit
-of a budget must not both be told it was theirs. It returns `ChargeResult(charged, usage)`:
-whether the lines were applied, and each window's usage, including this call when they were
-and as it stood when they were not.
+What a store owes is **atomicity**: a charge happens as a whole or not at all, and no other
+charge comes in between. `charge`:
+
+- applies a line only if that window's usage plus the amount does not exceed the limit;
+- applies all the lines only if every one can be applied;
+- does the reading, the comparing and the writing as one step no other charge can interleave
+  with — across every process sharing the store.
+
+Two calls racing for the last unit of a budget must not both be told it was theirs. `charge`
+returns `ChargeResult(charged, usage)`: whether the lines were applied, and each window's
+usage, including this call when they were and as it stood when they were not.
 
 Three smaller rules:
 
@@ -320,7 +354,7 @@ ours = "ourpackage.counters:OurCounterStore"
 `sqlite://` names three backends, an audit sink, a grant store and a
 [counter store](#the-counter-store), built on the standard library's `sqlite3` and nothing
 else. What follows is about the first two. They are for **several worker processes on one host**,
-which is where the file backends stop: `jsonl://` coordinates its writers with an advisory
+which is where the file backends stop. `jsonl://` coordinates its writers with an advisory
 lock beside the log, and `jsonfile://` replaces a whole document, so two processes granting at
 the same moment can lose one of the grants.
 
@@ -346,8 +380,8 @@ drive path. That is not SQLAlchemy's convention, in which three slashes mean a r
 **The database orders the chain.** The sink's `exclusive()` is `BEGIN IMMEDIATE` followed by
 a read of the last row, and the write made inside it is the insert and the commit. SQLite
 admits one writer at a time, so however many processes append, each chains on the tail the
-one before it committed, and the primary key on the sequence refuses a second record at the
-same position even from a writer that skips the protocol. A backend over a networked database
+one before it committed. The primary key on the sequence refuses a second record at the same
+position, even from a writer that skips the protocol. A backend over a networked database
 has the same shape with its own transaction in place of SQLite's, which is what makes this
 sink the one to read before writing that backend.
 
@@ -368,11 +402,13 @@ rest. Windows that have ended are deleted in the same transaction.
 power cut; the price is a disk sync per record. `synchronous=normal` leaves the sync to the
 operating system, which is much cheaper, still safe against a crash of the process, and can
 lose the last few commits — without corrupting the file — if the machine loses power. Grants
-are always written with the full sync. The database runs in write-ahead mode where the
-filesystem supports it and in SQLite's rollback journal where it does not, which is slower
-under contention and exactly as correct. While it is open in write-ahead mode it is three
-files, `-wal` and `-shm` beside the one named, so back it up with SQLite's backup command or
-after every writer has closed it, never by copying the named file alone.
+are always written with the full sync.
+
+**Files on disk.** The database runs in write-ahead mode where the filesystem supports it and
+in SQLite's rollback journal where it does not, which is slower under contention and exactly
+as correct. While it is open in write-ahead mode it is three files, `-wal` and `-shm` beside
+the one named, so back it up with SQLite's backup command or after every writer has closed
+it, never by copying the named file alone.
 
 What these backends are not:
 
@@ -409,12 +445,15 @@ The five operations are the `ObjectStore` Protocol:
 | `list_names(prefix, after=None)` | Lists the names under a prefix in order, optionally only those after a given name. | `ListObjectsV2` with `StartAfter` |
 | `list_prefixes(prefix)` | Lists the prefixes one level below a prefix, in order. | `ListObjectsV2` with a delimiter |
 
-An implementation owes four things beyond the shape. A conditional write is decided by the
-store in one step, so that of two writers exactly one is told it wrote. A write that returned
-true is visible to every read and listing that starts afterwards. Listings are complete and
-in the order of the names' bytes. And a failure of the store is raised, as `ObjectStoreError`,
-never returned as an answer: a read that failed is not an absent object, because an absent
-grant document is a principal with no grants.
+An implementation owes four things beyond the shape:
+
+1. A conditional write is decided by the store in one step, so that of two writers exactly
+   one is told it wrote.
+2. A write that returned true is visible to every read and listing that starts afterwards.
+3. Listings are complete and in the order of the names' bytes.
+4. A failure of the store is raised, as `ObjectStoreError`, never returned as an answer. A
+   read that failed is not an absent object, because an absent grant document is a principal
+   with no grants.
 
 The two backends then run over it unchanged:
 
