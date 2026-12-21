@@ -166,7 +166,9 @@ not a missing feature — and each one names the layer that does cover it.
   attacker who controls the process from rewriting the whole chain from a chosen point. Real
   immutability comes from the storage layer — S3 Object Lock, an Iceberg table on
   versioned object storage, an append-only log service — behind the same `AuditSink` protocol.
-  Until you wire one up, treat the chain as an integrity check, not as a guarantee.
+  The shipped `s3://` sink writes to a bucket where Object Lock can be set; setting it, and
+  denying deletion on the audit prefix, is yours to do. Until that is in place, treat the
+  chain as an integrity check, not as a guarantee.
 - **It is not a content filter or an output validator.** It refuses the action, not the text.
   Prompt injection that persuades a model to *call* something is caught here — the policy
   refuses the call regardless of why the model proposed it — but nothing sentrykit does inspects

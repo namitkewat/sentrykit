@@ -54,16 +54,23 @@ them, and adds the layer above that decision: which arguments the call may carry
 defaults to supply when the caller omits them, and a record of both. If you already run a
 policy engine, that argument layer is the part you would otherwise assemble yourself.
 
-> **Status: 0.1.x, pre-1.0 — everything below works.** `@protect`, ambient context,
+> **Status: pre-1.0 — everything below works.** `@protect`, ambient context,
 > the Cedar gate, argument filtering, policy-declared **argument ceilings**, default
 > injection, **constraint validation at the write**, signature validation and the `_authz`
-> envelope; the three pluggable stores with entry-point discovery; masking and the
-> hash-chained audit log; the
+> envelope; optional **budgets** that a permit declares; five kinds of plugin with
+> entry-point discovery — policy sources, grant stores, audit sinks, counter stores and
+> framework providers — and a **conformance kit** that holds a backend you wrote to the
+> checks the shipped ones pass; masking and the hash-chained audit log; grants and audit in
+> an **S3 bucket** for instances that share no disk; the
 > **FastAPI, Flask, MCP and Pydantic-AI** providers with one runnable example app each, plus
 > an attack/defence suite that runs nine named attacks twice — once past the policy and once
-> around it; the **shipped policy pack**; and the `sentrykit` command line. Not yet shipped:
-> the durable WORM audit backends (S3 Object Lock, Iceberg) — those are a `Protocol` away
-> rather than built.
+> around it; the **shipped policy pack**; and the `sentrykit` command line, constraint grants
+> included. Not shipped: a sink that makes the audit log write-once by itself. The `s3://`
+> sink puts the log where the storage can do that — deletion denied on the audit prefix, S3
+> Object Lock beneath — and both are settings of your bucket, described under
+> [credentials and permissions](https://namitkewat.github.io/sentrykit/deployment.html#credentials-and-permissions).
+> A sink for an Iceberg table is not built. The S3 backend is verified against an emulator
+> and has not yet been run by the project against a real bucket.
 
 ## Install
 
