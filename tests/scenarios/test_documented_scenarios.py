@@ -53,7 +53,7 @@ TRAIL_OPENS_WITH: Final = "   #  scenario"
 README_TRAIL_ROWS: Final = ("   4  laundered-handle", "   5  laundered-handle")
 """The two trail lines the README quotes: the confused deputy, as evidence."""
 
-ROOT_README_SECTION: Final = "### What that is worth, measured rather than asserted"
+ROOT_README_SECTION: Final = "## What that is worth, measured rather than asserted"
 """The heading of the root README's four-row summary of the suite."""
 
 ROOT_README_SCENARIOS: Final = (
